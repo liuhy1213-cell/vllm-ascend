@@ -614,6 +614,60 @@ class TestReqMeta(unittest.TestCase):
         self.assertIsNotNone(meta.load_spec)
         self.assertFalse(meta.can_save)
 
+    def test_synchronous_load_saves_new_prefill_suffix(self):
+        tracker = RequestTracker(req_id="r1", token_len=39477, allocated_block_ids=list(range(309)), num_saved_tokens=0)
+        load_spec = LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=7808, can_load=True)
+        meta = ReqMeta.from_request_tracker(
+            tracker,
+            cache_transfer_granularity=128,
+            block_hashes=[b"h"] * 308,
+            load_spec=load_spec,
+            allow_synchronous_load_save=True,
+        )
+        self.assertTrue(meta.can_save)
+        self.assertIs(meta.load_spec, load_spec)
+        self.assertEqual(meta.save_start_token, 7808)
+        self.assertEqual(meta.save_end_token, 39424)
+        self.assertEqual(tracker.num_saved_tokens, 39424)
+
+    def test_synchronous_load_does_not_rewrite_fully_loaded_prefix(self):
+        tracker = RequestTracker(req_id="r1", token_len=32, allocated_block_ids=[0, 1], num_saved_tokens=0)
+        load_spec = LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=32, can_load=True)
+        meta = ReqMeta.from_request_tracker(
+            tracker,
+            cache_transfer_granularity=16,
+            block_hashes=[b"h1", b"h2"],
+            load_spec=load_spec,
+            allow_synchronous_load_save=True,
+        )
+        self.assertFalse(meta.can_save)
+        self.assertEqual(tracker.num_saved_tokens, 0)
+
+    def test_synchronous_load_preserves_explicit_skip_save(self):
+        tracker = RequestTracker(req_id="r1", token_len=48, allocated_block_ids=[0, 1, 2], num_saved_tokens=0)
+        meta = ReqMeta.from_request_tracker(
+            tracker,
+            cache_transfer_granularity=16,
+            block_hashes=[b"h1", b"h2", b"h3"],
+            load_spec=LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=32, can_load=True),
+            skip_save=True,
+            allow_synchronous_load_save=True,
+        )
+        self.assertFalse(meta.can_save)
+        self.assertEqual(tracker.num_saved_tokens, 0)
+
+    def test_synchronous_load_does_not_advance_past_committed_hashes(self):
+        tracker = RequestTracker(req_id="r1", token_len=48, allocated_block_ids=[0, 1, 2], num_saved_tokens=0)
+        meta = ReqMeta.from_request_tracker(
+            tracker,
+            cache_transfer_granularity=16,
+            block_hashes=[b"h1", b"h2"],
+            load_spec=LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=32, can_load=True),
+            allow_synchronous_load_save=True,
+        )
+        self.assertFalse(meta.can_save)
+        self.assertEqual(tracker.num_saved_tokens, 0)
+
     def test_from_request_tracker_partial_tokens_discarded(self):
         tracker = RequestTracker(
             req_id="r1",
