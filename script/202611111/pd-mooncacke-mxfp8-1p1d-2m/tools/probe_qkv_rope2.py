@@ -25,9 +25,26 @@ trials = [
 ]
 for label, qs, hn in trials:
     try:
-        out = op(qkv, qw, kw, cos, sin, slots, q_out, cache_k, cache_v,
-                 qkv_size=qs, head_nums=hn, epsilon=1e-6, cache_mode="PA")
-        print("OK", label, [tuple(o.shape) if hasattr(o, "shape") else o for o in out] if isinstance(out, (list, tuple)) else out)
+        out = op(
+            qkv,
+            qw,
+            kw,
+            cos,
+            sin,
+            slots,
+            q_out,
+            cache_k,
+            cache_v,
+            qkv_size=qs,
+            head_nums=hn,
+            epsilon=1e-6,
+            cache_mode="PA",
+        )
+        print(
+            "OK",
+            label,
+            [tuple(o.shape) if hasattr(o, "shape") else o for o in out] if isinstance(out, (list, tuple)) else out,
+        )
         break
     except Exception as e:
         print("ERR", label, "::", str(e).splitlines()[0][:280])

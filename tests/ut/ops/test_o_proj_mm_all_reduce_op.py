@@ -7,10 +7,10 @@ import torch
 from tests.ut.base import TestBase
 from vllm_ascend.ops.linear_op import OProjMMAllReduceOp
 
+
 # The op checks scheme membership by class name (import-cycle avoidance),
 # so the fake quant method must carry the real class name.
 class AscendW8A8DynamicLinearMethod:
-
     act_quant_type = torch.int8
 
     def __init__(self):

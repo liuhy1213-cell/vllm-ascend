@@ -41,7 +41,6 @@ and context parallelism remain unsupported.
 
 import torch
 import torch_npu
-
 from vllm.model_executor.layers.attention import Attention
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -313,9 +312,7 @@ class IQuestQ1AscendAttention(Attention):
         kwargs["attn_backend"] = IQuestQ1AscendAttentionBackend
         super().__init__(*args, **kwargs)
         if self.head_size_v != self.head_size:
-            raise NotImplementedError(
-                "IQuest-Q1 learned sinks require equal query, key and value head sizes"
-            )
+            raise NotImplementedError("IQuest-Q1 learned sinks require equal query, key and value head sizes")
         if tuple(sink_key.shape) != (self.num_kv_heads, self.head_size):
             raise ValueError(
                 "IQuest-Q1 sink key must have shape "

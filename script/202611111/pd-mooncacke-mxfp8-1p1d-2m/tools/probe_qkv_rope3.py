@@ -18,14 +18,26 @@ cache_v = torch.randn(2048, HKV, D, dtype=torch.bfloat16, device=dev)
 snapshot = cache_k[:B].clone()
 
 op = torch_npu.npu_qkv_rms_norm_rope_cache
-out = op(qkv, qw, kw, cos, sin, slots, q_out, cache_k, cache_v,
-         qkv_size=[B, HKV, D, 3], head_nums=[HQ, HKV, D],
-         epsilon=1e-6, cache_mode="PA")
+out = op(
+    qkv,
+    qw,
+    kw,
+    cos,
+    sin,
+    slots,
+    q_out,
+    cache_k,
+    cache_v,
+    qkv_size=[B, HKV, D, 3],
+    head_nums=[HQ, HKV, D],
+    epsilon=1e-6,
+    cache_mode="PA",
+)
 torch.npu.synchronize()
 print("call returned:", out)
-print("q_out finite:", torch.isfinite(q_out).all().item(),
-      "q_out nonzero:", q_out.abs().sum().item() > 0)
+print("q_out finite:", torch.isfinite(q_out).all().item(), "q_out nonzero:", q_out.abs().sum().item() > 0)
 print("cache rows changed:", not torch.equal(cache_k[:B], snapshot))
+
 
 # ---- reference: split -> per-head rmsnorm -> NeoX rope ----
 def rms_norm_head(x, g):  # x [B, H, D], g [D]
@@ -33,11 +45,13 @@ def rms_norm_head(x, g):  # x [B, H, D], g [D]
     var = xf.pow(2).mean(-1, keepdim=True)
     return (xf * torch.rsqrt(var + 1e-6) * g.float()).to(x.dtype)
 
+
 def rope_neox(x, cos, sin):  # x [B, H, D], cos/sin [B, D]
-    x1, x2 = x[..., : D // 2], x[..., D // 2:]
-    c1, c2 = cos[:, : D // 2].unsqueeze(1), cos[:, D // 2:].unsqueeze(1)
-    s1, s2 = sin[:, : D // 2].unsqueeze(1), sin[:, D // 2:].unsqueeze(1)
+    x1, x2 = x[..., : D // 2], x[..., D // 2 :]
+    c1, c2 = cos[:, : D // 2].unsqueeze(1), cos[:, D // 2 :].unsqueeze(1)
+    s1, s2 = sin[:, : D // 2].unsqueeze(1), sin[:, D // 2 :].unsqueeze(1)
     return torch.cat([x1 * c1 - x2 * s1, x1 * s2 + x2 * c2], dim=-1)
+
 
 q_r, k_r, v_r = qkv.split([q_size, kv_size, kv_size], dim=-1)
 q_h = rms_norm_head(q_r.view(B, HQ, D), qw)

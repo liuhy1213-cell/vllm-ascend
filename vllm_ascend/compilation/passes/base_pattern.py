@@ -100,9 +100,7 @@ class BasePattern(ABC):
                 register_kwargs["extra_check"] = extra_check
             if search_fn_pattern is not None:
                 register_kwargs["search_fn_pattern"] = search_fn_pattern
-            pm.register_replacement(
-                pattern_fn, replacement_fn, example_inputs, pm.fwd_only, pm_pass, **register_kwargs
-            )
+            pm.register_replacement(pattern_fn, replacement_fn, example_inputs, pm.fwd_only, pm_pass, **register_kwargs)
             registered.add(pattern_id)
 
         if pattern_id not in _registered_patterns:

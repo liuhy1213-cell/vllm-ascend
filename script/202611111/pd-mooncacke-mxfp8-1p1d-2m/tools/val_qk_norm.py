@@ -62,16 +62,14 @@ eps = 1e-6
 
 def ref_chain(qkv):
     q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
-    q = torch_npu.npu_rms_norm(
-        q.view(T, QH, D).contiguous().to(qg.dtype), qg, eps)[0]
-    k = torch_npu.npu_rms_norm(
-        k.view(T, KVH, D).contiguous().to(kg.dtype), kg, eps)[0]
+    q = torch_npu.npu_rms_norm(q.view(T, QH, D).contiguous().to(qg.dtype), qg, eps)[0]
+    k = torch_npu.npu_rms_norm(k.view(T, KVH, D).contiguous().to(kg.dtype), kg, eps)[0]
     return q, k, v
 
 
 def tri_chain(qkv):
     q, k = strided_qk_norm(qkv, qg, kg, QH, KVH, D, eps)
-    v = qkv[:, q_size + kv_size:]
+    v = qkv[:, q_size + kv_size :]
     return q, k, v
 
 
@@ -84,4 +82,4 @@ for name, fn in [("ref", ref_chain), ("triton", tri_chain)]:
     for _ in range(N):
         fn(qkv)
     torch.npu.synchronize()
-    print(f"{name:7s} {(time.perf_counter()-t0)/N*1e6:8.1f} us/call (T={T})")
+    print(f"{name:7s} {(time.perf_counter() - t0) / N * 1e6:8.1f} us/call (T={T})")

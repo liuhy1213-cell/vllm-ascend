@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Keep unproposed V2 draft slots invalid, including reused request slots."""
+
 from functools import wraps
 
 
 def patch_request_state_draft_tokens(request_state_cls=None):
     if request_state_cls is None:
         from vllm.v1.worker.gpu.states import RequestState
+
         request_state_cls = RequestState
     original = request_state_cls.add_request
     if getattr(original, "_ascend_invalid_draft_slots", False):

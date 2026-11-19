@@ -74,9 +74,7 @@ def build_pass(pass_module, device_type, fuse_add_rms_norm_mx_quant=True):
         patch.object(pass_module, "enable_custom_op", return_value=False),
         patch.object(pass_module.BasePattern, "register", record),
     ):
-        pass_module.AddRMSNormQuantFusionPass(
-            make_vllm_config(), fuse_add_rms_norm_mx_quant=fuse_add_rms_norm_mx_quant
-        )
+        pass_module.AddRMSNormQuantFusionPass(make_vllm_config(), fuse_add_rms_norm_mx_quant=fuse_add_rms_norm_mx_quant)
     return calls
 
 
@@ -93,9 +91,7 @@ def test_three_op_mx_pattern_registered_before_two_op_pattern(pass_module):
         names = [name for name, registered_eps in calls if registered_eps == eps]
         assert "AddResidualRMSNormDynamicMXQuantPattern" in names
         assert "RMSNormDynamicMXQuantPattern" in names
-        assert names.index("AddResidualRMSNormDynamicMXQuantPattern") < names.index(
-            "RMSNormDynamicMXQuantPattern"
-        )
+        assert names.index("AddResidualRMSNormDynamicMXQuantPattern") < names.index("RMSNormDynamicMXQuantPattern")
 
     # The epsilon-less form is only valid for the schema default (1e-6).
     for eps in (1e-5, 1e-6):

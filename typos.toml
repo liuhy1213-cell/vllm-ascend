@@ -165,6 +165,7 @@ extend-ignore-words-re = []
 extend-ignore-re = []
 
 [type.sh.extend-identifiers]
+ATB_OPSRUNNER_KERNEL_CACHE_GLOABL_COUNT = "ATB_OPSRUNNER_KERNEL_CACHE_GLOABL_COUNT"
 stap = "stap"
 ot = "ot"
 

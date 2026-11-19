@@ -55,7 +55,6 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheSpec
 
 
-
 # KV cache MXFP8 scale layouts, PA_NZ flavor (QFA layout_kv="PA_NZ"; golden
 # reference: quant_flash_attn_golden.py "PA_NZ: fp8=[Bn,N,D//32,Bs,32],
 # Kscale=[Bn,N,Bs//16,D//64,16,2], Vscale=[Bn,N,D//16,Bs//64,16,2]"). The
@@ -949,12 +948,10 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         if sink_key is not None:
             num_actual_tokens = attn_metadata.num_actual_tokens
             group = self.num_heads // self.num_kv_heads
-            q = query[:num_actual_tokens].reshape(
-                num_actual_tokens, self.num_kv_heads, group, self.head_size
+            q = query[:num_actual_tokens].reshape(num_actual_tokens, self.num_kv_heads, group, self.head_size)
+            sink_logits = ((q.float() * sink_key.float().unsqueeze(1)).sum(-1) * self.scale).reshape(
+                num_actual_tokens, self.num_heads
             )
-            sink_logits = (
-                (q.float() * sink_key.float().unsqueeze(1)).sum(-1) * self.scale
-            ).reshape(num_actual_tokens, self.num_heads)
 
         record_attention_compute_start()
 

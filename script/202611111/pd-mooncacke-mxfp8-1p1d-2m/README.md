@@ -22,7 +22,7 @@ P 就绪 ~2.5 min、D ~4 min，proxy `/healthcheck` 200、两次冒烟通过）�
 
 ## 1. 目录结构
 
-```
+```text
 pd-mooncacke-mxfp8-1p1d-2m/
 ├── README.md            # 本文件（唯一现行 runbook）
 ├── docker_start.sh      # bash docker_start.sh [p|d]   建角色容器（--rm，shm 64g）
@@ -40,7 +40,7 @@ pd-mooncacke-mxfp8-1p1d-2m/
 
 ## 2. 拓扑与端口
 
-```
+```text
 client ──► 46.181:1999 (proxy) ──► prefill 46.181:7100 (TP8, kv_producer 28010)
                                         │ Mooncake 实时 KV 传输
                                         ▼
@@ -192,7 +192,7 @@ docker exec pd-mooncacke-p pkill -f '[m]ooncake_master'
 npu-smi info -t proc-mem -i 0
 ```
 
-不要用 `pkill -f 'VLLM::|vllm serve'` 这种**内联**写法：模式串会命中执行它自己的 shell，
+不要用 `pkill -f 'VLLM::\|vllm serve'` 这种**内联**写法：模式串会命中执行它自己的 shell，
 把会话连同命令一起杀掉（2026-11-10 实踩，命令静默中断）。
 
 **假绿**：进程列表里有 `vllm serve`、但 7100 无监听且 NPU 不占卡 = 上次启动死在 spawn 阶段的
@@ -290,48 +290,48 @@ P `batched-tokens 32768 / seqs 32`，D `batched-tokens 256 / seqs 64`；P 侧补
 ## 10. 变更记录
 
 - **2026-11-11 15:03 — decode 图捕获上限 256 → 128（仅改脚本，服务未重启）**
-  - `decode/d.sh`：`cudagraph_capture_sizes` 由 17 档
+    - `decode/d.sh`：`cudagraph_capture_sizes` 由 17 档
     `[1,2,4,8,16,24,32,48,64,80,96,112,128,160,192,224,256]` 截断为 13 档
     `[1,2,4,8,16,24,32,48,64,80,96,112,128]`，`cudagraph_mode` 仍为 `FULL_DECODE_ONLY`
-  - 影响：单步 token 数 >128 的批（如 `max-num-seqs 64` × MTP depth 3 满载 = 256）会回落到
+    - 影响：单步 token 数 >128 的批（如 `max-num-seqs 64` × MTP depth 3 满载 = 256）会回落到
     eager 路径；高并发时段 TPOT 会有抬升，低并发不受影响。若后续要跑满 64 并发，先测这一档
 - **2026-11-11 14:55 — 三改：启动命令与 4m 站逐项对齐（仅改脚本，服务未重启）**
-  - `prefill/p.sh`：`--max-num-seqs 16 → 32`；`--additional-config` 增补
+    - `prefill/p.sh`：`--max-num-seqs 16 → 32`；`--additional-config` 增补
     `enable_flashcomm1:true`、`enable_cpu_binding:true`、`multistream_overlap_shared_expert:true`；
     新增 `--async-scheduling`；删除 `export VLLM_WORKER_MULTIPROC_METHOD=spawn`（走 vLLM 默认 `fork`，
     与 4m 的 `p0.sh`/`d0.sh` 一致）
-  - `decode/d.sh`：`--max-num-batched-tokens 1024 → 256`；删除 `--kv-cache-memory 34359738368`
+    - `decode/d.sh`：`--max-num-batched-tokens 1024 → 256`；删除 `--kv-cache-memory 34359738368`
     （4m 注释为“不需要指定”，改由 `--gpu-memory-utilization 0.94` 自动推导）
-  - 未对齐项（有意保留）：`--quantization ascend`（4m 是 bf16 无此参数）、TP8 vs TP16、
+    - 未对齐项（有意保留）：`--quantization ascend`（4m 是 bf16 无此参数）、TP8 vs TP16、
     P `gpu-memory-utilization 0.90`、D 13 档 capture sizes（1…128）、`--profiler-config` 输出目录
-  - 影响：**运行中的 P/D 引擎仍是旧配置**，需按 §4 重启后生效；重启前先看
+    - 影响：**运行中的 P/D 引擎仍是旧配置**，需按 §4 重启后生效；重启前先看
     `--kv-cache-memory` 取消 pin 后 D 侧 `Available KV cache memory` 是否满足 524288 并发
 - **2026-11-11 11:44 — 迁移到新机器并成功拉起**
-  - 站点迁到 **P=`10.222.46.181` (sjsbg-00004) / D=`10.222.47.74` (sjsbg-00003)**；
+    - 站点迁到 **P=`10.222.46.181` (sjsbg-00004) / D=`10.222.47.74` (sjsbg-00003)**；
     `docker_start.sh`（P_IP/D_IP）、`p.sh`/`d.sh`（`local_ip` + `--host`）、
     `run_proxy.sh`（prefiller/decoder）、`mooncake/mooncake.json`（master=46.181:50088）全部改字面值
-  - 旧容器（11-10 10:34 创建，`/pd` 仍绑在已删除的 `deploy/pd-mooncacke-mxfp8-1p1d-2m` 旧路径上）
+    - 旧容器（11-10 10:34 创建，`/pd` 仍绑在已删除的 `deploy/pd-mooncacke-mxfp8-1p1d-2m` 旧路径上）
     引擎为僵尸态、无端口监听，已 `docker rm -f` 后用 `docker_start.sh` 重建（`/pd` = 本目录真实 bind）
-  - **首次拉起失败**：`docker_start.sh` 的 `-e PYTHONPATH=/workspace` 覆盖镜像 PYTHONPATH →
+    - **首次拉起失败**：`docker_start.sh` 的 `-e PYTHONPATH=/workspace` 覆盖镜像 PYTHONPATH →
     spawn worker `No module named 'acl'`；删除该行并重建容器后正常（见 §8）
-  - 实测：P ~2.5 min 就绪（KV 39.00 GiB / 929,280 tokens / 1.77×）、D ~4 min 就绪
+    - 实测：P ~2.5 min 就绪（KV 39.00 GiB / 929,280 tokens / 1.77×）、D ~4 min 就绪
     （753,920 tokens / 1.44×）；proxy `/healthcheck` 200；冒烟 57 token，冷启动 30 s、二次 0.59 s
-  - 日志：`logs/prefill|decode/engine-20261111_114023.log`、`logs/proxy/proxy.log`
-  - 旧机器 42.240 / 41.88 现被 4m 站占用，本站不再使用
-  - 文档明确：**`/workspace` 挂载的是 vllm-ascend 代码仓**（示例路径
+    - 日志：`logs/prefill|decode/engine-20261111_114023.log`、`logs/proxy/proxy.log`
+    - 旧机器 42.240 / 41.88 现被 4m 站占用，本站不再使用
+    - 文档明确：**`/workspace` 挂载的是 vllm-ascend 代码仓**（示例路径
     `/mnt/sfs_turbo/work/chensq/infer/iq-vllm-bf16/vllm-ascend`）；当前 `SFS_REPO` 指向该仓的
     `releases/v0.30.0` worktree `pd-mooncacke-20261110`（同提交 `0b2829930` + 3 个本地部署补丁）
 - **2026-11-10 21:07 — 按新配置成功拉起并验证**
-  - P `--max-num-seqs 16`；D `--max-num-batched-tokens 1024 --max-num-seqs 64`；两侧 `--max-model-len 524288`
-  - 实测：P ~2 min 就绪、D ~3.5 min 就绪；冒烟 1.6 s / 57 token；HBM P 88 GB、D 82 GB
-  - 日志：`logs/prefill|decode/engine-20261110_210721.log`、`logs/proxy/proxy.log`
+    - P `--max-num-seqs 16`；D `--max-num-batched-tokens 1024 --max-num-seqs 64`；两侧 `--max-model-len 524288`
+    - 实测：P ~2 min 就绪、D ~3.5 min 就绪；冒烟 1.6 s / 57 token；HBM P 88 GB、D 82 GB
+    - 日志：`logs/prefill|decode/engine-20261110_210721.log`、`logs/proxy/proxy.log`
 - **2026-11-10 21:04 — 修复 `/pd/logs` 悬空软链导致的启动中断**（`mkdir` 已改容错；farm 三处改指本目录 `logs/`）
 - **2026-11-10 20:4x — 目录整改**
-  - `launch_static.sh` → `p.sh`/`d.sh`；`run_proxy.sh` 去 `env.sh` 依赖改字面值；
+    - `launch_static.sh` → `p.sh`/`d.sh`；`run_proxy.sh` 去 `env.sh` 依赖改字面值；
     `docker_start.sh` 重写为角色参数式（旧 bare 版归档）；`run_master.sh` 日志改绝对路径
-  - 环境变量按 4m 站口径精简（30 → 21 行 export）
-  - 旧编排层 / 一次性脚本 / 压测脚本 / 历史文档移入 `archive/`；嵌套重复目录收进
+    - 环境变量按 4m 站口径精简（30 → 21 行 export）
+    - 旧编排层 / 一次性脚本 / 压测脚本 / 历史文档移入 `archive/`；嵌套重复目录收进
     `archive/dup-snapshot-20261109/`（确认无用可 `rm -rf`）
-  - `p.sh`/`d.sh` 开头补入残留清理块（与 4m 站同款，`set +e` 包裹）
+    - `p.sh`/`d.sh` 开头补入残留清理块（与 4m 站同款，`set +e` 包裹）
 - 11-10 之前的历史见 `archive/docs/DEPLOY.完整归档.md`（部署步骤 + 配置归档）与
   `archive/docs/REPORT.prof沙盒.md`（性能优化验收）。

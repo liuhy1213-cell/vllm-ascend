@@ -820,10 +820,7 @@ class AscendModelSlimConfig(QuantizationConfig):
         """
         from vllm.model_executor.layers.attention import Attention
 
-        return (
-            isinstance(layer, Attention)
-            and getattr(layer, "sliding_window", None) is None
-        )
+        return isinstance(layer, Attention) and getattr(layer, "sliding_window", None) is None
 
     @property
     def enable_mxfp_c8_quant(self) -> bool:

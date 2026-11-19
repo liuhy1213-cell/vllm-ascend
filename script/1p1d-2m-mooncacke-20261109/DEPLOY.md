@@ -9,7 +9,7 @@
 
 ## 0. 拓扑与约定
 
-```
+```text
 client ──► proxy:1999(new2) ──► prefill:7100(new2, kv_producer 28010)
                                    │ Mooncake 实时 KV 传输
                                    ▼
@@ -96,9 +96,9 @@ curl -s http://10.222.42.240:1999/v1/chat/completions \
 ```bash
 # 引擎（两台各自容器内；必须带大写 VLLM:: 才能杀到 worker 的 proctitle）
 docker exec pd-mooncacke-p bash -c "pkill -TERM -f 'vllm serve'; sleep 8; \
-  pkill -KILL -f 'VLLM::|vllm serve'"
+  pkill -KILL -f 'VLLM::\|vllm serve'"
 docker exec pd-mooncacke-d bash -c "pkill -TERM -f 'vllm serve'; sleep 8; \
-  pkill -KILL -f 'VLLM::|vllm serve'"
+  pkill -KILL -f 'VLLM::\|vllm serve'"
 # proxy / master（new2）
 docker exec pd-mooncacke-p pkill -f load_balance_proxy_server_example
 docker exec pd-mooncacke-p pkill -f '[m]ooncake_master'
@@ -111,9 +111,10 @@ docker exec pd-mooncacke-p pkill -f '[m]ooncake_master'
 |---|---|---|
 | worker spawn 阶段 `ModuleNotFoundError: No module named 'acl'`，EngineCore 卡死 | `export PYTHONPATH=/workspace` 整体覆盖冲掉了 CANN set_env 注入的 toolkit python 路径（spawn worker 里 camem.py `from acl.rt import memcpy` 失败，事故现场 P 侧 14:44 CST） | launch_static.sh 已改为追加式 `${PYTHONPATH:-}:/workspace`；若再见到覆盖式写法即回退此坑 |
 | decode 启动 pydantic 报 "no config.json" | D 侧 eagle 草稿 `/models/IQuest-Q1/mtp` 不存在（容器 /models 只链了量化主模型） | 补 `ln -sfn /mnt/sfs_turbo/models/IQuest-Q1 /models/IQuest-Q1`（容器内） |
-| 进程列表有 `vllm serve` 但 7100 无监听、NPU 无占卡 | **假绿**：上次启动死在 spawn 阶段的残留僵尸（Ctrl+C 只杀了会话没杀引擎） | 先 `pkill -KILL -f 'VLLM::|vllm serve'` 清干净、确认 NPU 释放，再重启 |
+| 进程列表有 `vllm serve` 但 7100 无监听、NPU 无占卡 | **假绿**：上次启动死在 spawn 阶段的残留僵尸（Ctrl+C 只杀了会话没杀引擎） | 先 `pkill -KILL -f 'VLLM::\|vllm serve'` 清干净、确认 NPU 释放，再重启 |
 
 其他注意：
+
 - 同机多容器 host 网络共享端口表（7100/1999/50088/28010/29010），起引擎前先 `ss -tlnp` 查占用。
 - 本站可能与其它会话并发操作：动引擎前先看进程，杀进程前确认 pid 归属。
 - master 必须先于引擎启动（引擎初始化即连 50088）。
@@ -129,6 +130,7 @@ docker exec pd-mooncacke-p pkill -f '[m]ooncake_master'
   --port 50088 --eviction_high_watermark_ratio 0.9 \
   --eviction_ratio 0.1 --default_kv_lease_ttl 11000
 ```
+
 - 由 `bash /pd/mooncake/run_master.sh` 拉起；配置 `/pd/mooncake/mooncake.json`：
   master_server_address=10.222.42.240:50088、global_segment_size=24GB、
   metadata_server=P2PHANDSHAKE、protocol=ascend
@@ -175,12 +177,14 @@ docker exec pd-mooncacke-p pkill -f '[m]ooncake_master'
 ### 6.4 Proxy（P0，new2:1999）
 
 启动：`docker exec -d pd-mooncacke-p bash /pd/run_proxy.sh`
+
 - 镜像自带 `examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py`
 - 路由：prefill=10.222.42.240:7100，decode=10.222.41.88:7100
 
 ## 7. 配置速查与恢复生产值
 
 当前为 **4.4/4.5 纯P/纯D 配比测试冻结值**。恢复生产值（脚本头部注释原话）：
+
 - P：`--max-num-seqs 32 --max-num-batched-tokens 8192 --max-model-len 131072`
 - D：`--max-num-seqs 256 --max-num-batched-tokens 1024`
 - 同步清理 `env.override.sh` 尾部"4.4/4.5 配比测试"冻结块（PREFILL_MAX_NUM_SEQS=8 等），
@@ -192,6 +196,7 @@ docker exec pd-mooncacke-p pkill -f '[m]ooncake_master'
 
 容器本地 `engine-current.log`（UTC 03:48）记录的一次成功启动，与上文冻结配置
 **不是一套**，注意区分：
+
 - 端口 7200；max_model_len 65535；max_num_batched_tokens 16384；max_num_seqs 64；block_size **512**
 - **KV C8 启用**：`--kv-cache-dtype mxfp8 --kv-cache-dtype-skip-layers sliding_window`
 - 连接器 **MooncakeConnectorV1**（非 MooncakeHybridConnector）+ AscendStoreConnector

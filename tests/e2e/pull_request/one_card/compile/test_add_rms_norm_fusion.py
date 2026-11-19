@@ -103,9 +103,7 @@ def test_add_rms_norm_fusion(dtype, hidden_size, num_tokens, eps, tiny_model_dir
     torch.set_default_dtype(dtype)
     torch.manual_seed(1)
 
-    vllm_config = VllmConfig(
-        model_config=ModelConfig(model=tiny_model_dir, dtype=dtype)
-    )
+    vllm_config = VllmConfig(model_config=ModelConfig(model=tiny_model_dir, dtype=dtype))
 
     with vllm.config.set_current_vllm_config(vllm_config):
         update_environment_variables(
