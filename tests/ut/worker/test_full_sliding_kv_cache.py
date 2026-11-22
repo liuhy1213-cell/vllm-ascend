@@ -67,7 +67,7 @@ def _specs(cache_config):
     return {name: group.kv_cache_spec for group in cache_config.kv_cache_groups for name in group.layer_names}
 
 
-def _qfa_pool(neutral=True, full_mx=False):
+def _qfa_pool(neutral=True, full_mx=None):
     config = _config()
     config.model_config.hf_text_config.model_type = "iquest_q1"
     config.cache_config.cache_dtype = "mxfp8"
@@ -102,8 +102,8 @@ def _qfa_pool(neutral=True, full_mx=False):
         )
     }
     config.compilation_config = SimpleNamespace(static_forward_context=context)
-    if full_mx:
-        config.additional_config.update(c8_q_quant_mode="per_token_group", c8_full_mx_scale_alg=1)
+    if full_mx is not None:
+        config.additional_config.update(c8_q_quant_mode="per_token_group", c8_full_mx_scale_alg=full_mx)
         context["full"].impl.q_quant_mode = "per_token_group"
         context["full"].v_cache_scale.fill_(125)
         context["full"]._c8_v_cache_scale = torch.full((128,), 127, dtype=torch.uint8)
@@ -112,7 +112,7 @@ def _qfa_pool(neutral=True, full_mx=False):
 
 @pytest.mark.parametrize("neutral", [False, True])
 @pytest.mark.parametrize("use_v2", [False, True])
-@pytest.mark.parametrize("full_mx", [False, True])
+@pytest.mark.parametrize("full_mx", [None, 0, 1])
 def test_qfa_pool_budget_matches_shared_packet_capability(monkeypatch, neutral, use_v2, full_mx):
     config, cache, _ = _qfa_pool(neutral, full_mx)
     worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
@@ -127,7 +127,7 @@ def test_qfa_pool_budget_matches_shared_packet_capability(monkeypatch, neutral, 
     assert worker._scale_kv_cache_memory_for_multi_group(3000) == (3000 if use_v2 and neutral else 1000)
 
 
-@pytest.mark.parametrize("full_mx", [False, True])
+@pytest.mark.parametrize("full_mx", [None, 0, 1])
 def test_qfa_packets_and_bf16_draft_share_page_geometry_and_recycle(monkeypatch, full_mx):
     config, cache, context = _qfa_pool(full_mx=full_mx)
     allocate = Mock(side_effect=lambda size: torch.zeros(size, dtype=torch.int8))
@@ -146,7 +146,7 @@ def test_qfa_packets_and_bf16_draft_share_page_geometry_and_recycle(monkeypatch,
     allocate.assert_called_once_with(cache.kv_cache_tensors[0].size)
     assert all(isinstance(t, torch.Tensor) for t in raw.values())
     assert len({t.data_ptr() for t in raw.values()}) == 1
-    ratio = 1 if full_mx else 4
+    ratio = 1 if full_mx is not None else 4
     views = attn_utils._reshape_kv_cache_v2(groups, raw, "mxfp8", [512 // ratio, 512, 128], {}, cache)
     pages = raw["full"].view(cache.num_blocks, -1)
     full, swa, draft = views["full"], views["swa"], views["draft"]
@@ -178,8 +178,9 @@ def test_qfa_packets_and_bf16_draft_share_page_geometry_and_recycle(monkeypatch,
     assert torch.all(draft[0][20:24] == 1) and torch.all(draft[1][20:24] == 2)
 
 
-def test_full_mx_pool_requires_neutral_effective_scale_bytes():
-    config, cache, context = _qfa_pool(full_mx=True)
+@pytest.mark.parametrize("full_mx", [0, 1])
+def test_full_mx_pool_requires_neutral_effective_scale_bytes(full_mx):
+    config, cache, context = _qfa_pool(full_mx=full_mx)
     assert can_share_full_and_sliding_kv_cache(config, _specs(cache).values())
     del context["full"]._c8_v_cache_scale
     assert not can_share_full_and_sliding_kv_cache(config, _specs(cache).values())

@@ -684,6 +684,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     q_quant_mode: str = "per_token_group"
     v_quant_mode: str = "per_channel"
     mx_scale_alg: int = 0
+    full_mx_recipe: bool = False
     qfa_p_scale: torch.Tensor | None = None
     k_offset_mode: str = "none"
     c8_qk_rotation: str = "none"
@@ -900,7 +901,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         attn_output = result[0] if isinstance(result, tuple) else result
         attn_output = attn_output.view(num_tokens, self.num_heads, self.head_size)
         v_output_scale = None
-        if self.mx_scale_alg == 1:
+        if self.full_mx_recipe:
             owner = self
             if self.kv_sharing_target_layer_name is not None:
                 owner = self.vllm_config.compilation_config.static_forward_context[
@@ -910,7 +911,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         if sink_key is not None or v_output_scale is not None:
             from vllm_ascend.ops.triton.sink import qfa_sink_apply_triton
 
-            # Full alg1 keeps its Qhat sink; SWA/default MX keeps raw BF16 Q.
+            # Full's explicit MX recipe uses Qhat; SWA/default MX uses raw BF16 Q.
             # QFA LSE is head-major [H, T].
             qfa_sink_apply_triton(
                 sink_query,
@@ -989,7 +990,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
 
         # Retain TND group scales for the sink before QFA's N2TGD conversion.
         sink_query_scale = None
-        if self.mx_scale_alg == 1:
+        if self.full_mx_recipe:
             sink_query = quant_query
             sink_query_scale = query_scale
 

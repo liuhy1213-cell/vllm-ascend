@@ -11,6 +11,7 @@ import importlib.util
 import runpy
 import sys
 import unittest
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -83,20 +84,22 @@ class TestC8QKHadamardNPU(unittest.TestCase):
             torch.testing.assert_close(bf16.cpu().float(), expected.bfloat16().float(), rtol=0.008, atol=2e-5)
             print("FHT_PASS", tuple(source.shape), tuple(source.stride()), flush=True)
 
-    def test_full_mx_alg1_hadamard_cache_lse_sink_and_graph(self):
+    def test_full_mx_hadamard_cache_lse_sink_and_graph(self):
         backend = self.helpers.AscendC8MXFPAttentionBackendImpl
         p_scale = torch.tensor([448.0], dtype=torch.float32, device="npu")
-        for q_len in (1, 6, 129):
-            with self.subTest(q_len=q_len):
+        for scale_alg, q_len in product((0, 1), (1, 6, 129)):
+            with self.subTest(scale_alg=scale_alg, q_len=q_len):
                 with (
-                    patch.object(backend, "mx_scale_alg", 1),
+                    patch.object(backend, "mx_scale_alg", scale_alg),
+                    patch.object(backend, "full_mx_recipe", True),
                     patch.object(backend, "c8_qk_rotation", "hadamard"),
                     patch.object(backend, "qfa_p_scale", p_scale),
                     patch.object(backend, "qfa_v_output_scale", torch.ones(2, 128, device="npu"), create=True),
                 ):
                     case = self.swa_fixture.make_case(q_len, None, kv_len=529)
                 # Keep the selected recipe on this instance after fixture setup.
-                case.impl.mx_scale_alg = 1
+                case.impl.mx_scale_alg = scale_alg
+                case.impl.full_mx_recipe = True
                 case.impl.c8_qk_rotation = "hadamard"
                 case.impl.qfa_p_scale = p_scale
                 case.impl.qfa_v_output_scale = case.scales.reshape(2, 128)
@@ -105,11 +108,14 @@ class TestC8QKHadamardNPU(unittest.TestCase):
                 case.layer._c8_rotated_sink_key = self.rotate(case.layer.sink_key, output_dtype=torch.float32)
                 qrot, krot = self.rotate(case.query), self.rotate(case.key)
 
-                def cpu_quant(source):
+                def cpu_quant(source, scale_alg=scale_alg):
                     data = source.cpu().float().reshape(*source.shape[:-1], 4, 32)
-                    exponent = torch.ceil(torch.log2(data.abs().amax(-1) / 448.0))
+                    amax = data.abs().amax(-1)
+                    exponent = (
+                        torch.ceil(torch.log2(amax / 448.0)) if scale_alg == 1 else torch.floor(torch.log2(amax)) - 8
+                    )
                     scales = torch.exp2(exponent)
-                    payload = (data / scales[..., None]).to(torch.float8_e4m3fn).reshape(source.shape)
+                    payload = (data / scales[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn).reshape(source.shape)
                     return (
                         payload,
                         (exponent + 127).to(torch.uint8),
@@ -190,7 +196,7 @@ class TestC8QKHadamardNPU(unittest.TestCase):
                     case.metadata.qfa_shared_metadata_cache = {}
                     self.swa_fixture.run_case(case)
                     torch.testing.assert_close(actual, case.output, rtol=0, atol=0)
-                print("FULL_MX_ALG1_H128_PASS", q_len, flush=True)
+                print("FULL_MX_H128_PASS", scale_alg, q_len, flush=True)
 
     def make_case(self, sliding):
         torch.manual_seed(20261122)

@@ -1000,7 +1000,7 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     c8_packets = getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) == "mxfp8" and (
         additional.get("c8_q_quant_mode") == "per_token_head"
         or additional.get("c8_q_quant_mode") == "per_token_group"
-        and additional.get("c8_full_mx_scale_alg") == 1
+        and additional.get("c8_full_mx_scale_alg") in (0, 1)
     )
     if not c8_packets and getattr(text_config, "model_type", None) != "gemma4_text":
         return False

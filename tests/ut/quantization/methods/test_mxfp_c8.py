@@ -1,3 +1,4 @@
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -371,18 +372,21 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
             c8_q_quant_mode="per_token_group",
             c8_k_quant_mode="per_token_group",
             c8_v_quant_mode="per_channel",
-            c8_full_mx_scale_alg=1,
+            c8_full_mx_scale_alg=None,
             c8_qk_rotation="hadamard",
         )
-        for window in (None, 4096):
-            with self.subTest(window=window):
+        for scale_alg, window in product((None, 0, 1), (None, 4096)):
+            with self.subTest(scale_alg=scale_alg, window=window):
+                config.c8_full_mx_scale_alg = scale_alg
                 layer = self._make_layer(with_impl=True)
                 layer.head_size = layer.head_size_v = 128
                 layer.sliding_window = window
                 method = AscendC8MXFPKVCacheAttentionMethod({}, "layer")
                 with patch("vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config", return_value=config):
                     method.create_weights(layer)
-                self.assertEqual(layer.impl.mx_scale_alg, 1 if window is None else 0)
+                full_mx_recipe = scale_alg is not None and window is None
+                self.assertEqual(layer.impl.full_mx_recipe, full_mx_recipe)
+                self.assertEqual(layer.impl.mx_scale_alg, scale_alg if full_mx_recipe else 0)
                 self.assertEqual(layer.impl.q_quant_mode, "per_token_group")
                 self.assertEqual(layer.impl.k_quant_mode, "per_token_group")
                 self.assertEqual(layer.impl.v_quant_mode, "per_channel")
@@ -396,7 +400,7 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
                 ):
                     method.process_weights_after_loading(layer)
                 torch.testing.assert_close(layer.v_cache_scale_float_reciprocal, torch.full((256,), 4.0).bfloat16())
-                if window is None:
+                if full_mx_recipe:
                     self.assertEqual(layer.impl.qfa_p_scale.tolist(), [448.0])
                     self.assertTrue(bool(torch.all(layer._c8_v_cache_scale == 127)))
                     self.assertTrue(bool(torch.all(layer.v_cache_scale == 125)))

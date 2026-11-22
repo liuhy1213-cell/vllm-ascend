@@ -120,9 +120,9 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
             layer.impl.k_quant_mode = "per_token_group" if sliding_mxfp else config.c8_k_quant_mode
             layer.impl.v_quant_mode = self.v_quant_mode
             layer.impl.c8_qk_rotation = rotation
-            layer.impl.mx_scale_alg = (
-                getattr(config, "c8_full_mx_scale_alg", 0) if getattr(layer, "sliding_window", None) is None else 0
-            )
+            full_mx_scale_alg = getattr(config, "c8_full_mx_scale_alg", None)
+            layer.impl.full_mx_recipe = full_mx_scale_alg is not None and getattr(layer, "sliding_window", None) is None
+            layer.impl.mx_scale_alg = full_mx_scale_alg if layer.impl.full_mx_recipe else 0
             # Reserve equal full-layer pages even when tracing selects a subset.
             offset_mode = getattr(config, "c8_k_offset_mode", "none")
             layer.impl.k_offset_reserve = offset_mode != "none" and not sliding_mxfp
@@ -195,7 +195,7 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
         )
         if self.q_quant_mode == "per_token_head":
             layer.impl.qfa_v_descale = torch.ones(layer.num_kv_heads, dtype=torch.float32, device=raw.device)
-        if self.q_quant_mode == "per_token_head" or getattr(getattr(layer, "impl", None), "mx_scale_alg", 0) == 1:
+        if self.q_quant_mode == "per_token_head" or getattr(getattr(layer, "impl", None), "full_mx_recipe", False):
             # Preserve Full's output-side static V restoration and P448.
             layer.impl.qfa_v_output_scale = descale.reshape(layer.num_kv_heads, layer.head_size_v)
             layer.impl.qfa_p_scale = torch.tensor(
