@@ -366,6 +366,41 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
                 self.assertEqual(layer.impl.k_quant_mode, qk_mode)
                 self.assertEqual(layer.impl.v_quant_mode, "per_channel")
 
+    def test_full_mx_algorithm_does_not_change_swa_or_static_v(self):
+        config = SimpleNamespace(
+            c8_q_quant_mode="per_token_group",
+            c8_k_quant_mode="per_token_group",
+            c8_v_quant_mode="per_channel",
+            c8_full_mx_scale_alg=1,
+            c8_qk_rotation="hadamard",
+        )
+        for window in (None, 4096):
+            with self.subTest(window=window):
+                layer = self._make_layer(with_impl=True)
+                layer.head_size = layer.head_size_v = 128
+                layer.sliding_window = window
+                method = AscendC8MXFPKVCacheAttentionMethod({}, "layer")
+                with patch("vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config", return_value=config):
+                    method.create_weights(layer)
+                self.assertEqual(layer.impl.mx_scale_alg, 1 if window is None else 0)
+                self.assertEqual(layer.impl.q_quant_mode, "per_token_group")
+                self.assertEqual(layer.impl.k_quant_mode, "per_token_group")
+                self.assertEqual(layer.impl.v_quant_mode, "per_channel")
+                self.assertEqual(layer.impl.c8_qk_rotation, "hadamard")
+                # Weight loading must keep the checkpoint channel scales.
+                layer.v_cache_scale.data.fill_(125)
+                del layer.impl.c8_qk_rotation  # Rotation is independently covered by the H128 tests.
+                with patch(
+                    "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_current_vllm_config",
+                    return_value=SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16)),
+                ):
+                    method.process_weights_after_loading(layer)
+                torch.testing.assert_close(layer.v_cache_scale_float_reciprocal, torch.full((256,), 4.0).bfloat16())
+                if window is None:
+                    self.assertEqual(layer.impl.qfa_p_scale.tolist(), [448.0])
+                else:
+                    self.assertIsNone(layer.impl.qfa_p_scale)
+
     def test_installs_per_token_mode_on_swapped_impl(self):
         layer = self._make_layer(with_impl=True)
         layer.head_size = layer.head_size_v = 128

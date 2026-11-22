@@ -108,6 +108,19 @@ class TestQFARawSinkLaunch(unittest.TestCase):
         kernel.__getitem__.assert_not_called()
         init.assert_not_called()
 
+    def test_mx_query_passes_group_scales_without_a_float_tensor_copy(self):
+        case = self.make_case()
+        codes = torch.arange(case.tokens * case.heads * 4, dtype=torch.uint8).reshape(case.tokens, case.heads, 2, 2)
+        kernel = MagicMock()
+        self.launch(case, codes, kernel)
+        args, kwargs = kernel.__getitem__.return_value.call_args
+        self.assertEqual(args[1].data_ptr(), codes.data_ptr())
+        self.assertEqual(args[1].shape, (case.tokens, case.heads, 4))
+        self.assertEqual(args[1].dtype, torch.uint8)
+        self.assertEqual(kwargs["Q_SCALE_GROUP_SIZE"], 32)
+        self.assertEqual(kwargs["Q_SCALE_GROUP_STRIDE"], 1)
+        self.assertEqual(kwargs["Q_SCALE_HEAD_STRIDE"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

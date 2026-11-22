@@ -69,12 +69,15 @@ def load_helpers(npu_ops):
     return SimpleNamespace(**namespace)
 
 
-def reference_mx_quant(x, *, dst_type, block_size=32):
-    """CPU scale_alg=0 reference, including the even-padded scale byte."""
+def reference_mx_quant(x, *, dst_type, block_size=32, scale_alg=0):
+    """CPU MX reference, including the even-padded scale byte."""
     shape = x.shape
     blocks = x.float().reshape(*shape[:-1], -1, block_size)
     amax = blocks.abs().amax(-1)
-    exponent = (torch.floor(torch.log2(amax.clamp(min=2.0**-126))) - 8).clamp(-127, 127)
+    if scale_alg == 1:
+        exponent = torch.ceil(torch.log2(amax.clamp(min=2.0**-126) / 448)).clamp(-127, 127)
+    else:
+        exponent = (torch.floor(torch.log2(amax.clamp(min=2.0**-126))) - 8).clamp(-127, 127)
     scale = torch.exp2(exponent)
     quantized = (blocks / scale[..., None]).clamp(-448, 448).to(dst_type).reshape(shape)
     codes = (exponent + 127).to(torch.uint8)

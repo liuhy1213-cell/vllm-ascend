@@ -15,8 +15,7 @@ if Path(sys.path[0]).resolve() == Path(__file__).resolve().parent:
 
 import torch
 import torch_npu
-import triton
-import triton.language as tl
+from vllm.triton_utils import tl, triton
 
 
 class TestQFARawSinkNPU(unittest.TestCase):
@@ -54,7 +53,7 @@ class TestQFARawSinkNPU(unittest.TestCase):
     def run_case(self, case):
         self.sink.qfa_sink_apply_triton(
             case.query,
-            None,
+            getattr(case, "query_scale", None),
             case.attn,
             case.lse,
             case.sink_key,
@@ -68,7 +67,11 @@ class TestQFARawSinkNPU(unittest.TestCase):
 
     def check_case(self, case, before):
         sink = case.sink_key.cpu().float().repeat_interleave(case.heads // case.kv_heads, dim=0)
-        logit = (case.query.cpu().float() * sink[None]).sum(-1) * case.dim**-0.5
+        query = case.query.cpu().float()
+        if hasattr(case, "query_scale"):
+            scales = torch.exp2(case.query_scale.view(torch.uint8).cpu().float().flatten(-2) - 127)
+            query *= scales.repeat_interleave(32, dim=-1)
+        logit = (query * sink[None]).sum(-1) * case.dim**-0.5
         factor = torch.sigmoid(case.lse.cpu().t() - logit)
         expected = (case.attn.cpu().float() * factor[..., None]).bfloat16()
         torch.testing.assert_close(case.output.cpu(), expected, rtol=0.008, atol=0.002)
@@ -129,6 +132,25 @@ class TestQFARawSinkNPU(unittest.TestCase):
         graph.replay()
         torch.npu.synchronize()
         self.check_case(case, before)
+
+    def test_group32_qhat_sink_and_scale_refresh_in_graph(self):
+        case = self.make_case(12, heads=8, kv_heads=2, strided=True)
+        source = case.query * torch.tensor([0.125, 0.5, 2.0, 8.0], device="npu").repeat_interleave(32).bfloat16()
+        case.query, case.query_scale = torch_npu.npu_dynamic_mx_quant(source, dst_type=torch.float8_e4m3fn, scale_alg=1)
+        before = case.attn.clone()
+        for _ in range(3):
+            self.run_case(case)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            self.run_case(case)
+        for multiplier in (1.0, 4.0):
+            q, scales = torch_npu.npu_dynamic_mx_quant(source * multiplier, dst_type=torch.float8_e4m3fn, scale_alg=1)
+            case.query.view(torch.uint8).copy_(q.view(torch.uint8))
+            case.query_scale.view(torch.uint8).copy_(scales.view(torch.uint8))
+            graph.replay()
+            torch.npu.synchronize()
+            self.check_case(case, before)
 
 
 if __name__ == "__main__":

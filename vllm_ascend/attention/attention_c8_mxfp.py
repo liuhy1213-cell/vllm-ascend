@@ -683,6 +683,8 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     k_quant_mode: str = "per_token_group"
     q_quant_mode: str = "per_token_group"
     v_quant_mode: str = "per_channel"
+    mx_scale_alg: int = 0
+    qfa_p_scale: torch.Tensor | None = None
     k_offset_mode: str = "none"
     c8_qk_rotation: str = "none"
     k_offset_reserve: bool = False
@@ -844,6 +846,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         output: torch.Tensor,
         sink_query: torch.Tensor | None = None,
         sink_key: torch.Tensor | None = None,
+        sink_query_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         key, value, key_scale, value_scale = kv_cache
         # The K/V caches are already the packet-packed PA_NZ 5-D strided
@@ -870,7 +873,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             value_scale,
             QFA_QUANT_MODE_MXFP8,
             block_table=attn_metadata.block_tables,
-            p_scale=None,
+            p_scale=self.qfa_p_scale,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_kv=None,
             seqused_q=None,
@@ -899,11 +902,11 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         if sink_key is not None:
             from vllm_ascend.ops.triton.sink import qfa_sink_apply_triton
 
-            # QFA LSE is head-major [H, T]. Fuse the raw BF16 Q dot product
-            # and FP32 sigmoid correction directly into the output store.
+            # Full alg1 keeps its Qhat sink; SWA/default MX keeps raw BF16 Q.
+            # QFA LSE is head-major [H, T].
             qfa_sink_apply_triton(
                 sink_query,
-                None,
+                sink_query_scale,
                 attn_output,
                 result[1],
                 sink_key,
@@ -975,6 +978,12 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         if self.sliding_window is not None:
             mask_mode = QFA_MASK_MODE_SLIDING_WINDOW
 
+        # Retain TND group scales for the sink before QFA's N2TGD conversion.
+        sink_query_scale = None
+        if self.mx_scale_alg == 1:
+            sink_query = quant_query
+            sink_query_scale = query_scale
+
         # Both operators have to agree on the q scale layout: it is what
         # picks the kernel, and the metadata plan is computed for that kernel.
         if self.sliding_window is not None:
@@ -1007,6 +1016,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             output=output,
             sink_query=sink_query,
             sink_key=sink_key,
+            sink_query_scale=sink_query_scale,
         )
 
     # KV cache writes happen in reshape_and_cache(), invoked from forward()
@@ -1292,6 +1302,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         query_mxfp8, query_scale = torch_npu.npu_dynamic_mx_quant(
             query[: attn_metadata.num_actual_tokens],
             dst_type=torch.float8_e4m3fn,
+            scale_alg=self.mx_scale_alg,
         )
 
         # KV-sharing consumer layers reuse another layer's cache; writing
@@ -1304,6 +1315,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 key_mxfp8, key_scale = torch_npu.npu_dynamic_mx_quant(
                     key[: attn_metadata.num_actual_tokens],
                     dst_type=torch.float8_e4m3fn,
+                    scale_alg=self.mx_scale_alg,
                 )
 
             original_value_shape = value.shape

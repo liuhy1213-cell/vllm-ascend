@@ -83,6 +83,107 @@ class TestC8QKHadamardNPU(unittest.TestCase):
             torch.testing.assert_close(bf16.cpu().float(), expected.bfloat16().float(), rtol=0.008, atol=2e-5)
             print("FHT_PASS", tuple(source.shape), tuple(source.stride()), flush=True)
 
+    def test_full_mx_alg1_hadamard_cache_lse_sink_and_graph(self):
+        backend = self.helpers.AscendC8MXFPAttentionBackendImpl
+        p_scale = torch.tensor([448.0], dtype=torch.float32, device="npu")
+        for q_len in (1, 6, 129):
+            with self.subTest(q_len=q_len):
+                with (
+                    patch.object(backend, "mx_scale_alg", 1),
+                    patch.object(backend, "c8_qk_rotation", "hadamard"),
+                    patch.object(backend, "qfa_p_scale", p_scale),
+                ):
+                    case = self.swa_fixture.make_case(q_len, None, kv_len=529)
+                # Keep the selected recipe on this instance after fixture setup.
+                case.impl.mx_scale_alg = 1
+                case.impl.c8_qk_rotation = "hadamard"
+                case.impl.qfa_p_scale = p_scale
+                case.layer.sink_key = (torch.randn(2, 128, device="npu") / 8).bfloat16()
+                case.layer._c8_rotated_sink_key = self.rotate(case.layer.sink_key, output_dtype=torch.float32)
+                qrot, krot = self.rotate(case.query), self.rotate(case.key)
+
+                def cpu_quant(source):
+                    data = source.cpu().float().reshape(*source.shape[:-1], 4, 32)
+                    exponent = torch.ceil(torch.log2(data.abs().amax(-1) / 448.0))
+                    scales = torch.exp2(exponent)
+                    payload = (data / scales[..., None]).to(torch.float8_e4m3fn).reshape(source.shape)
+                    return (
+                        payload,
+                        (exponent + 127).to(torch.uint8),
+                        (payload.float() * scales.repeat_interleave(32, -1)),
+                    )
+
+                q8, qs, qhat = cpu_quant(qrot)
+                k8, ks, khat = cpu_quant(krot)
+                cached = case.cache[0].view(torch.uint8).cpu()
+                cached_scales = case.cache[2].cpu()
+                table = case.metadata.block_tables[0].cpu().tolist()
+                for token in range(case.kv_len):
+                    page, offset = table[token // 512], token % 512
+                    torch.testing.assert_close(
+                        cached[page, :, :, offset, :].reshape(2, 128), k8[token].view(torch.uint8), rtol=0, atol=0
+                    )
+                    torch.testing.assert_close(
+                        cached_scales[page, :, offset // 16, :, offset % 16, :].flatten(-2), ks[token], rtol=0, atol=0
+                    )
+
+                captured = []
+                native = self.native.quant_flash_attn
+
+                def observe(*args, _native=native, _captured=captured, **kwargs):
+                    result = _native(*args, **kwargs)
+                    _captured.append((args, kwargs, result))
+                    return result
+
+                with patch.object(sys.modules["cann_ops_transformer.ops"], "quant_flash_attn", observe):
+                    self.swa_fixture.run_case(case)
+                torch.npu.synchronize()
+                args, kwargs, result = captured[-1]
+                torch.testing.assert_close(args[0].cpu().view(torch.uint8), q8.view(torch.uint8), rtol=0, atol=0)
+                self.assertEqual(args[6], 1)
+                self.assertEqual(kwargs["p_scale"].cpu().tolist(), [448.0])
+                self.assertEqual(kwargs["layout_q_descale"], "TND" if q_len == 129 else "N2TGD")
+                scores = torch.einsum("thd,shd->hts", qhat, khat.repeat_interleave(3, 1)) * case.impl.scale
+                right = torch.arange(q_len)[:, None] + case.kv_len - q_len
+                scores.masked_fill_((torch.arange(case.kv_len)[None] > right)[None], float("-inf"))
+                expected_lse = scores.logsumexp(-1)
+                torch.testing.assert_close(result[1].cpu().reshape(6, q_len), expected_lse, rtol=1e-5, atol=1e-5)
+                sink = case.layer._c8_rotated_sink_key.cpu().repeat_interleave(3, 0)
+                logits = (qhat * sink[None]).sum(-1) * case.impl.scale
+                expected = (
+                    result[0].cpu().float().reshape(q_len, 6, 128) * torch.sigmoid(expected_lse.t() - logits)[..., None]
+                ).bfloat16()
+                torch.testing.assert_close(case.output.cpu(), expected, rtol=0.008, atol=0.002)
+                v8 = torch_npu.npu_quantize(
+                    case.value.flatten(1),
+                    case.layer.v_cache_scale_float_reciprocal,
+                    None,
+                    torch.float8_e4m3fn,
+                    -1,
+                    False,
+                )
+                vhat = v8.cpu().float().reshape_as(case.value) * case.scales.cpu().reshape(1, 2, 128)
+                ideal = torch.einsum("hts,shd->thd", scores.softmax(-1), vhat.repeat_interleave(3, 1))
+                ideal *= torch.sigmoid(expected_lse.t() - logits)[..., None]
+                torch.testing.assert_close(case.output.cpu().float(), ideal, rtol=0.04, atol=0.005)
+
+                if q_len == 6:
+                    for _ in range(3):
+                        self.swa_fixture.run_case(case)
+                    torch.npu.synchronize()
+                    graph = torch.npu.NPUGraph()
+                    with torch.npu.graph(graph):
+                        self.swa_fixture.run_case(case)
+                    case.query.mul_(4)
+                    case.metadata.seq_lens_gpu.fill_(521)
+                    graph.replay()
+                    torch.npu.synchronize()
+                    actual = case.output.clone()
+                    case.metadata.qfa_shared_metadata_cache = {}
+                    self.swa_fixture.run_case(case)
+                    torch.testing.assert_close(actual, case.output, rtol=0, atol=0)
+                print("FULL_MX_ALG1_H128_PASS", q_len, flush=True)
+
     def make_case(self, sliding):
         torch.manual_seed(20261122)
         if sliding:
