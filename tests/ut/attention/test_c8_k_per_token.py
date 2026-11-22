@@ -198,7 +198,7 @@ class TestPerTokenKey(unittest.TestCase):
         attention = torch.ones_like(query)
         lse = torch.zeros(6, 3)
         qfa = MagicMock(return_value=(attention, lse))
-        fused = MagicMock(side_effect=lambda *args: args[10][:3].fill_(2))
+        fused = MagicMock(side_effect=lambda *args, **kwargs: args[10][:3].fill_(2))
         with patch.dict(
             sys.modules,
             {
@@ -235,6 +235,7 @@ class TestPerTokenKey(unittest.TestCase):
                         self.assertIs(fused.call_args.args[3], lse)
                         self.assertIs(fused.call_args.args[4], sink)
                         self.assertIs(fused.call_args.args[10], output)
+                        self.assertIsNone(fused.call_args.kwargs["v_output_scale"])
                     else:
                         fused.assert_not_called()
 
