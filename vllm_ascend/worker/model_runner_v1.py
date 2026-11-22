@@ -4726,10 +4726,11 @@ class NPUModelRunner(GPUModelRunner):
                 value_scale_cache = cache[3]
                 assert value_scale_cache.shape[0] % self.kv_cache_config.num_blocks == 0
                 kernel_blocks_per_page = value_scale_cache.shape[0] // self.kv_cache_config.num_blocks
+                value_scale = getattr(layer, "_c8_v_cache_scale", layer.v_cache_scale)
                 self._c8_mxfp_v_scale_caches.append(
-                    (layer.v_cache_scale, value_scale_cache, kernel_blocks_per_page, group_by_layer.get(layer_name))
+                    (value_scale, value_scale_cache, kernel_blocks_per_page, group_by_layer.get(layer_name))
                 )
-                fill_mxfp_v_scale_cache(layer.v_cache_scale, value_scale_cache)
+                fill_mxfp_v_scale_cache(value_scale, value_scale_cache)
 
     def _restore_c8_mxfp_loaded_v_scales(self, scheduler_output: "SchedulerOutput") -> None:
         """Prepare admitted Pull pages after receives and Mamba copies finish."""

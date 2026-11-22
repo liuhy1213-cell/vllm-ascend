@@ -988,17 +988,19 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
 
     Equal physical pages let full and sliding-window groups overlay the same
     pool even when their head dimensions and tokens per block differ. Keep
-    Gemma 4 uses dense K/V planes. Token/head QFA uses whole-page packets,
+    Gemma 4 uses dense K/V planes. C8 QFA uses whole-page packets,
     including the BF16 draft, so a physical block has the same byte range
-    in every group. Its SWA scales must be neutral: the existing zeroer
-    restores them without a group ID, while full mode 6 has no static
-    E8M0 scale cache to restore.
+    in every group. MX cache scales must be neutral: the existing zeroer
+    restores them without a group ID. Full restores its static V channels
+    after QFA; its MX variant therefore also stores neutral scale bytes.
     """
     model_config = getattr(vllm_config, "model_config", None)
     text_config = getattr(model_config, "hf_text_config", None)
-    c8_packets = (
-        getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) == "mxfp8"
-        and (getattr(vllm_config, "additional_config", None) or {}).get("c8_q_quant_mode") == "per_token_head"
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    c8_packets = getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) == "mxfp8" and (
+        additional.get("c8_q_quant_mode") == "per_token_head"
+        or additional.get("c8_q_quant_mode") == "per_token_group"
+        and additional.get("c8_full_mx_scale_alg") == 1
     )
     if not c8_packets and getattr(text_config, "model_type", None) != "gemma4_text":
         return False
@@ -1026,14 +1028,15 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
         ):
             return False
         context = vllm_config.compilation_config.static_forward_context
-        sliding_layers = [
+        mx_layers = [
             layer
             for layer in context.values()
             if getattr(getattr(layer, "impl", None), "q_quant_mode", None) == "per_token_group"
-            and layer.impl.sliding_window is not None
         ]
         # Startup only, after checkpoint loading; never queried in a graph.
-        return bool(sliding_layers) and all(torch.all(layer.v_cache_scale == 127).item() for layer in sliding_layers)
+        return bool(mx_layers) and all(
+            torch.all(getattr(layer, "_c8_v_cache_scale", layer.v_cache_scale) == 127).item() for layer in mx_layers
+        )
     return len({spec.page_size_bytes for spec in specs}) == 1 and all(
         spec.dtype in (torch.float16, torch.bfloat16)
         and spec.kv_quant_mode == KVQuantMode.NONE

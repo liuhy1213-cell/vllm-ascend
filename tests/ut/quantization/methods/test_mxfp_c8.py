@@ -398,6 +398,9 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
                 torch.testing.assert_close(layer.v_cache_scale_float_reciprocal, torch.full((256,), 4.0).bfloat16())
                 if window is None:
                     self.assertEqual(layer.impl.qfa_p_scale.tolist(), [448.0])
+                    self.assertTrue(bool(torch.all(layer._c8_v_cache_scale == 127)))
+                    self.assertTrue(bool(torch.all(layer.v_cache_scale == 125)))
+                    torch.testing.assert_close(layer.impl.qfa_v_output_scale, torch.full((2, 128), 0.25))
                 else:
                     self.assertIsNone(layer.impl.qfa_p_scale)
 

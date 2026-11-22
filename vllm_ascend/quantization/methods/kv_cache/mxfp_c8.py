@@ -195,12 +195,16 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
         )
         if self.q_quant_mode == "per_token_head":
             layer.impl.qfa_v_descale = torch.ones(layer.num_kv_heads, dtype=torch.float32, device=raw.device)
-            layer.impl.qfa_v_output_scale = descale.reshape(layer.num_kv_heads, layer.head_size_v)
         if self.q_quant_mode == "per_token_head" or getattr(getattr(layer, "impl", None), "mx_scale_alg", 0) == 1:
-            # Preserve Full's P448 setting when switching its Q/K to MXFP8.
+            # Preserve Full's output-side static V restoration and P448.
+            layer.impl.qfa_v_output_scale = descale.reshape(layer.num_kv_heads, layer.head_size_v)
             layer.impl.qfa_p_scale = torch.tensor(
                 [torch.finfo(torch.float8_e4m3fn).max], dtype=torch.float32, device=raw.device
             )
+            if self.q_quant_mode == "per_token_group":
+                # Neutral scale bytes keep recycled packets compatible with
+                # SWA and BF16 draft pages; retain the checkpoint parameter.
+                layer.register_buffer("_c8_v_cache_scale", torch.full_like(raw, 127), persistent=False)
 
     def apply(
         self,

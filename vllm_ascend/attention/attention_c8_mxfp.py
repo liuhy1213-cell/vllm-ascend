@@ -899,7 +899,15 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # cann_ops flavor; tolerate both tuple and single-tensor returns.
         attn_output = result[0] if isinstance(result, tuple) else result
         attn_output = attn_output.view(num_tokens, self.num_heads, self.head_size)
-        if sink_key is not None:
+        v_output_scale = None
+        if self.mx_scale_alg == 1:
+            owner = self
+            if self.kv_sharing_target_layer_name is not None:
+                owner = self.vllm_config.compilation_config.static_forward_context[
+                    self.kv_sharing_target_layer_name
+                ].impl
+            v_output_scale = owner.qfa_v_output_scale
+        if sink_key is not None or v_output_scale is not None:
             from vllm_ascend.ops.triton.sink import qfa_sink_apply_triton
 
             # Full alg1 keeps its Qhat sink; SWA/default MX keeps raw BF16 Q.
@@ -908,7 +916,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 sink_query,
                 sink_query_scale,
                 attn_output,
-                result[1],
+                result[1] if sink_key is not None else None,
                 sink_key,
                 self.scale,
                 num_tokens,
@@ -916,6 +924,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 self.num_kv_heads,
                 self.head_size,
                 output,
+                v_output_scale=v_output_scale,
             )
         else:
             output[:num_tokens] = attn_output

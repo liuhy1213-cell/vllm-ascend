@@ -92,12 +92,15 @@ class TestC8QKHadamardNPU(unittest.TestCase):
                     patch.object(backend, "mx_scale_alg", 1),
                     patch.object(backend, "c8_qk_rotation", "hadamard"),
                     patch.object(backend, "qfa_p_scale", p_scale),
+                    patch.object(backend, "qfa_v_output_scale", torch.ones(2, 128, device="npu"), create=True),
                 ):
                     case = self.swa_fixture.make_case(q_len, None, kv_len=529)
                 # Keep the selected recipe on this instance after fixture setup.
                 case.impl.mx_scale_alg = 1
                 case.impl.c8_qk_rotation = "hadamard"
                 case.impl.qfa_p_scale = p_scale
+                case.impl.qfa_v_output_scale = case.scales.reshape(2, 128)
+                case.cache[3].fill_(127)
                 case.layer.sink_key = (torch.randn(2, 128, device="npu") / 8).bfloat16()
                 case.layer._c8_rotated_sink_key = self.rotate(case.layer.sink_key, output_dtype=torch.float32)
                 qrot, krot = self.rotate(case.query), self.rotate(case.key)
@@ -151,7 +154,9 @@ class TestC8QKHadamardNPU(unittest.TestCase):
                 sink = case.layer._c8_rotated_sink_key.cpu().repeat_interleave(3, 0)
                 logits = (qhat * sink[None]).sum(-1) * case.impl.scale
                 expected = (
-                    result[0].cpu().float().reshape(q_len, 6, 128) * torch.sigmoid(expected_lse.t() - logits)[..., None]
+                    result[0].cpu().float().reshape(q_len, 6, 128)
+                    * case.scales.cpu().reshape(2, 128).repeat_interleave(3, 0)[None]
+                    * torch.sigmoid(expected_lse.t() - logits)[..., None]
                 ).bfloat16()
                 torch.testing.assert_close(case.output.cpu(), expected, rtol=0.008, atol=0.002)
                 v8 = torch_npu.npu_quantize(
