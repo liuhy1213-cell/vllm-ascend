@@ -171,6 +171,9 @@ class TestC8QKHadamardNPU(unittest.TestCase):
                     for _ in range(3):
                         self.swa_fixture.run_case(case)
                     torch.npu.synchronize()
+                    # A real runner starts capture with a fresh step cache;
+                    # the length transforms must be recorded in the graph.
+                    case.metadata.qfa_shared_metadata_cache = {}
                     graph = torch.npu.NPUGraph()
                     with torch.npu.graph(graph):
                         self.swa_fixture.run_case(case)
