@@ -415,9 +415,13 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
     def test_swa_mx_algorithm_requires_real_mxfp_qfa(self):
         from vllm_ascend.ascend_config import AscendConfig
 
-        for cache_dtype, v_mode in (("auto", "per_channel"), ("mxfp8", "per_token")):
-            with self.subTest(cache_dtype=cache_dtype, v_mode=v_mode):
-                config = AscendConfig(c8_swa_mx_scale_alg=1, c8_v_quant_mode=v_mode)
+        for cache_dtype, v_mode, k_mode in (
+            ("auto", "per_channel", "per_token_group"),
+            ("mxfp8", "per_token", "per_token_group"),
+            ("mxfp8", "per_channel", "per_token"),
+        ):
+            with self.subTest(cache_dtype=cache_dtype, v_mode=v_mode, k_mode=k_mode):
+                config = AscendConfig(c8_swa_mx_scale_alg=1, c8_v_quant_mode=v_mode, c8_k_quant_mode=k_mode)
                 with self.assertRaisesRegex(ValueError, "c8_swa_mx_scale_alg=1 requires"):
                     config.derive_and_validate(SimpleNamespace(cache_config=SimpleNamespace(cache_dtype=cache_dtype)))
 

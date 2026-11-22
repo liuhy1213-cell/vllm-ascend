@@ -740,9 +740,11 @@ class AscendConfig:
         ):
             raise ValueError("c8_full_mx_scale_alg requires mxfp8, group32 Q/K and per_channel V.")
         if self.c8_swa_mx_scale_alg == 1 and (
-            vc.cache_config.cache_dtype != "mxfp8" or self.c8_v_quant_mode == "per_token"
+            vc.cache_config.cache_dtype != "mxfp8"
+            or self.c8_v_quant_mode == "per_token"
+            or (self.c8_q_quant_mode == "per_token_group" and self.c8_k_quant_mode != "per_token_group")
         ):
-            raise ValueError("c8_swa_mx_scale_alg=1 requires the C8 mxfp8 QFA backend.")
+            raise ValueError("c8_swa_mx_scale_alg=1 requires C8 mxfp8 QFA with group32 SWA Q/K.")
         if self.c8_k_offset_mode != "none" and (
             self.c8_q_quant_mode != "per_token_head"
             or self.c8_k_quant_mode != "per_token_head"
