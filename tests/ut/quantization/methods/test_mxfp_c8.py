@@ -421,7 +421,12 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
             ("mxfp8", "per_channel", "per_token"),
         ):
             with self.subTest(cache_dtype=cache_dtype, v_mode=v_mode, k_mode=k_mode):
-                config = AscendConfig(c8_swa_mx_scale_alg=1, c8_v_quant_mode=v_mode, c8_k_quant_mode=k_mode)
+                config = AscendConfig(
+                    sparse_kv_offload_config=SimpleNamespace(enabled=False),
+                    c8_swa_mx_scale_alg=1,
+                    c8_v_quant_mode=v_mode,
+                    c8_k_quant_mode=k_mode,
+                )
                 with self.assertRaisesRegex(ValueError, "c8_swa_mx_scale_alg=1 requires"):
                     config.derive_and_validate(SimpleNamespace(cache_config=SimpleNamespace(cache_dtype=cache_dtype)))
 
