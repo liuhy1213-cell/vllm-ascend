@@ -592,8 +592,10 @@ class AscendConfig:
     # FP32 QFA modes: per_token pairs with dynamic V; per_token_head with static V.
     c8_q_quant_mode: Literal["per_token_group", "per_token", "per_token_head"] = "per_token_group"
     # Select Full's group32 recipe with Qhat sink, output-side V restoration
-    # and P448. None keeps legacy recipes; SWA always retains algorithm 0.
+    # and P448. None keeps legacy Full recipes.
     c8_full_mx_scale_alg: Literal[0, 1] | None = None
+    # SWA Q/K MX scales, independent of Full's sink/P/V recipe.
+    c8_swa_mx_scale_alg: Literal[0, 1] = 0
     # Fixed orthogonal post-RoPE rotation before C8 Q/K quantization; V is unchanged.
     c8_qk_rotation: Literal["none", "hadamard"] = "none"
     # Dynamic per-token V selects FIA; dynamic per-head V selects QFA mode 6.
@@ -737,6 +739,10 @@ class AscendConfig:
             or self.c8_v_quant_mode != "per_channel"
         ):
             raise ValueError("c8_full_mx_scale_alg requires mxfp8, group32 Q/K and per_channel V.")
+        if self.c8_swa_mx_scale_alg == 1 and (
+            vc.cache_config.cache_dtype != "mxfp8" or self.c8_v_quant_mode == "per_token"
+        ):
+            raise ValueError("c8_swa_mx_scale_alg=1 requires the C8 mxfp8 QFA backend.")
         if self.c8_k_offset_mode != "none" and (
             self.c8_q_quant_mode != "per_token_head"
             or self.c8_k_quant_mode != "per_token_head"

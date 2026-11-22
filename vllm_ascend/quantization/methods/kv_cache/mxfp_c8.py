@@ -123,6 +123,8 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
             full_mx_scale_alg = getattr(config, "c8_full_mx_scale_alg", None)
             layer.impl.full_mx_recipe = full_mx_scale_alg is not None and getattr(layer, "sliding_window", None) is None
             layer.impl.mx_scale_alg = full_mx_scale_alg if layer.impl.full_mx_recipe else 0
+            if getattr(layer, "sliding_window", None) is not None:
+                layer.impl.mx_scale_alg = getattr(config, "c8_swa_mx_scale_alg", 0)
             # Reserve equal full-layer pages even when tracing selects a subset.
             offset_mode = getattr(config, "c8_k_offset_mode", "none")
             layer.impl.k_offset_reserve = offset_mode != "none" and not sliding_mxfp

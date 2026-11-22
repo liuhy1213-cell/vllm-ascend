@@ -367,17 +367,19 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
                 self.assertEqual(layer.impl.k_quant_mode, qk_mode)
                 self.assertEqual(layer.impl.v_quant_mode, "per_channel")
 
-    def test_full_mx_algorithm_does_not_change_swa_or_static_v(self):
+    def test_full_and_swa_mx_algorithms_keep_independent_static_v_recipes(self):
         config = SimpleNamespace(
             c8_q_quant_mode="per_token_group",
             c8_k_quant_mode="per_token_group",
             c8_v_quant_mode="per_channel",
             c8_full_mx_scale_alg=None,
+            c8_swa_mx_scale_alg=0,
             c8_qk_rotation="hadamard",
         )
-        for scale_alg, window in product((None, 0, 1), (None, 4096)):
-            with self.subTest(scale_alg=scale_alg, window=window):
+        for scale_alg, swa_scale_alg, window in product((None, 0, 1), (0, 1), (None, 4096)):
+            with self.subTest(scale_alg=scale_alg, swa_scale_alg=swa_scale_alg, window=window):
                 config.c8_full_mx_scale_alg = scale_alg
+                config.c8_swa_mx_scale_alg = swa_scale_alg
                 layer = self._make_layer(with_impl=True)
                 layer.head_size = layer.head_size_v = 128
                 layer.sliding_window = window
@@ -386,7 +388,8 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
                     method.create_weights(layer)
                 full_mx_recipe = scale_alg is not None and window is None
                 self.assertEqual(layer.impl.full_mx_recipe, full_mx_recipe)
-                self.assertEqual(layer.impl.mx_scale_alg, scale_alg if full_mx_recipe else 0)
+                expected_alg = swa_scale_alg if window is not None else scale_alg if full_mx_recipe else 0
+                self.assertEqual(layer.impl.mx_scale_alg, expected_alg)
                 self.assertEqual(layer.impl.q_quant_mode, "per_token_group")
                 self.assertEqual(layer.impl.k_quant_mode, "per_token_group")
                 self.assertEqual(layer.impl.v_quant_mode, "per_channel")
@@ -407,6 +410,16 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
                     torch.testing.assert_close(layer.impl.qfa_v_output_scale, torch.full((2, 128), 0.25))
                 else:
                     self.assertIsNone(layer.impl.qfa_p_scale)
+                    self.assertFalse(hasattr(layer, "_c8_v_cache_scale"))
+
+    def test_swa_mx_algorithm_requires_real_mxfp_qfa(self):
+        from vllm_ascend.ascend_config import AscendConfig
+
+        for cache_dtype, v_mode in (("auto", "per_channel"), ("mxfp8", "per_token")):
+            with self.subTest(cache_dtype=cache_dtype, v_mode=v_mode):
+                config = AscendConfig(c8_swa_mx_scale_alg=1, c8_v_quant_mode=v_mode)
+                with self.assertRaisesRegex(ValueError, "c8_swa_mx_scale_alg=1 requires"):
+                    config.derive_and_validate(SimpleNamespace(cache_config=SimpleNamespace(cache_dtype=cache_dtype)))
 
     def test_installs_per_token_mode_on_swapped_impl(self):
         layer = self._make_layer(with_impl=True)
