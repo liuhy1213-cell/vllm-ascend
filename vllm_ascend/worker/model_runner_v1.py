@@ -124,6 +124,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
     fill_mxfp_v_scale_cache,
+    is_mxfp_cache_spec,
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
 )
@@ -4700,11 +4701,7 @@ class NPUModelRunner(GPUModelRunner):
         # The dtype, not the global flag: --kv-cache-dtype-skip-layers keeps
         # some layers on BF16 and vLLM promotes their SlidingWindowSpec to
         # FullAttentionSpec when the layers share one block pool.
-        return (
-            type(spec) is FullAttentionSpec
-            and is_c8_mxfp_kv_quant(self.vllm_config)
-            and spec.dtype == torch.float8_e4m3fn
-        )
+        return is_mxfp_cache_spec(spec) and is_c8_mxfp_kv_quant(self.vllm_config)
 
     def _fill_c8_mxfp_v_scale_caches(self, kv_caches: dict[str, Any]) -> None:
         """Initialize V scales and retain views for physical-page reassignment.
@@ -4724,13 +4721,16 @@ class NPUModelRunner(GPUModelRunner):
         for layer_name, cache in kv_caches.items():
             layer = self.compilation_config.static_forward_context.get(layer_name)
             if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl):
+                if layer.impl.q_quant_mode in ("per_token", "per_token_head") or layer.impl.v_quant_mode == "per_token":
+                    continue
                 value_scale_cache = cache[3]
                 assert value_scale_cache.shape[0] % self.kv_cache_config.num_blocks == 0
                 kernel_blocks_per_page = value_scale_cache.shape[0] // self.kv_cache_config.num_blocks
+                value_scale = getattr(layer, "_c8_v_cache_scale", layer.v_cache_scale)
                 self._c8_mxfp_v_scale_caches.append(
-                    (layer.v_cache_scale, value_scale_cache, kernel_blocks_per_page, group_by_layer.get(layer_name))
+                    (value_scale, value_scale_cache, kernel_blocks_per_page, group_by_layer.get(layer_name))
                 )
-                fill_mxfp_v_scale_cache(layer.v_cache_scale, value_scale_cache)
+                fill_mxfp_v_scale_cache(value_scale, value_scale_cache)
 
     def _restore_c8_mxfp_loaded_v_scales(self, scheduler_output: "SchedulerOutput") -> None:
         """Prepare admitted Pull pages after receives and Mamba copies finish."""
@@ -5512,7 +5512,15 @@ class NPUModelRunner(GPUModelRunner):
                     raw = kv_cache_raw_tensors[layer_name]
                     if not isinstance(raw, torch.Tensor):
                         raise ValueError("C8_MXFP requires one combined raw allocation per layer.")
-                    kv_caches[layer_name] = mxfp_cache_views_for_spec(raw, current_kv_cache_spec, kernel_block_size)
+                    kv_caches[layer_name] = mxfp_cache_views_for_spec(
+                        raw, current_kv_cache_spec, kernel_block_size,
+                        fia_pseudo=self.ascend_config.c8_v_quant_mode == "per_token",
+                        qfa_fp8=self.compilation_config.static_forward_context[layer_name].impl.q_quant_mode
+                        in ("per_token", "per_token_head"),
+                        k_offset_mode=getattr(
+                            self.compilation_config.static_forward_context[layer_name].impl, "k_offset_mode", "none"
+                        ),
+                    )
                     continue
 
                 if layer_name in layer_tuple_strides:
@@ -6359,7 +6367,10 @@ class NPUModelRunner(GPUModelRunner):
             elif isinstance(attn_module, Attention):
                 if spec := attn_module.get_kv_cache_spec(self.vllm_config):
                     if self._is_c8_mxfp_kv_cache(spec):
-                        spec = mxfp_cache_spec(spec)
+                        spec = mxfp_cache_spec(
+                            spec,
+                            reserve_k_offset=getattr(getattr(attn_module, "impl", None), "k_offset_reserve", False),
+                        )
                     kv_cache_spec[layer_name] = spec
                     attn_layer_names.add(layer_name)
             elif isinstance(attn_module, MLAAttention):

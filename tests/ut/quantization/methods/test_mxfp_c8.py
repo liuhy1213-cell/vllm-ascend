@@ -1,8 +1,8 @@
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from torch.utils._python_dispatch import TorchDispatchMode
 
 import vllm_ascend.attention.attention_c8_mxfp as mxfp_kv_cache
 from tests.ut.base import TestBase
@@ -11,7 +11,6 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     fill_mxfp_v_scale_cache,
     mxfp_k_scale_cache_shape,
     mxfp_k_scale_page_bytes,
-    mxfp_k_scale_slot_index,
     mxfp_packet_size_bytes,
     mxfp_paged_cache_views,
     mxfp_v_scale_cache_shape,
@@ -22,28 +21,6 @@ from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import (
     AscendC8MXFPKVCacheAttentionMethod,
     _quant_weight_loader,
 )
-
-
-class _RecordOps(TorchDispatchMode):
-    """Record the aten ops a block dispatches, views aside.
-
-    Every recorded op is a device kernel on the NPU -- one line in a profile,
-    one node in a captured graph -- whereas views launch nothing.
-    """
-
-    _VIEWS = frozenset(
-        {"view", "_unsafe_view", "reshape", "slice", "select", "expand", "unsqueeze", "squeeze", "alias", "detach"}
-    )
-
-    def __init__(self):
-        super().__init__()
-        self.kernels: list[str] = []
-
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        name = func.overloadpacket.__name__
-        if name not in self._VIEWS:
-            self.kernels.append(name)
-        return func(*args, **(kwargs or {}))
 
 
 class TestMXFPScaleCacheShapes(TestBase):
@@ -235,18 +212,6 @@ class TestFillMXFPVScaleCache(TestBase):
         self.assertTrue(bool((cache != 0).all()))
 
 
-class TestMXFPKScaleSlotIndex(TestBase):
-    def test_slot_index_needs_no_validity_mask(self):
-        slots = torch.tensor([2, 513, -1], dtype=torch.int32)
-        with _RecordOps() as ops:
-            block_ids, seg_ids, frag_ids = mxfp_k_scale_slot_index(slots, 512)
-        self.assertEqual(block_ids.tolist(), [0, 1, 0])
-        self.assertEqual(seg_ids.tolist(), [0, 0, 0])
-        self.assertEqual(frag_ids.tolist(), [2, 1, 0])
-        self.assertEqual([op for op in ops.kernels if op in ("ge", "where", "zeros_like")], [])
-        self.assertLessEqual(len(ops.kernels), 6)
-
-
 class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
     """Quant-method wiring: V scale loading and backend installation."""
 
@@ -255,6 +220,7 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
 
         layer = torch.nn.Module()
         layer.num_kv_heads = 2
+        layer.head_size = 4
         layer.head_size_v = 4
         if with_impl:
             layer.impl = object.__new__(AscendC8MXFPAttentionBackendImpl.__base__)
@@ -357,13 +323,296 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
         method = AscendC8MXFPKVCacheAttentionMethod({}, prefix="model.layers.3")
         layer = self._make_layer(with_impl=True)
 
-        method.create_weights(layer)
+        with patch(
+            "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config",
+            return_value=SimpleNamespace(
+                c8_q_quant_mode="per_token_group", c8_k_quant_mode="per_token_group", c8_v_quant_mode="per_channel"
+            ),
+        ):
+            method.create_weights(layer)
 
+        self.assertEqual(layer.impl.k_quant_mode, "per_token_group")
         self.assertIs(layer.attn_backend, AscendC8MXFPAttentionBackend)
         self.assertIsInstance(layer.impl, AscendC8MXFPAttentionBackendImpl)
         self.assertFalse(layer.impl.enable_hamming_sparse)
         self.assertEqual(AscendAttentionBackend.get_supported_kernel_block_sizes(), [128])
         self.assertEqual(AscendC8MXFPAttentionBackend.get_supported_kernel_block_sizes(), [512])
+
+    def test_sliding_uses_mxfp8_without_changing_full_token_head_scheme(self):
+        from vllm_ascend.attention.attention_c8_mxfp import (
+            AscendC8MXFPAttentionBackend,
+            AscendC8QFAFP8AttentionBackend,
+        )
+
+        for window, backend, qk_mode in (
+            (None, AscendC8QFAFP8AttentionBackend, "per_token_head"),
+            (4096, AscendC8MXFPAttentionBackend, "per_token_group"),
+        ):
+            with self.subTest(window=window):
+                layer = self._make_layer(with_impl=True)
+                layer.head_size = layer.head_size_v = 128
+                layer.sliding_window = window
+                method = AscendC8MXFPKVCacheAttentionMethod({}, "layer")
+                with patch(
+                    "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config",
+                    return_value=SimpleNamespace(
+                        c8_q_quant_mode="per_token_head",
+                        c8_k_quant_mode="per_token_head",
+                        c8_v_quant_mode="per_channel",
+                    ),
+                ):
+                    method.create_weights(layer)
+                self.assertIs(layer.attn_backend, backend)
+                self.assertEqual(layer.impl.q_quant_mode, qk_mode)
+                self.assertEqual(layer.impl.k_quant_mode, qk_mode)
+                self.assertEqual(layer.impl.v_quant_mode, "per_channel")
+
+    def test_full_and_swa_mx_algorithms_keep_independent_static_v_recipes(self):
+        config = SimpleNamespace(
+            c8_q_quant_mode="per_token_group",
+            c8_k_quant_mode="per_token_group",
+            c8_v_quant_mode="per_channel",
+            c8_full_mx_scale_alg=None,
+            c8_swa_mx_scale_alg=0,
+            c8_qk_rotation="hadamard",
+        )
+        for scale_alg, swa_scale_alg, window in product((None, 0, 1), (0, 1), (None, 4096)):
+            with self.subTest(scale_alg=scale_alg, swa_scale_alg=swa_scale_alg, window=window):
+                config.c8_full_mx_scale_alg = scale_alg
+                config.c8_swa_mx_scale_alg = swa_scale_alg
+                layer = self._make_layer(with_impl=True)
+                layer.head_size = layer.head_size_v = 128
+                layer.sliding_window = window
+                method = AscendC8MXFPKVCacheAttentionMethod({}, "layer")
+                with patch("vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config", return_value=config):
+                    method.create_weights(layer)
+                full_mx_recipe = scale_alg is not None and window is None
+                self.assertEqual(layer.impl.full_mx_recipe, full_mx_recipe)
+                expected_alg = swa_scale_alg if window is not None else scale_alg if full_mx_recipe else 0
+                self.assertEqual(layer.impl.mx_scale_alg, expected_alg)
+                self.assertEqual(layer.impl.q_quant_mode, "per_token_group")
+                self.assertEqual(layer.impl.k_quant_mode, "per_token_group")
+                self.assertEqual(layer.impl.v_quant_mode, "per_channel")
+                self.assertEqual(layer.impl.c8_qk_rotation, "hadamard")
+                # Weight loading must keep the checkpoint channel scales.
+                layer.v_cache_scale.data.fill_(125)
+                del layer.impl.c8_qk_rotation  # Rotation is independently covered by the H128 tests.
+                with patch(
+                    "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_current_vllm_config",
+                    return_value=SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16)),
+                ):
+                    method.process_weights_after_loading(layer)
+                torch.testing.assert_close(layer.v_cache_scale_float_reciprocal, torch.full((256,), 4.0).bfloat16())
+                if full_mx_recipe:
+                    self.assertEqual(layer.impl.qfa_p_scale.tolist(), [448.0])
+                    self.assertTrue(bool(torch.all(layer._c8_v_cache_scale == 127)))
+                    self.assertTrue(bool(torch.all(layer.v_cache_scale == 125)))
+                    torch.testing.assert_close(layer.impl.qfa_v_output_scale, torch.full((2, 128), 0.25))
+                else:
+                    self.assertIsNone(layer.impl.qfa_p_scale)
+                    self.assertFalse(hasattr(layer, "_c8_v_cache_scale"))
+
+    def test_swa_mx_algorithm_requires_real_mxfp_qfa(self):
+        from vllm_ascend.ascend_config import AscendConfig
+
+        for cache_dtype, v_mode, k_mode in (
+            ("auto", "per_channel", "per_token_group"),
+            ("mxfp8", "per_token", "per_token_group"),
+            ("mxfp8", "per_channel", "per_token"),
+        ):
+            with self.subTest(cache_dtype=cache_dtype, v_mode=v_mode, k_mode=k_mode):
+                config = AscendConfig(
+                    sparse_kv_offload_config=SimpleNamespace(enabled=False),
+                    c8_swa_mx_scale_alg=1,
+                    c8_v_quant_mode=v_mode,
+                    c8_k_quant_mode=k_mode,
+                )
+                with self.assertRaisesRegex(ValueError, "c8_swa_mx_scale_alg=1 requires"):
+                    config.derive_and_validate(SimpleNamespace(cache_config=SimpleNamespace(cache_dtype=cache_dtype)))
+
+    def test_installs_per_token_mode_on_swapped_impl(self):
+        layer = self._make_layer(with_impl=True)
+        layer.head_size = layer.head_size_v = 128
+        with patch(
+            "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config",
+            return_value=SimpleNamespace(
+                c8_q_quant_mode="per_token_group", c8_k_quant_mode="per_token", c8_v_quant_mode="per_channel"
+            ),
+        ):
+            AscendC8MXFPKVCacheAttentionMethod({}, "layer").create_weights(layer)
+        self.assertEqual(layer.impl.k_quant_mode, "per_token")
+
+    def test_rejects_per_token_width_above_quantizer_limit(self):
+        layer = self._make_layer(with_impl=True)
+        layer.head_size = 1024
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config",
+                return_value=SimpleNamespace(
+                    c8_q_quant_mode="per_token_group", c8_k_quant_mode="per_token", c8_v_quant_mode="per_channel"
+                ),
+            ),
+            self.assertRaisesRegex(ValueError, "1024"),
+        ):
+            AscendC8MXFPKVCacheAttentionMethod({}, "layer").create_weights(layer)
+
+    def test_dynamic_v_installs_fia_and_skips_static_scale_postload(self):
+        from vllm_ascend.attention.attention_c8_fia import AscendC8FIAPseudoAttentionBackendImpl
+
+        layer = self._make_layer(with_impl=True)
+        layer.head_size = layer.head_size_v = 128
+        method = AscendC8MXFPKVCacheAttentionMethod({}, "layer")
+        with patch(
+            "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config",
+            return_value=SimpleNamespace(
+                c8_q_quant_mode="per_token_group", c8_k_quant_mode="per_token", c8_v_quant_mode="per_token"
+            ),
+        ):
+            method.create_weights(layer)
+        method.process_weights_after_loading(layer)
+        self.assertIsInstance(layer.impl, AscendC8FIAPseudoAttentionBackendImpl)
+        self.assertTrue(hasattr(layer, "v_cache_scale"))
+        self.assertFalse(hasattr(layer, "v_cache_scale_float_reciprocal"))
+
+    def test_per_token_q_installs_integrated_qfa_and_initializes_dynamic_v_state(self):
+        from vllm_ascend.attention.attention_c8_mxfp import (
+            AscendC8MXFPAttentionBackendImpl,
+            AscendC8QFAFP8AttentionBackend,
+        )
+
+        layer = self._make_layer(with_impl=True)
+        layer.head_size = layer.head_size_v = 128
+        method = AscendC8MXFPKVCacheAttentionMethod({}, "layer")
+        with patch(
+            "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config",
+            return_value=SimpleNamespace(
+                c8_q_quant_mode="per_token", c8_k_quant_mode="per_token", c8_v_quant_mode="per_head"
+            ),
+        ):
+            method.create_weights(layer)
+        codes = torch.tensor([0, 126, 127, 128], dtype=torch.uint8).repeat(64)
+        layer.v_cache_scale.data.copy_(codes)
+        method.process_weights_after_loading(layer)
+
+        self.assertIs(layer.attn_backend, AscendC8QFAFP8AttentionBackend)
+        self.assertIs(type(layer.impl), AscendC8MXFPAttentionBackendImpl)
+        self.assertEqual(layer.impl.q_quant_mode, "per_token")
+        self.assertEqual(layer.impl.k_quant_mode, "per_token")
+        self.assertEqual(layer.impl.v_quant_mode, "per_head")
+        self.assertFalse(layer.impl.supports_quant_query_input)
+        self.assertEqual(layer.attn_backend.get_supported_kernel_block_sizes(), [128])
+        tiny = torch.finfo(torch.float32).tiny
+        fp8_max = torch.finfo(torch.float8_e4m3fn).max
+        torch.testing.assert_close(
+            layer.impl.qfa_v_head_bound, torch.full((2,), tiny * fp8_max, dtype=torch.bfloat16), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            layer.impl.qfa_v_descale, torch.full((2,), tiny, dtype=torch.float32), rtol=0, atol=0
+        )
+        torch.testing.assert_close(layer.v_cache_scale, codes, rtol=0, atol=0)
+        self.assertFalse(hasattr(layer, "v_cache_scale_float_reciprocal"))
+        self.assertFalse(hasattr(layer.impl, "qfa_v_output_scale"))
+        self.assertEqual(layer.impl.qfa_p_scale.dtype, torch.float32)
+        self.assertEqual(layer.impl.qfa_p_scale.numel(), 1)
+        self.assertEqual(layer.impl.qfa_p_scale.item(), fp8_max)
+        for state in (layer.impl.qfa_v_head_bound, layer.impl.qfa_v_descale, layer.impl.qfa_p_scale):
+            self.assertEqual(state.device, layer.v_cache_scale.device)
+
+    def test_token_head_qk_installs_qfa_and_restores_checkpoint_v_channels(self):
+        from vllm_ascend.attention.attention_c8_mxfp import (
+            AscendC8MXFPAttentionBackendImpl,
+            AscendC8QFAFP8AttentionBackend,
+        )
+
+        layer = self._make_layer(with_impl=True)
+        layer.head_size = layer.head_size_v = 128
+        method = AscendC8MXFPKVCacheAttentionMethod({}, "layer")
+        with patch(
+            "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config",
+            return_value=SimpleNamespace(
+                c8_q_quant_mode="per_token_head", c8_k_quant_mode="per_token_head", c8_v_quant_mode="per_channel"
+            ),
+        ):
+            method.create_weights(layer)
+        codes = torch.tensor([0, 126, 127, 128], dtype=torch.uint8).repeat(64)
+        layer.v_cache_scale.weight_loader(layer.v_cache_scale, codes)
+        with patch(
+            "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_current_vllm_config",
+            return_value=SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16)),
+        ):
+            method.process_weights_after_loading(layer)
+
+        self.assertIs(layer.attn_backend, AscendC8QFAFP8AttentionBackend)
+        self.assertIs(type(layer.impl), AscendC8MXFPAttentionBackendImpl)
+        self.assertEqual(layer.impl.q_quant_mode, "per_token_head")
+        self.assertEqual(layer.impl.k_quant_mode, "per_token_head")
+        self.assertEqual(layer.impl.v_quant_mode, "per_channel")
+        self.assertFalse(layer.impl.supports_quant_query_input)
+        self.assertEqual(layer.attn_backend.get_supported_kernel_block_sizes(), [128])
+        expected_codes = codes.clone()
+        expected_codes[expected_codes == 0] = 127
+        descale = torch.exp2(expected_codes.float() - 127)
+        torch.testing.assert_close(layer.impl.qfa_v_output_scale, descale.reshape(2, 128), rtol=0, atol=0)
+        torch.testing.assert_close(layer.impl.qfa_v_descale, torch.ones(2, dtype=torch.float32), rtol=0, atol=0)
+        torch.testing.assert_close(layer.v_cache_scale_float_reciprocal, (1 / descale).bfloat16(), rtol=0, atol=0)
+        self.assertEqual(layer.impl.qfa_p_scale.item(), torch.finfo(torch.float8_e4m3fn).max)
+        self.assertFalse(hasattr(layer.impl, "qfa_v_head_bound"))
+        for state in (layer.impl.qfa_v_output_scale, layer.impl.qfa_v_descale, layer.impl.qfa_p_scale):
+            self.assertEqual(state.dtype, torch.float32)
+            self.assertEqual(state.device, layer.v_cache_scale.device)
+
+    def test_qfa_fp8_rejects_unsupported_head_dimensions(self):
+        for k_dim, v_dim in ((256, 256), (128, 64)):
+            with self.subTest(k_dim=k_dim, v_dim=v_dim):
+                layer = self._make_layer(with_impl=True)
+                layer.head_size, layer.head_size_v = k_dim, v_dim
+                with (
+                    patch(
+                        "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config",
+                        return_value=SimpleNamespace(
+                            c8_q_quant_mode="per_token", c8_k_quant_mode="per_token", c8_v_quant_mode="per_head"
+                        ),
+                    ),
+                    self.assertRaisesRegex(ValueError, "128"),
+                ):
+                    AscendC8MXFPKVCacheAttentionMethod({}, "layer").create_weights(layer)
+
+    def test_online_k_offsets_select_only_full_layers_and_keep_uniform_reservation(self):
+        for mode in ("per_token_head_scalar", "per_block_fp8_anchor"):
+            config = SimpleNamespace(
+                c8_q_quant_mode="per_token_head",
+                c8_k_quant_mode="per_token_head",
+                c8_v_quant_mode="per_channel",
+                c8_k_offset_mode=mode,
+                c8_k_offset_layers=[86],
+            )
+            for index, window in ((85, None), (86, None), (86, 4096)):
+                with self.subTest(mode=mode, index=index, window=window):
+                    layer = self._make_layer(with_impl=True)
+                    layer.head_size = layer.head_size_v = 128
+                    layer.sliding_window = window
+                    with patch(
+                        "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config", return_value=config
+                    ):
+                        AscendC8MXFPKVCacheAttentionMethod({}, f"model.layers.{index}.self_attn").create_weights(layer)
+                    self.assertEqual(layer.impl.k_offset_reserve, window is None)
+                    self.assertEqual(layer.impl.k_offset_mode, mode if index == 86 and window is None else "none")
+                    self.assertEqual(layer.impl.q_quant_mode, "per_token_group" if window else "per_token_head")
+
+    def test_qfa_fp8_does_not_apply_the_mx_block_width_limit(self):
+        for q_mode, v_mode in (("per_token", "per_head"), ("per_token_head", "per_channel")):
+            with self.subTest(q_mode=q_mode):
+                layer = self._make_layer(with_impl=True)
+                layer.num_kv_heads = 16
+                layer.head_size = layer.head_size_v = 128
+                with patch(
+                    "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config",
+                    return_value=SimpleNamespace(
+                        c8_q_quant_mode=q_mode, c8_k_quant_mode=q_mode, c8_v_quant_mode=v_mode
+                    ),
+                ):
+                    AscendC8MXFPKVCacheAttentionMethod({}, "layer").create_weights(layer)
+                self.assertEqual(layer.v_cache_scale.shape, (2048,))
 
 
 class TestQuantWeightLoader(TestBase):
