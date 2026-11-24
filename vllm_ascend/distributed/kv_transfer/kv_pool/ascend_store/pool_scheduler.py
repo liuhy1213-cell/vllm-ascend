@@ -808,6 +808,7 @@ class KVPoolScheduler:
             kv_cache_group_families=self.kv_cache_group_families,
             save_partial_block=self.layerwise_offload,
             hash_block_size=self.hash_block_size,
+            allow_synchronous_load_save=not self.load_async and not self.use_layerwise and not self.tp_mismatch,
         )
 
     def _process_new_request(

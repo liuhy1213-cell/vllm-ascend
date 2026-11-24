@@ -38,7 +38,8 @@
 | proxy `:1999` | `43.66`，prefiller→`43.66:7100`，decoder→`42.240:7100` |
 
 数据面：
-```
+
+```text
 client → 43.66:1999 ─┬─► prefill 43.66/44.142 (TP16, :7100)
                       └─► decode  42.240/41.88 (TP16, :7100, MTP depth3)
                               ▲ Mooncake KV 实时传输（master 42.240:50088）
@@ -136,7 +137,7 @@ curl -s http://10.222.43.66:1999/v1/chat/completions \
 
 ```bash
 # 引擎（各机自己容器内）。必须带大写 VLLM:: 才杀得到 worker 的 proctitle
-docker exec <容器> bash -c "pkill -TERM -f 'vllm serve'; sleep 8; pkill -KILL -f 'VLLM::|vllm serve'"
+docker exec <容器> bash -c "pkill -TERM -f 'vllm serve'; sleep 8; pkill -KILL -f 'VLLM::\|vllm serve'"
 # proxy / master（43.66 上 proxy，42.240 上 master）
 docker exec iquest-pd-mooncacke-p pkill -f load_balance_proxy_server_example
 docker exec iquest-pd-mooncacke-d pkill -f '[m]ooncake_master'

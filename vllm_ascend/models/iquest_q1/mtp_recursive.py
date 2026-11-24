@@ -18,7 +18,7 @@ from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.config.model import str_dtype_to_torch_dtype
-from vllm.logger import init_logger
+from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -36,8 +36,6 @@ from vllm.model_executor.models.utils import (
 from vllm.sequence import IntermediateTensors
 
 from .model import IQuestQ1Attention, IQuestQ1MoEBlock, IQuestQ1RMSNorm
-
-logger = init_logger(__name__)
 
 
 def validate_recursive_draft(speculative_config) -> None:

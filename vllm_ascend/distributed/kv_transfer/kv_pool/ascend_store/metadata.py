@@ -1154,6 +1154,7 @@ class ReqMeta:
         kv_cache_group_families: list[str] | None = None,
         save_partial_block: bool = False,
         hash_block_size: int | None = None,
+        allow_synchronous_load_save: bool = False,
     ) -> ReqMeta | None:
         """Create the request metadata from a request tracker."""
         if block_hashes is None:
@@ -1205,12 +1206,18 @@ class ReqMeta:
         skip_save = skip_save or (
             num_tokens_to_save < chunk_boundary and partial_block_index is None and not should_save_partial_block
         )
-        # A ReqMeta must never carry both a save AND a load.
-        # The save would also be wasted work — the bytes are being looked up
-        # in the store right now. Later cached_reqs steps save new tokens
-        # normally.
         if load_spec is not None and load_spec.can_load and not save_partial_block:
-            skip_save = True
+            # Synchronous non-layerwise loads complete before forward; the
+            # worker queues saves behind its post-forward event and fences
+            # them before block reuse. Preserve only the newly computed
+            # suffix, including when this is the final prefill step.
+            # Async callers retain the load-only lifecycle to avoid premature
+            # completion notifications while the prefix is still in flight.
+            if allow_synchronous_load_save:
+                previous_saved_tokens = max(previous_saved_tokens, load_spec.kvpool_cached_tokens)
+                skip_save = skip_save or num_tokens_to_save <= previous_saved_tokens
+            else:
+                skip_save = True
         if skip_save and load_spec is None:
             return None
 

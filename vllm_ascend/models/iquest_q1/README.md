@@ -19,7 +19,7 @@ IQuest-Q1 gives every layer a learned *sink key* `sink_k` of shape `(num_kv_head
 It behaves as an always-visible, zero-valued KV entry, so it only rescales the
 softmax denominator:
 
-```
+```text
 sink_logit = scale * (q . sink_k[head // num_queries_per_kv])
 out        = out_raw * sigmoid(-(sink_logit - lse))
 ```
@@ -47,6 +47,7 @@ buffers (attention output + a fp32 `(T, Q_N, 1)` LSE buffer), so it re-runs on
 updated FIA results each replay.
 
 Two details that matter:
+
 - the `.out` variant only fills the LSE buffer when `return_softmax_lse=True`
   is passed explicitly (verified on 950DT: without the flag the buffer keeps
   stale contents);

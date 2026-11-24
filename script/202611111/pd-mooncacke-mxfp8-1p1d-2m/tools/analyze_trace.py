@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """torch_npu profiler kernel_details.csv 流式分析器（宿主机可用，无需 torch_npu）。
 
 用法:
@@ -15,21 +14,40 @@ AI_CPU/MIX_*）区分执行单元。cpu_op 不在此 CSV。
   3) Top-N kernel（按总时长）
   4) 步进切分: 相邻空隙 > step-gap-ms 切段，decode 侧每段≈一步
 """
+
 import argparse
 import csv
-import re
 import sys
 from collections import defaultdict
 
+import regex as re
+
 BUCKETS = [
     ("comm", re.compile(r"hcom_|hccl|Hccl|SendRecv|AllReduce|AllGather|ReduceScatter|Broadcast", re.I)),
-    ("attention", re.compile(r"FusedInferAttention|fused_infer_attention|FlashAttention|PromptSparse|PagedAttention|RingAttention|SplitFuse", re.I)),
+    (
+        "attention",
+        re.compile(
+            r"FusedInferAttention|fused_infer_attention|FlashAttention|PromptSparse|PagedAttention|RingAttention|SplitFuse",
+            re.I,
+        ),
+    ),
     ("matmul", re.compile(r"MatMul|BatchMatMul|Gemm|GroupedMatmul|Gmm|Linear", re.I)),
     ("moe", re.compile(r"MoeInitRouting|MoeFinalize|MoeGating|MoeCompute|FusedMoE", re.I)),
     ("quant", re.compile(r"Quant(?!um)|Dequant|PerChannel|MxQuant|MxDequant|GroupedDynamic", re.I)),
     ("norm_rope", re.compile(r"RmsNorm|LayerNorm|triton_rope|RotaryPosition|RoPE", re.I)),
-    ("sample", re.compile(r"ArgMax|Argmax|Softmax|TopK|TopP|Multinomial|Sampling|rejection_random|Sort|SimThread|RandomUniform", re.I)),
-    ("copy_transpose", re.compile(r"Transpose|Contiguous|TensorMove|ViewCopy|Copy|Concat|ConcatD|Reshape|Fill|IndexSelect|StridedSlice|Unstack|Stack|Scatter|Gather(?!V2)|Slice|expand_kernel|Pad|BroadcastTo|Tile|MaskedFill|IndexPut|ScatterPaKvCache|prepare_inputs", re.I)),
+    (
+        "sample",
+        re.compile(
+            r"ArgMax|Argmax|Softmax|TopK|TopP|Multinomial|Sampling|rejection_random|Sort|SimThread|RandomUniform", re.I
+        ),
+    ),
+    (
+        "copy_transpose",
+        re.compile(
+            r"Transpose|Contiguous|TensorMove|ViewCopy|Copy|Concat|ConcatD|Reshape|Fill|IndexSelect|StridedSlice|Unstack|Stack|Scatter|Gather(?!V2)|Slice|expand_kernel|Pad|BroadcastTo|Tile|MaskedFill|IndexPut|ScatterPaKvCache|prepare_inputs",
+            re.I,
+        ),
+    ),
     ("kv_cache", re.compile(r"KvCache|ScatterPaKvCache|CacheAppend|ReshapeAndCache", re.I)),
 ]
 
@@ -100,7 +118,7 @@ def main():
 
     span = t_max - t_min
     print(f"file={args.csv_file}")
-    print(f"rows={n_rows} window={span/1e6:.3f}s [{t_min:.0f} .. {t_max:.0f}]")
+    print(f"rows={n_rows} window={span / 1e6:.3f}s [{t_min:.0f} .. {t_max:.0f}]")
     print()
 
     print("== NPU busy/idle per stream ==")
@@ -109,26 +127,30 @@ def main():
         merged = merge_intervals(iv)
         busy = sum(e - s for s, e in merged)
         total_busy_iv.extend(merged)
-        print(f"  dev{key[0]}:stream{key[1]:>4}: events={len(iv):>7} busy={busy/1e3:.1f}ms "
-              f"({busy/span*100:.1f}% of window)")
+        print(
+            f"  dev{key[0]}:stream{key[1]:>4}: events={len(iv):>7} busy={busy / 1e3:.1f}ms "
+            f"({busy / span * 100:.1f}% of window)"
+        )
     all_merged = merge_intervals(total_busy_iv)
     busy_total = sum(e - s for s, e in all_merged)
     idle_total = span - busy_total
-    print(f"  UNION: busy={busy_total/1e3:.1f}ms ({busy_total/span*100:.1f}%) "
-          f"idle={idle_total/1e3:.1f}ms ({idle_total/span*100:.1f}%)")
+    print(
+        f"  UNION: busy={busy_total / 1e3:.1f}ms ({busy_total / span * 100:.1f}%) "
+        f"idle={idle_total / 1e3:.1f}ms ({idle_total / span * 100:.1f}%)"
+    )
     print()
 
     print("== time by bucket ==")
     for b, t in sorted(bucket_time.items(), key=lambda x: -x[1]):
-        print(f"  {b:<15} {t/1e3:10.1f}ms  {t/span*100:5.1f}%  n={bucket_cnt[b]}")
+        print(f"  {b:<15} {t / 1e3:10.1f}ms  {t / span * 100:5.1f}%  n={bucket_cnt[b]}")
     print("== time by core ==")
     for c, t in sorted(core_time.items(), key=lambda x: -x[1]):
-        print(f"  {c:<18} {t/1e3:10.1f}ms  {t/span*100:5.1f}%")
+        print(f"  {c:<18} {t / 1e3:10.1f}ms  {t / span * 100:5.1f}%")
     print()
 
     print(f"== top {args.top} kernels ==")
     for name, (t, c) in sorted(kernel_time.items(), key=lambda x: -x[1][0])[: args.top]:
-        print(f"  {t/1e3:10.1f}ms  n={c:>7}  avg={t/c:8.1f}us  {name[:110]}")
+        print(f"  {t / 1e3:10.1f}ms  n={c:>7}  avg={t / c:8.1f}us  {name[:110]}")
     print()
 
     gap_us = args.step_gap_ms * 1000
@@ -143,10 +165,12 @@ def main():
     if segs:
         n = len(segs)
         tot = sum(segs)
-        print(f"  段数={n} 总和={tot/1e3:.1f}ms 中位={segs[n//2]/1e3:.1f}ms "
-              f"min={segs[0]/1e3:.1f}ms max={segs[-1]/1e3:.1f}ms mean={tot/n/1e3:.1f}ms")
+        print(
+            f"  段数={n} 总和={tot / 1e3:.1f}ms 中位={segs[n // 2] / 1e3:.1f}ms "
+            f"min={segs[0] / 1e3:.1f}ms max={segs[-1] / 1e3:.1f}ms mean={tot / n / 1e3:.1f}ms"
+        )
         big_gap_time = sum(g for _, g in gaps)
-        print(f"  大空隙总时长={big_gap_time/1e3:.1f}ms ({big_gap_time/span*100:.1f}% of window)")
+        print(f"  大空隙总时长={big_gap_time / 1e3:.1f}ms ({big_gap_time / span * 100:.1f}% of window)")
 
 
 if __name__ == "__main__":

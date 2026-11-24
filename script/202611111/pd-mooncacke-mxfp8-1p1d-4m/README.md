@@ -26,7 +26,7 @@
 | PD KV 端口 | P `28010` / D `29010`（`MultiConnector` 内层 `MooncakeHybridConnector`） |
 | proxy `:8999` | P0 43.66，后端 = 2 个 P + 2 个 D 的 `:8000` |
 
-```
+```text
                     ┌─ prefill 43.66 (dp0) :8000 ─┐   EP 组 = 16 卡（256 experts / top-8）
 client → 43.66:8999 ┤                             ├─ DP2
         (proxy)     └─ prefill 44.142(dp1) :8000 ─┘
@@ -37,7 +37,7 @@ client → 43.66:8999 ┤                             ├─ DP2
 
 ## 2. 目录结构
 
-```
+```text
 pd-mooncacke-mxfp8-1p1d-4m/
 ├── README.md
 ├── docker_start.sh              # bash docker_start.sh [p|d]
@@ -196,7 +196,7 @@ time curl -s -o /dev/null http://10.222.43.66:8999/v1/chat/completions \
 `kv_cache_type = K_DYNAMIC_V_STATIC_MXFP8_PER_CHANNEL`。加上
 `--kv-cache-dtype mxfp8 --kv-cache-dtype-skip-layers sliding_window` 后，启动阶段（图捕获）报：
 
-```
+```text
 NPUGraph: ERROR — capture failed: RuntimeError: npu_scatter_pa_kv_cache ...
 Invalid_Argument_Tensor_Dtype(EZ0021): Parameters key, keyCacheRef of
 aclnnScatterPaKvCache have incorrect dtypes DT_BFLOAT16, DT_FLOAT8_...
@@ -211,6 +211,7 @@ C8 的 scatter/scale 处理在 `worker/v2/attn_utils.py:348`、`model_runner.py:
 （本模型是 hybrid GQA + sliding window）。
 
 下一步排查方向（按成本排序）：
+
 1. 确认 C8 方法是否被挂上：启动日志里该层是否出现 `MXFP8_PER_CHANNEL` 相关加载；
    `create_weights` 里 `if hasattr(layer, "impl")` 不成立就会静默跳过；
 2. 按注释 `A5_C8_MXFP_KV_CACHE_BLOCK_SIZE = 512` 把 `--block-size` 从 128 改成 512 再试；

@@ -292,18 +292,12 @@ class OProjMMAllReduceOp(CustomRowParallelOp):
         if not callable(getattr(torch_npu, "npu_mm_all_reduce_base", None)):
             return "o_proj MM AllReduce fusion requires torch_npu npu_mm_all_reduce_base."
         if get_tp_group().world_size not in OProjMMAllReduceOp.SUPPORTED_TP_SIZES:
-            return (
-                "o_proj MM AllReduce fusion requires TP size in "
-                f"{OProjMMAllReduceOp.SUPPORTED_TP_SIZES}."
-            )
+            return f"o_proj MM AllReduce fusion requires TP size in {OProjMMAllReduceOp.SUPPORTED_TP_SIZES}."
         weight = getattr(layer, "weight", None)
         if weight is None or weight.ndim != 2 or weight.dtype != torch.int8:
             return "o_proj MM AllReduce fusion requires 2D int8 weights."
         if weight.shape[1] < OProjMMAllReduceOp.MIN_LOCAL_K:
-            return (
-                "o_proj MM AllReduce fusion requires local K >= "
-                f"{OProjMMAllReduceOp.MIN_LOCAL_K}."
-            )
+            return f"o_proj MM AllReduce fusion requires local K >= {OProjMMAllReduceOp.MIN_LOCAL_K}."
         return None
 
     def __init__(self, layer):

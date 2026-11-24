@@ -536,8 +536,7 @@ class AddResidualRMSNormDynamicMXQuantPattern(BasePattern):
                     if dst_type is None:
                         return False
                     if not (
-                        dst_type == torch.float8_e4m3fn
-                        or (isinstance(dst_type, int) and dst_type in fp8_e4m3_ids)
+                        dst_type == torch.float8_e4m3fn or (isinstance(dst_type, int) and dst_type in fp8_e4m3_ids)
                     ):
                         return False
                     if node.kwargs.get("scale_alg", 0) not in (0, None):
@@ -675,13 +674,11 @@ class AddRMSNormQuantFusionPass(VllmInductorPass):
                 # switch lets users keep the two-op MX fusion but skip the
                 # residual-add variant.
                 if fuse_add_rms_norm_mx_quant:
-                    AddResidualRMSNormDynamicMXQuantPattern(vllm_config, eps=eps).register(
-                        self.pattern_match_passes
-                    )
+                    AddResidualRMSNormDynamicMXQuantPattern(vllm_config, eps=eps).register(self.pattern_match_passes)
                     if eps == _NPU_RMS_NORM_DEFAULT_EPS:
-                        AddResidualRMSNormDynamicMXQuantImplicitEpsPattern(
-                            vllm_config, eps=eps
-                        ).register(self.pattern_match_passes)
+                        AddResidualRMSNormDynamicMXQuantImplicitEpsPattern(vllm_config, eps=eps).register(
+                            self.pattern_match_passes
+                        )
                 AddRMSNormDynamicMXQuantPattern(vllm_config, eps=eps).register(self.pattern_match_passes)
                 RMSNormDynamicMXQuantPattern(vllm_config, eps=eps).register(self.pattern_match_passes)
             if enable_custom_op():

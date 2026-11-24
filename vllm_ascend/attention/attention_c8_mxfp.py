@@ -54,7 +54,6 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheSpec
 
 
-
 # KV cache MXFP8 scale layouts, PA_NZ flavor (QFA layout_kv="PA_NZ"; golden
 # reference: quant_flash_attn_golden.py "PA_NZ: fp8=[Bn,N,D//32,Bs,32],
 # Kscale=[Bn,N,Bs//16,D//64,16,2], Vscale=[Bn,N,D//16,Bs//64,16,2]"). The
@@ -213,10 +212,7 @@ def is_mxfp_cache_spec(spec: "KVCacheSpec") -> bool:
     stay that type; with it disabled vLLM promotes them to
     ``FullAttentionSpec`` afterwards). Both forms must therefore be accepted.
     """
-    return (
-        type(spec) in (FullAttentionSpec, SlidingWindowSpec)
-        and spec.dtype == torch.float8_e4m3fn
-    )
+    return type(spec) in (FullAttentionSpec, SlidingWindowSpec) and spec.dtype == torch.float8_e4m3fn
 
 
 def mxfp_paged_cache_views(
@@ -964,9 +960,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         heads are sharded contiguously by tensor parallelism, so this rank owns
         rows [rank*per, (rank+1)*per).
         """
-        import torch.distributed as dist
         from pathlib import Path
 
+        import torch.distributed as dist
         from vllm.distributed import (
             get_tensor_model_parallel_rank,
             get_tensor_model_parallel_world_size,
@@ -986,8 +982,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         if tp_size > 1:
             if mu.shape[0] % tp_size:
                 raise RuntimeError(
-                    f"[kv_center] layer {layer_index}: {mu.shape[0]} kv heads cannot be "
-                    f"split across TP={tp_size}"
+                    f"[kv_center] layer {layer_index}: {mu.shape[0]} kv heads cannot be split across TP={tp_size}"
                 )
             per = mu.shape[0] // tp_size
             rank = get_tensor_model_parallel_rank()
@@ -1006,13 +1001,12 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             return None, sink_key
         center = getattr(self, "_kv_center", None)
         if center is None:
-            import re
+            import regex as re
 
             match = re.search(r"layers\.(\d+)\.", getattr(layer, "layer_name", "") or "")
             if match is None:
                 raise RuntimeError(
-                    "[kv_center] cannot parse a layer index from layer_name=%r"
-                    % (getattr(layer, "layer_name", None),)
+                    f"[kv_center] cannot parse a layer index from layer_name={getattr(layer, 'layer_name', None)!r}"
                 )
             mu = self._kv_center_table(int(match.group(1)))
             center = mu.to(device=query.device, dtype=query.dtype)
@@ -1094,9 +1088,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
             key_in = key
             if kv_center is not None:
-                key_in = (
-                    key.reshape(-1, self.num_kv_heads, self.head_size) - kv_center
-                ).reshape_as(key)
+                key_in = (key.reshape(-1, self.num_kv_heads, self.head_size) - kv_center).reshape_as(key)
             key_mxfp8, key_scale = torch_npu.npu_dynamic_mx_quant(
                 key_in[: attn_metadata.num_actual_tokens],
                 dst_type=torch.float8_e4m3fn,

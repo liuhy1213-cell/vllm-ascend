@@ -12,7 +12,7 @@
 
 ## 1. 目录结构
 
-```
+```text
 vllm-iquest-bf16-tp16-mix-2m/
 ├── README.md            # 本文件（唯一 runbook）
 ├── docker_start.sh      # bash docker_start.sh [n1|n2]   建角色容器（--rm，shm 64g）
@@ -34,7 +34,7 @@ vllm-iquest-bf16-tp16-mix-2m/
 | 29563 | 39.253 | 跨机 torch rendezvous（`--master-port`） |
 | 7100 / 1999 / 28010 / 29010 / 50088 | — | **本包不用**（那些是 PD 站的 API / proxy / KV / mooncake） |
 
-```
+```text
 client ──► 39.253:8005 ──┐
                           ├─ 一个 TP16 实例（16 卡，256 experts，bf16 权重）
                34.2 ──────┘   rank1 headless
@@ -139,7 +139,7 @@ docker exec q1-tp16-mix-node2 bash -c 'pkill -TERM vllm; sleep 6; pkill -KILL vl
 npu-smi info -t proc-mem -i 0
 ```
 
-不要用 `pkill -f 'VLLM::|vllm serve'` 内联写法：模式串会命中执行它自己的 shell。
+不要用 `pkill -f 'VLLM::\|vllm serve'` 内联写法：模式串会命中执行它自己的 shell。
 
 ## 7. 生效配置（`serve/n1.sh` / `serve/n2.sh`）
 
@@ -183,8 +183,8 @@ npu-smi info -t proc-mem -i 0
 ## 9. 变更记录
 
 - **2026-11-11 创建**：按 `deploy/202611111/` 同级包的口径整理出 TP16 混部启动目录。
-  - 启动命令原型来自用户提供的 39.253/34.2 混部 serve（8192 / seqs 8 / MTP5 / capture `[4,8,16]`）；
+    - 启动命令原型来自用户提供的 39.253/34.2 混部 serve（8192 / seqs 8 / MTP5 / capture `[4,8,16]`）；
     补入 rank1 必需的 `--headless`，补 CANN/引擎 env、custom AR env、端口预检与残留清理块。
-  - 创建时现场状态：39.253 / 34.2 上 `q1-tp16-ziang-ar-mooncake-2tib-node1/2` 正在跑
+    - 创建时现场状态：39.253 / 34.2 上 `q1-tp16-ziang-ar-mooncake-2tib-node1/2` 正在跑
     （`39.253:8005` health 200，master-port 29570，524k + EP + Mooncake AscendStore），
     本包要起必须先停那套或换端口/机器。

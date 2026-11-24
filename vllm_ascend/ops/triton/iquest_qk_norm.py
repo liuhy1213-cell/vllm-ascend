@@ -74,9 +74,7 @@ def _strided_qk_norm_kernel(
         gamma = tl.load(q_gamma_ptr + d_offs).to(tl.float32)
         var = tl.sum(x * x, axis=1) / D
         y = x * tl.rsqrt(var + eps)[:, None] * gamma[None, :]
-        tl.store(q_out_ptr + rows[:, None] * D + d_offs[None, :],
-                 y.to(q_out_ptr.dtype.element_ty),
-                 mask=valid[:, None])
+        tl.store(q_out_ptr + rows[:, None] * D + d_offs[None, :], y.to(q_out_ptr.dtype.element_ty), mask=valid[:, None])
     else:
         rows = (pid - N_Q_PROGS) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
         valid = rows < T * KV_HEADS
@@ -91,9 +89,7 @@ def _strided_qk_norm_kernel(
         gamma = tl.load(k_gamma_ptr + d_offs).to(tl.float32)
         var = tl.sum(x * x, axis=1) / D
         y = x * tl.rsqrt(var + eps)[:, None] * gamma[None, :]
-        tl.store(k_out_ptr + rows[:, None] * D + d_offs[None, :],
-                 y.to(k_out_ptr.dtype.element_ty),
-                 mask=valid[:, None])
+        tl.store(k_out_ptr + rows[:, None] * D + d_offs[None, :], y.to(k_out_ptr.dtype.element_ty), mask=valid[:, None])
 
 
 def strided_qk_norm(
