@@ -72,6 +72,11 @@ class IQuestQ1AscendAttentionImpl(AscendAttentionBackendImpl):
         super().__init__(*args, **kwargs)
         self._sink_key: torch.Tensor | None = None
 
+    @property
+    def _fia_pre_tokens(self) -> int:
+        # vLLM counts the query in its window. FIA counts only preceding tokens.
+        return SWA_INT_MAX if self.sliding_window is None else self.sliding_window - 1
+
     def forward(
         self,
         layer,
@@ -149,7 +154,7 @@ class IQuestQ1AscendAttentionImpl(AscendAttentionBackendImpl):
             num_query_heads=self.num_heads,
             num_key_value_heads=self.num_kv_heads,
             input_layout="TND",
-            pre_tokens=self.sliding_window if self.sliding_window is not None else SWA_INT_MAX,
+            pre_tokens=self._fia_pre_tokens,
             next_tokens=0,
             atten_mask=attn_metadata.attn_mask,
             sparse_mode=sparse_mode,
@@ -220,7 +225,7 @@ class IQuestQ1AscendAttentionImpl(AscendAttentionBackendImpl):
             "num_key_value_heads": self.num_kv_heads,
             "num_query_heads": self.num_heads,
             "sparse_mode": 4 if has_sliding_window else 3,
-            "pre_tokens": self.sliding_window if has_sliding_window else SWA_INT_MAX,
+            "pre_tokens": self._fia_pre_tokens,
             "next_tokens": 0,
             "softmax_scale": self.scale,
             # The .out variant only fills the LSE buffer when this is set.

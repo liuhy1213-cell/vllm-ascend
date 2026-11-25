@@ -67,7 +67,7 @@ def _expected_output(query, sink_key, raw_output, lse):
 
 
 @pytest.fixture
-def recorded_task():
+def recorded_task(monkeypatch):
     """Simulate the op executing inside the task group, then record the task.
 
     The real capture writes the FIA results into the out buffers before the
@@ -76,6 +76,14 @@ def recorded_task():
     recorded = {}
     raw_output = torch.randn(NUM_TOKENS, NUM_HEADS, HEAD_SIZE)
     lse = torch.randn(NUM_TOKENS, NUM_HEADS, 1) * 3.0
+
+    # The graph contract uses CPU tensors for both the FIA task and the sink.
+    def host_sink(query, output, lse, sink_key, scale, tokens, heads, kv_heads, dim):
+        keys = sink_key.repeat_interleave(heads // kv_heads, dim=0)
+        scores = torch.einsum("thd,hd->th", query.reshape(tokens, heads, dim), keys) * scale
+        output.mul_(torch.sigmoid(lse - scores.unsqueeze(-1)))
+
+    monkeypatch.setattr(f"{ATTENTION_MODULE}.sink_apply_triton", host_sink)
 
     def fake_register_task(operation, kwargs, provider):
         recorded["operation"] = operation
@@ -94,7 +102,9 @@ def recorded_task():
     return recorded, raw_output, lse, fake_register_task, fake_get_capture_resource
 
 
-@pytest.mark.parametrize("sliding_window,expected_sparse,expected_pre", [(None, 3, SWA_INT_MAX), (4096, 4, 4096)])
+@pytest.mark.parametrize(
+    "sliding_window,expected_sparse,expected_pre", [(None, 3, SWA_INT_MAX), (4096, 4, 4095), (512, 4, 511), (1, 4, 0)]
+)
 def test_capture_registers_fia_task_and_applies_sink(recorded_task, sliding_window, expected_sparse, expected_pre):
     recorded, raw_output, lse, fake_register_task, fake_get_capture_resource = recorded_task
     impl = _make_impl(sliding_window=sliding_window)
@@ -136,12 +146,28 @@ def test_capture_registers_fia_task_and_applies_sink(recorded_task, sliding_wind
     assert recorded["provider"].layer_name == impl._layer_name
     # The workspace query must see the same op parameters.
     workspace_call = mock_torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace.call_args
+    assert workspace_call.kwargs["pre_tokens"] == expected_pre
     assert workspace_call.kwargs["return_softmax_lse"] is True
     assert workspace_call.kwargs["actual_seq_qlen"] == metadata.actual_seq_lengths_q
     assert recorded["use_max_workspace"] is False
 
     expected = _expected_output(query, impl._sink_key, raw_output, lse)
     torch.testing.assert_close(output, expected.to(output.dtype), rtol=1e-5, atol=1e-6)
+
+
+def test_eager_fia_excludes_query_from_pre_tokens():
+    impl = _make_impl(sliding_window=4096)
+    query = torch.zeros(NUM_TOKENS, NUM_HEADS, HEAD_SIZE)
+    with (
+        patch(f"{ATTENTION_MODULE}._EXTRA_CTX", SimpleNamespace(capturing=False)),
+        patch(f"{ATTENTION_MODULE}.sink_apply_triton"),
+        patch(f"{ATTENTION_MODULE}.torch_npu.npu_fused_infer_attention_score_v2") as fia,
+    ):
+        fia.return_value = (query, torch.zeros(NUM_TOKENS, NUM_HEADS, 1))
+        impl.forward_fused_infer_attention(
+            query, None, None, _make_metadata(), torch.empty_like(query), (impl.key_cache, impl.value_cache)
+        )
+    assert fia.call_args.kwargs["pre_tokens"] == 4095
 
 
 def test_capture_uses_kv_cache_view_for_decode(recorded_task):
