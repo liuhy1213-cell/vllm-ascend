@@ -77,7 +77,7 @@ class TestC8QKHadamardNPU(unittest.TestCase):
         for window, scale_alg, q_len in product((None, 300), (0, 1), (1, 6, 129)):
             with self.subTest(window=window, scale_alg=scale_alg, q_len=q_len):
                 full_mx = window is None
-                selected_p_scale = p_scale if full_mx else None
+                selected_p_scale = p_scale
                 with (
                     patch.object(backend, "mx_scale_alg", scale_alg),
                     patch.object(backend, "full_mx_recipe", full_mx),
@@ -142,10 +142,8 @@ class TestC8QKHadamardNPU(unittest.TestCase):
                 args, kwargs, result = captured[-1]
                 torch.testing.assert_close(args[0].cpu().view(torch.uint8), q8.view(torch.uint8), rtol=0, atol=0)
                 self.assertEqual(args[6], 1)
-                if full_mx:
-                    self.assertEqual(kwargs["p_scale"].cpu().tolist(), [448.0])
-                else:
-                    self.assertIsNone(kwargs["p_scale"])
+                self.assertEqual(kwargs["p_scale"].cpu().tolist(), [448.0])
+                if not full_mx:
                     self.assertEqual(kwargs["win_left"], window - 1)
                 self.assertEqual(kwargs["layout_q_descale"], "TND" if q_len == 129 else "N2TGD")
                 scores = torch.einsum("thd,shd->hts", qhat, khat.repeat_interleave(3, 1)) * case.impl.scale

@@ -991,9 +991,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
 
         # Retain TND group scales for the sink before QFA's N2TGD conversion.
         sink_query_scale = None
-        if self.full_mx_recipe:
-            sink_query = quant_query
-            sink_query_scale = query_scale
+        # if self.full_mx_recipe:
+        #    sink_query = quant_query
+        #    sink_query_scale = query_scale
 
         # Both operators have to agree on the q scale layout: it is what
         # picks the kernel, and the metadata plan is computed for that kernel.
