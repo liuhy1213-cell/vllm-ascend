@@ -7,18 +7,17 @@ groups, offset mode or BF16 attention fallback is used. Existing C8 fixtures
 provide the real packet writer and installed native QFA wrapper.
 """
 
-import importlib.util
 import runpy
 import sys
 import unittest
 from itertools import product
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 if Path(sys.path[0]).resolve() == Path(__file__).resolve().parent:
     sys.path.pop(0)
 
+import scipy.linalg
 import torch
 import torch_npu
 
@@ -26,33 +25,21 @@ import torch_npu
 class TestC8QKHadamardNPU(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        import triton
-        import triton.language as tl
-
         torch.npu.set_device(0)
         cls.root = next(p for p in Path(__file__).resolve().parents if (p / "vllm_ascend").is_dir())
         full = runpy.run_path(str(Path(__file__).with_name("test_c8_qfa_fp8.py")))
         swa = runpy.run_path(str(Path(__file__).with_name("test_c8_qfa_sliding.py")))
         cls.helpers, cls.native = full["load_qfa_helpers"]()
         full["load_triton_helper"](cls.root, "mxfp_k_scale")
-        props = triton.runtime.driver.active.utils.get_device_properties(torch.npu.current_device())
-        vector_cores = props["num_vectorcore"]
-        assert vector_cores > 0
-        name = "vllm_ascend.ops.triton.qk_hadamard"
-        spec = importlib.util.spec_from_file_location(name, cls.root / "vllm_ascend/ops/triton/qk_hadamard.py")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        with patch.dict(
-            sys.modules,
-            {
-                "vllm.triton_utils": SimpleNamespace(triton=triton, tl=tl),
-                "vllm_ascend.ops.triton.triton_utils": SimpleNamespace(
-                    init_device_properties_triton=lambda: None, get_vectorcore_num=lambda: vector_cores
-                ),
-            },
-        ):
-            spec.loader.exec_module(module)
-        cls.rotate = staticmethod(module.hadamard128)
+        cls.hadamard_fp32 = torch.tensor(scipy.linalg.hadamard(128), dtype=torch.float32, device="npu")
+
+        def rotate(x, *, output_dtype=None):
+            out = (x.float() @ cls.hadamard_fp32) * 0.08838834764831845
+            if output_dtype == torch.float32:
+                return out
+            return out.to(x.dtype)
+
+        cls.rotate = staticmethod(rotate)
         cls.full_fixture = full["TestC8QFAFP8NPU"]()
         cls.swa_fixture = swa["TestQfaSlidingNPU"]()
         for fixture in (cls.full_fixture, cls.swa_fixture):
@@ -95,6 +82,7 @@ class TestC8QKHadamardNPU(unittest.TestCase):
                     patch.object(backend, "mx_scale_alg", scale_alg),
                     patch.object(backend, "full_mx_recipe", full_mx),
                     patch.object(backend, "c8_qk_rotation", "hadamard"),
+                    patch.object(backend, "qk_hadamard", self.hadamard_fp32),
                     patch.object(backend, "qfa_p_scale", selected_p_scale),
                     patch.object(backend, "qfa_v_output_scale", torch.ones(2, 128, device="npu"), create=True),
                 ):
@@ -103,6 +91,7 @@ class TestC8QKHadamardNPU(unittest.TestCase):
                 case.impl.mx_scale_alg = scale_alg
                 case.impl.full_mx_recipe = full_mx
                 case.impl.c8_qk_rotation = "hadamard"
+                case.impl.qk_hadamard = self.hadamard_fp32
                 case.impl.qfa_p_scale = selected_p_scale
                 case.impl.qfa_v_output_scale = case.scales.reshape(2, 128)
                 if full_mx:
@@ -158,7 +147,7 @@ class TestC8QKHadamardNPU(unittest.TestCase):
                 else:
                     self.assertIsNone(kwargs["p_scale"])
                     self.assertEqual(kwargs["win_left"], window - 1)
-                self.assertEqual(kwargs["layout_q_descale"], "TND" if window is not None or q_len == 129 else "N2TGD")
+                self.assertEqual(kwargs["layout_q_descale"], "TND" if q_len == 129 else "N2TGD")
                 scores = torch.einsum("thd,shd->hts", qhat, khat.repeat_interleave(3, 1)) * case.impl.scale
                 right = torch.arange(q_len)[:, None] + case.kv_len - q_len
                 positions = torch.arange(case.kv_len)[None]
@@ -213,7 +202,10 @@ class TestC8QKHadamardNPU(unittest.TestCase):
     def make_case(self, sliding):
         torch.manual_seed(20261122)
         if sliding:
-            with patch.object(self.helpers.AscendC8MXFPAttentionBackendImpl, "c8_qk_rotation", "hadamard"):
+            with (
+                patch.object(self.helpers.AscendC8MXFPAttentionBackendImpl, "c8_qk_rotation", "hadamard"),
+                patch.object(self.helpers.AscendC8MXFPAttentionBackendImpl, "qk_hadamard", self.hadamard_fp32),
+            ):
                 case = self.swa_fixture.make_case(6, 300, kv_len=513)
         else:
             # The independent P448 reference below models one softmax block.
@@ -225,6 +217,7 @@ class TestC8QKHadamardNPU(unittest.TestCase):
             case.impl.qfa_v_descale.fill_(1)
             case.impl.qfa_v_output_scale = case.channel_scale
         case.impl.c8_qk_rotation = "hadamard"
+        case.impl.qk_hadamard = self.hadamard_fp32
         case.layer.sink_key = (torch.randn(2, 128, device="npu") / 8).bfloat16()
         original_sink = case.layer.sink_key.clone()
         case.layer._c8_rotated_sink_key = self.rotate(case.layer.sink_key, output_dtype=torch.float32)

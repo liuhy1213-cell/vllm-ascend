@@ -688,6 +688,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     qfa_p_scale: torch.Tensor | None = None
     k_offset_mode: str = "none"
     c8_qk_rotation: str = "none"
+    qk_hadamard: torch.Tensor | None = None
     k_offset_reserve: bool = False
 
     def _qfa_sink_key(self, layer):
@@ -996,12 +997,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
 
         # Both operators have to agree on the q scale layout: it is what
         # picks the kernel, and the metadata plan is computed for that kernel.
-        if self.sliding_window is not None:
-            # The delivered N2TGD decode template rounds the left boundary
-            # to a KV tile. TND enforces the exact per-token SWA boundary.
-            layout_q_descale = QFA_LAYOUT_TND
-        else:
-            query_scale, layout_q_descale = self._qfa_query_scale_for_layout(query_scale, max_seqlen_q)
+        query_scale, layout_q_descale = self._qfa_query_scale_for_layout(query_scale, max_seqlen_q)
 
         qfa_metadata = self._get_qfa_metadata(
             attn_metadata,
@@ -1285,13 +1281,34 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             )
 
         if self.c8_qk_rotation == "hadamard":
-            from vllm_ascend.ops.triton.qk_hadamard import hadamard128
-
-            # The model has already applied QK norm/RoPE. Cache owners rotate
-            # K once before quantization; sharing consumers rotate only Q.
-            query = hadamard128(query.reshape(query.shape[0], self.num_heads, self.head_size))
-            if key is not None and self.kv_sharing_target_layer_name is None:
-                key = hadamard128(key.reshape(key.shape[0], self.num_kv_heads, self.head_size))
+            assert self.qk_hadamard is not None
+            num_actual_tokens = attn_metadata.num_actual_tokens
+            # The model has already applied QK norm/RoPE. Rotate only actual
+            # tokens via exact +/-1 FP32 Cube matmul followed by * inv_sqrt_128
+            # to match the FP32 butterfly bit-for-bit; cache owners rotate K
+            # once, sharing consumers rotate only Q.
+            if num_actual_tokens:
+                query = (
+                    (
+                        query[:num_actual_tokens].reshape(num_actual_tokens, self.num_heads, self.head_size).float()
+                        @ self.qk_hadamard
+                    )
+                    * 0.08838834764831845
+                ).to(query.dtype)
+                if key is not None and self.kv_sharing_target_layer_name is None:
+                    key = (
+                        (
+                            key[:num_actual_tokens]
+                            .reshape(num_actual_tokens, self.num_kv_heads, self.head_size)
+                            .float()
+                            @ self.qk_hadamard
+                        )
+                        * 0.08838834764831845
+                    ).to(key.dtype)
+            else:
+                query = query[:0].reshape(0, self.num_heads, self.head_size)
+                if key is not None and self.kv_sharing_target_layer_name is None:
+                    key = key[:0].reshape(0, self.num_kv_heads, self.head_size)
 
         if self.q_quant_mode in ("per_token", "per_token_head"):
             return self._forward_fp8_per_token(layer, query, key, value, kv_cache, attn_metadata, output)

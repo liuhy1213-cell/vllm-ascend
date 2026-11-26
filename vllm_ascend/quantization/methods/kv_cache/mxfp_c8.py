@@ -154,14 +154,22 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if getattr(getattr(layer, "impl", None), "c8_qk_rotation", "none") == "hadamard":
-            sink_key = getattr(layer, "sink_key", None)
-            if sink_key is not None:
-                from vllm_ascend.ops.triton.qk_hadamard import hadamard128
+            import scipy.linalg  # type: ignore
 
+            sink_key = getattr(layer, "sink_key", None)
+            device = sink_key.device if sink_key is not None else layer.v_cache_scale.device
+            hadamard = torch.tensor(scipy.linalg.hadamard(128), dtype=torch.float32, device=device)
+            # Keep exact +/-1 in FP32 so summing 128 BF16 channels on Cube is
+            # rounding-free before multiplying by 0.08838834764831845, matching
+            # the Triton butterfly bit-for-bit while keeping a stable address.
+            if getattr(layer, "_c8_qk_hadamard", None) is None:
+                layer.register_buffer("_c8_qk_hadamard", hadamard, persistent=False)
+            layer.impl.qk_hadamard = layer._c8_qk_hadamard
+            if sink_key is not None:
                 # Keep the loaded parameter intact; derive its rotated basis
                 # once, after weight loading, before any graph capture.
                 layer.register_buffer(
-                    "_c8_rotated_sink_key", hadamard128(sink_key, output_dtype=torch.float32), persistent=False
+                    "_c8_rotated_sink_key", (sink_key.float() @ hadamard) * 0.08838834764831845, persistent=False
                 )
         if self.v_quant_mode == "per_head":
             initial_scale = torch.finfo(torch.float32).tiny

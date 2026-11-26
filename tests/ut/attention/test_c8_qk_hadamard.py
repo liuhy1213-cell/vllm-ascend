@@ -37,15 +37,38 @@ def load_method(relative_file, class_name, method_name, namespace=None, *, first
 
 
 class ShapeTensor:
-    def __init__(self, shape):
+    def __init__(self, shape, *, matmul_hook=None, dtype="bf16"):
         self.shape = shape
+        self.dtype = dtype
+        self.slices = []
+        self._matmul_hook = matmul_hook
 
     def reshape(self, *shape):
         self.shape = shape
         return self
 
-    def __getitem__(self, item):
+    def float(self):
+        return ShapeTensor(self.shape, matmul_hook=self._matmul_hook, dtype="fp32")
+
+    def __mul__(self, scalar):
         return self
+
+    def to(self, dtype):
+        self.dtype = dtype
+        return self
+
+    def __getitem__(self, item):
+        self.slices.append(item)
+        if isinstance(item, slice) and item.start is None and item.step is None and item.stop is not None:
+            return ShapeTensor(
+                (min(self.shape[0], item.stop), *self.shape[1:]), matmul_hook=self._matmul_hook, dtype=self.dtype
+            )
+        return self
+
+    def __matmul__(self, other):
+        if self._matmul_hook is not None:
+            return self._matmul_hook(self, other)
+        return ShapeTensor(self.shape, dtype=self.dtype)
 
 
 class TestC8QKHadamard(unittest.TestCase):
@@ -130,12 +153,18 @@ class TestC8QKHadamard(unittest.TestCase):
         )
         for mode, sharing, expected_calls in (("none", None, 0), ("hadamard", None, 2), ("hadamard", "owner", 1)):
             with self.subTest(mode=mode, sharing=sharing):
-                query, key, value = ShapeTensor((7, 768)), ShapeTensor((7, 256)), object()
                 q_rot, k_rot, output = ShapeTensor((7, 6, 128)), ShapeTensor((7, 2, 128)), object()
                 rotation = MagicMock(side_effect=(q_rot, k_rot))
+                query = ShapeTensor((10, 768), matmul_hook=rotation)
+                key = ShapeTensor((10, 256), matmul_hook=rotation)
+                value = object()
+                hadamard = object()
+                layer = object()
+                attn_metadata = SimpleNamespace(num_actual_tokens=7)
                 downstream = MagicMock(return_value=output)
                 impl = SimpleNamespace(
                     c8_qk_rotation=mode,
+                    qk_hadamard=hadamard,
                     q_quant_mode="per_token_head",
                     num_heads=6,
                     num_kv_heads=2,
@@ -144,37 +173,92 @@ class TestC8QKHadamard(unittest.TestCase):
                     vllm_config=SimpleNamespace(kv_transfer_config=None),
                     _forward_fp8_per_token=downstream,
                 )
-                module = SimpleNamespace(hadamard128=rotation)
-                with patch.dict(sys.modules, {"vllm_ascend.ops.triton.qk_hadamard": module}):
-                    result = forward(impl, object(), query, key, value, (1, 2, 3, 4), object(), output)
+                result = forward(impl, layer, query, key, value, (1, 2, 3, 4), attn_metadata, output)
                 self.assertIs(result, output)
                 self.assertEqual(rotation.call_count, expected_calls)
+                if mode == "hadamard":
+                    self.assertEqual(query.slices, [slice(None, 7)])
+                    self.assertEqual(rotation.call_args_list[0].args[0].shape, (7, 6, 128))
+                    self.assertIs(rotation.call_args_list[0].args[1], hadamard)
+                if expected_calls == 2:
+                    self.assertEqual(key.slices, [slice(None, 7)])
+                    self.assertEqual(rotation.call_args_list[1].args[0].shape, (7, 2, 128))
+                    self.assertIs(rotation.call_args_list[1].args[1], hadamard)
                 self.assertIs(downstream.call_args.args[1], q_rot if mode == "hadamard" else query)
                 self.assertIs(downstream.call_args.args[2], k_rot if expected_calls == 2 else key)
                 self.assertIs(downstream.call_args.args[3], value)
 
     def test_sink_uses_fp32_derived_buffer_without_mutating_parameter(self):
-        original, rotated = object(), object()
+        class FakeTensor:
+            def __init__(self, data, dtype, device):
+                self.data = data
+                self.dtype = dtype
+                self.device = device
+
+            def __mul__(self, scalar):
+                return FakeTensor([[v * scalar for v in row] for row in self.data], self.dtype, self.device)
+
+            def to(self, dtype):
+                return FakeTensor(self.data, dtype, self.device)
+
+            def float(self):
+                return FakeTensor(self.data, "fp32", self.device)
+
+            def __matmul__(self, other):
+                result = [
+                    [sum(a * other.data[k][j] for k, a in enumerate(row)) for j in range(len(other.data[0]))]
+                    for row in self.data
+                ]
+                return FakeTensor(result, self.dtype, self.device)
+
+        def sylvester(n):
+            h = [[1.0]]
+            while len(h) < n:
+                h = [r + r for r in h] + [r + [-v for v in r] for r in h]
+            return h
+
+        original = FakeTensor([[math.sin((d + 3 * h) / 9) for d in range(128)] for h in range(2)], "bf16", "npu:0")
         layer = SimpleNamespace(sink_key=original, impl=SimpleNamespace(c8_qk_rotation="hadamard"))
         layer.register_buffer = MagicMock(side_effect=lambda name, tensor, **kwargs: setattr(layer, name, tensor))
-        rotation = MagicMock(return_value=rotated)
+        fake_torch = SimpleNamespace(
+            float32="fp32",
+            bfloat16="bf16",
+            tensor=lambda data, dtype=None, device=None: FakeTensor(data, dtype, device),
+        )
         process = load_method(
             "vllm_ascend/quantization/methods/kv_cache/mxfp_c8.py",
             "AscendC8MXFPKVCacheAttentionMethod",
             "process_weights_after_loading",
-            {"torch": SimpleNamespace(float32="fp32")},
+            {"torch": fake_torch},
             first_if_only=True,
         )
-        with patch.dict(sys.modules, {"vllm_ascend.ops.triton.qk_hadamard": SimpleNamespace(hadamard128=rotation)}):
+        fake_scipy = SimpleNamespace(linalg=SimpleNamespace(hadamard=sylvester))
+        with patch.dict(sys.modules, {"scipy": fake_scipy, "scipy.linalg": fake_scipy.linalg}):
             process(object(), layer)
-        rotation.assert_called_once_with(original, output_dtype="fp32")
-        layer.register_buffer.assert_called_once_with("_c8_rotated_sink_key", rotated, persistent=False)
+            first_hadamard = layer._c8_qk_hadamard
+            process(object(), layer)
+        self.assertIs(layer._c8_qk_hadamard, first_hadamard)
+        self.assertIs(layer.impl.qk_hadamard, first_hadamard)
+        self.assertEqual(layer._c8_qk_hadamard.dtype, "fp32")
+        self.assertEqual(layer._c8_qk_hadamard.device, "npu:0")
+        self.assertEqual(layer._c8_rotated_sink_key.dtype, "fp32")
         self.assertIs(layer.sink_key, original)
+        expected_h = dense_hadamard()
+        raw_h = sylvester(128)
+        for i in range(128):
+            for j in range(128):
+                self.assertAlmostEqual(layer._c8_qk_hadamard.data[i][j], raw_h[i][j], places=12)
+        for h in range(2):
+            for j in range(128):
+                expected_val = sum(original.data[h][k] * expected_h[k][j] for k in range(128))
+                self.assertAlmostEqual(layer._c8_rotated_sink_key.data[h][j], expected_val, places=11)
+        layer.register_buffer.assert_any_call("_c8_qk_hadamard", first_hadamard, persistent=False)
+        layer.register_buffer.assert_any_call("_c8_rotated_sink_key", layer._c8_rotated_sink_key, persistent=False)
         select = load_method(
             "vllm_ascend/attention/attention_c8_mxfp.py", "AscendC8MXFPAttentionBackendImpl", "_qfa_sink_key"
         )
         self.assertIs(select(SimpleNamespace(c8_qk_rotation="none"), layer), original)
-        self.assertIs(select(SimpleNamespace(c8_qk_rotation="hadamard"), layer), rotated)
+        self.assertIs(select(SimpleNamespace(c8_qk_rotation="hadamard"), layer), layer._c8_rotated_sink_key)
 
 
 if __name__ == "__main__":
