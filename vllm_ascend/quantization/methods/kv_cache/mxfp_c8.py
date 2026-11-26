@@ -206,21 +206,22 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
         impl = getattr(layer, "impl", None)
         if self.q_quant_mode == "per_token_head":
             layer.impl.qfa_v_descale = torch.ones(layer.num_kv_heads, dtype=torch.float32, device=raw.device)
-        if self.q_quant_mode == "per_token_head" or getattr(impl, "full_mx_recipe", False):
-            # Preserve Full's output-side static V restoration and P448.
-            layer.impl.qfa_v_output_scale = descale.reshape(layer.num_kv_heads, layer.head_size_v)
-            if self.q_quant_mode == "per_token_group":
-                # Neutral scale bytes keep recycled packets compatible with
-                # SWA and BF16 draft pages; retain the checkpoint parameter.
-                layer.register_buffer("_c8_v_cache_scale", torch.full_like(raw, 127), persistent=False)
         if impl is not None and (
             self.q_quant_mode == "per_token_head"
             or getattr(impl, "full_mx_recipe", False)
             or getattr(layer, "sliding_window", None) is not None
         ):
+            # Restore static per-channel V scales at output and enable P448 so
+            # Full, SWA and BF16 draft pages keep neutral 127 scale bytes in
+            # the shared KV pool.
+            impl.qfa_v_output_scale = descale.reshape(layer.num_kv_heads, layer.head_size_v)
             impl.qfa_p_scale = torch.tensor(
                 [torch.finfo(torch.float8_e4m3fn).max], dtype=torch.float32, device=raw.device
             )
+            if self.q_quant_mode == "per_token_group":
+                # Neutral scale bytes keep recycled packets compatible with
+                # shared Full/SWA/BF16-draft pages; retain the checkpoint parameter.
+                layer.register_buffer("_c8_v_cache_scale", torch.full_like(raw, 127), persistent=False)
 
     def apply(
         self,

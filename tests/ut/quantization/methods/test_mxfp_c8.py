@@ -403,18 +403,15 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
                 ):
                     method.process_weights_after_loading(layer)
                 torch.testing.assert_close(layer.v_cache_scale_float_reciprocal, torch.full((256,), 4.0).bfloat16())
-                if full_mx_recipe:
+                if full_mx_recipe or window is not None:
                     self.assertEqual(layer.impl.qfa_p_scale.tolist(), [448.0])
                     self.assertTrue(bool(torch.all(layer._c8_v_cache_scale == 127)))
                     self.assertTrue(bool(torch.all(layer.v_cache_scale == 125)))
                     torch.testing.assert_close(layer.impl.qfa_v_output_scale, torch.full((2, 128), 0.25))
-                elif window is not None:
-                    self.assertEqual(layer.impl.qfa_p_scale.tolist(), [448.0])
-                    self.assertFalse(hasattr(layer, "_c8_v_cache_scale"))
-                    self.assertFalse(hasattr(layer.impl, "qfa_v_output_scale"))
                 else:
                     self.assertIsNone(layer.impl.qfa_p_scale)
                     self.assertFalse(hasattr(layer, "_c8_v_cache_scale"))
+                    self.assertFalse(hasattr(layer.impl, "qfa_v_output_scale"))
 
     def test_swa_mx_algorithm_requires_real_mxfp_qfa(self):
         from vllm_ascend.ascend_config import AscendConfig

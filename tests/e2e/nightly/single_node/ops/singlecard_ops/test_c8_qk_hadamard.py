@@ -94,8 +94,7 @@ class TestC8QKHadamardNPU(unittest.TestCase):
                 case.impl.qk_hadamard = self.hadamard_fp32
                 case.impl.qfa_p_scale = selected_p_scale
                 case.impl.qfa_v_output_scale = case.scales.reshape(2, 128)
-                if full_mx:
-                    case.cache[3].fill_(127)
+                case.cache[3].fill_(127)
                 case.layer.sink_key = (torch.randn(2, 128, device="npu") / 8).bfloat16()
                 case.layer._c8_rotated_sink_key = self.rotate(case.layer.sink_key, output_dtype=torch.float32)
                 qrot, krot = self.rotate(case.query), self.rotate(case.key)
@@ -156,11 +155,10 @@ class TestC8QKHadamardNPU(unittest.TestCase):
                 expected_lse = scores.logsumexp(-1)
                 torch.testing.assert_close(result[1].cpu().reshape(6, q_len), expected_lse, rtol=1e-5, atol=1e-5)
                 sink = case.layer._c8_rotated_sink_key.cpu().repeat_interleave(3, 0)
-                sink_q = qhat if full_mx else qrot.cpu().float()
+                sink_q = qrot.cpu().float()
                 logits = (sink_q * sink[None]).sum(-1) * case.impl.scale
                 restored = result[0].cpu().float().reshape(q_len, 6, 128)
-                if full_mx:
-                    restored *= case.scales.cpu().reshape(2, 128).repeat_interleave(3, 0)[None]
+                restored *= case.scales.cpu().reshape(2, 128).repeat_interleave(3, 0)[None]
                 expected = (restored * torch.sigmoid(expected_lse.t() - logits)[..., None]).bfloat16()
                 torch.testing.assert_close(case.output.cpu(), expected, rtol=0.008, atol=0.002)
                 v8 = torch_npu.npu_quantize(

@@ -901,18 +901,16 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # cann_ops flavor; tolerate both tuple and single-tensor returns.
         attn_output = result[0] if isinstance(result, tuple) else result
         attn_output = attn_output.view(num_tokens, self.num_heads, self.head_size)
-        v_output_scale = None
-        if self.full_mx_recipe:
-            owner = self
-            if self.kv_sharing_target_layer_name is not None:
-                owner = self.vllm_config.compilation_config.static_forward_context[
-                    self.kv_sharing_target_layer_name
-                ].impl
-            v_output_scale = owner.qfa_v_output_scale
+        owner = self
+        if self.kv_sharing_target_layer_name is not None:
+            owner = self.vllm_config.compilation_config.static_forward_context[
+                self.kv_sharing_target_layer_name
+            ].impl
+        v_output_scale = getattr(owner, "qfa_v_output_scale", None)
         if sink_key is not None or v_output_scale is not None:
             from vllm_ascend.ops.triton.sink import qfa_sink_apply_triton
 
-            # Full's explicit MX recipe uses Qhat; SWA/default MX uses raw BF16 Q.
+            # Both Full and SWA MX paths use unquantized rotated BF16 Q for sink.
             # QFA LSE is head-major [H, T].
             qfa_sink_apply_triton(
                 sink_query,
