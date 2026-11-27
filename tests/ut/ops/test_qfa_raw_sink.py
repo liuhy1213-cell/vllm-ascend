@@ -122,5 +122,33 @@ class TestQFARawSinkLaunch(unittest.TestCase):
         self.assertEqual(kwargs["Q_SCALE_HEAD_STRIDE"], 4)
 
 
+    def test_v_output_scale_without_sink_allows_none_query_and_lse(self):
+        case = self.make_case()
+        v_scale = torch.empty(case.kv_heads, case.dim)
+        kernel = MagicMock()
+        with patch.object(self.sink, "_triton_qfa_sink_apply", kernel):
+            self.sink.qfa_sink_apply_triton(
+                None,
+                None,
+                case.attn,
+                None,
+                None,
+                case.dim**-0.5,
+                case.tokens,
+                case.heads,
+                case.kv_heads,
+                case.dim,
+                case.output,
+                v_output_scale=v_scale,
+            )
+        args, kwargs = kernel.__getitem__.return_value.call_args
+        self.assertIs(args[0], case.attn)
+        self.assertIs(args[5], v_scale)
+        self.assertFalse(kwargs["HAS_SINK"])
+        self.assertTrue(kwargs["HAS_V_SCALE"])
+        self.assertEqual(kwargs["Q_TOKEN_STRIDE"], 0)
+        self.assertEqual(kwargs["Q_HEAD_STRIDE"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

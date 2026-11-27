@@ -267,7 +267,7 @@ def _triton_qfa_sink_apply(
 
 
 def qfa_sink_apply_triton(
-    query: torch.Tensor,
+    query: torch.Tensor | None,
     query_scale: torch.Tensor | None,
     attn_output: torch.Tensor,
     lse: torch.Tensor | None,
@@ -293,24 +293,28 @@ def qfa_sink_apply_triton(
     num_rows = num_tokens * num_heads
     if num_rows == 0:
         return
-    query = query.reshape(num_tokens, num_heads, head_dim)
-    # Avoid the nonunit-D-stride variant that fails in the current Ascend
-    # Triton compiler. Token/head-strided D1 views still need no copy.
-    if query.stride(-1) != 1:
-        query = query.contiguous()
-    if sink_key is not None:
+    has_sink = sink_key is not None
+    if has_sink:
+        assert query is not None and lse is not None
+        query = query.reshape(num_tokens, num_heads, head_dim)
+        # Avoid the nonunit-D-stride variant that fails in the current Ascend
+        # Triton compiler. Token/head-strided D1 views still need no copy.
+        if query.stride(-1) != 1:
+            query = query.contiguous()
         lse = lse.reshape(num_heads, num_tokens)
-    mx_scale = query_scale is not None and query_scale.ndim == 4
+    has_q_scale = has_sink and query_scale is not None
+    mx_scale = has_q_scale and query_scale.ndim == 4
     if mx_scale:
         query_scale = query_scale.view(torch.uint8).flatten(-2)
     init_device_properties_triton()
     grid = triton.cdiv(num_rows, _SINK_BLOCK_ROWS)
+    q_arg = query if has_sink else attn_output
     _triton_qfa_sink_apply[(grid,)](
-        query,
-        query_scale if query_scale is not None else query,
+        q_arg,
+        query_scale if has_q_scale else q_arg,
         attn_output,
-        lse if sink_key is not None else attn_output,
-        sink_key if sink_key is not None else query,
+        lse if has_sink else attn_output,
+        sink_key if has_sink else q_arg,
         v_output_scale if v_output_scale is not None else attn_output,
         output,
         scale,
@@ -318,10 +322,10 @@ def qfa_sink_apply_triton(
         NUM_HEADS=num_heads,
         GROUP=num_heads // num_kv_heads,
         HEAD_DIM=head_dim,
-        Q_TOKEN_STRIDE=query.stride(0),
-        Q_HEAD_STRIDE=query.stride(1),
-        Q_SCALE_TOKEN_STRIDE=query_scale.stride(0) if query_scale is not None else 0,
-        Q_SCALE_HEAD_STRIDE=query_scale.stride(1) if query_scale is not None and query_scale.ndim >= 2 else 0,
+        Q_TOKEN_STRIDE=query.stride(0) if has_sink else 0,
+        Q_HEAD_STRIDE=query.stride(1) if has_sink else 0,
+        Q_SCALE_TOKEN_STRIDE=query_scale.stride(0) if has_q_scale else 0,
+        Q_SCALE_HEAD_STRIDE=query_scale.stride(1) if has_q_scale and query_scale.ndim >= 2 else 0,
         Q_SCALE_GROUP_STRIDE=query_scale.stride(2) if mx_scale else 0,
         Q_SCALE_GROUP_SIZE=32 if mx_scale else 0,
         LSE_HEAD_STRIDE=lse.stride(0) if sink_key is not None else 0,
