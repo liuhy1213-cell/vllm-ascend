@@ -38,7 +38,6 @@ from vllm.v1.attention.backend import (  # type: ignore
 )
 from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -53,6 +52,7 @@ from vllm_ascend.utils import uses_kv_pool_connector, uses_mooncake_connector
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheSpec
+
 
 
 # KV cache MXFP8 scale layouts, PA_NZ flavor (QFA layout_kv="PA_NZ"; golden
@@ -70,23 +70,6 @@ MXFP_KV_SCALE_GROUP_SIZE = 64
 MXFP_KV_SCALE_VALUES_PER_GROUP = 2
 MXFP_KV_NZ_DIM_FRAG = 32
 MXFP_K_SCALE_NZ_TOKEN_FRAG = 16
-
-# Decode-sized batches only: the fused Triton kernel wins on tiny batches but
-# its per-program dispatch loses to the native quantize/scatter tiling on large
-# prefill chunks (measured; TTFT matters), so keep the native path above it.
-FUSED_QUANT_SCATTER_MAX_TOKENS = 65536
-
-
-def should_fuse_quant_scatter(num_actual_tokens: int) -> bool:
-    """Whether to run the fused quant+scatter kernel for this batch.
-
-    Controlled by ``additional_config.enable_c8_fused_quant_scatter``; the
-    batch-size gate keeps large prefill chunks on the native tiling, which
-    wins there (measured).
-    """
-    enabled = bool(get_ascend_config().enable_c8_fused_quant_scatter)
-    return enabled and 0 < num_actual_tokens <= FUSED_QUANT_SCATTER_MAX_TOKENS
-
 MXFP_V_SCALE_NZ_DIM_FRAG = 16
 # Unified per-block scale bytes: num_kv_heads * block_size * head_dim / MXFP8_GROUP_SIZE (K and V).
 MXFP8_GROUP_SIZE = 32
@@ -230,7 +213,10 @@ def is_mxfp_cache_spec(spec: "KVCacheSpec") -> bool:
     stay that type; with it disabled vLLM promotes them to
     ``FullAttentionSpec`` afterwards). Both forms must therefore be accepted.
     """
-    return type(spec) in (FullAttentionSpec, SlidingWindowSpec) and spec.dtype == torch.float8_e4m3fn
+    return (
+        type(spec) in (FullAttentionSpec, SlidingWindowSpec)
+        and spec.dtype == torch.float8_e4m3fn
+    )
 
 
 def mxfp_paged_cache_views(
@@ -859,6 +845,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # and the one used by the official GPU implementation
         # (vLLM FlashAttentionImpl stores ``(sliding_window - 1, 0)`` and
         # FlashAttention's window_size is inclusive on both ends).
+        # The BF16 FIA path maps the same window through ``fia_pre_tokens``
+        # (``pre_tokens = sliding_window - 1``; FIA's left bound is
+        # inclusive), so both backends cover the same 4096 tokens.
         # The mask stays attached because QFA requires attn_mask for every
         # non-NO_MASK mode.
         if self.sliding_window is not None:
@@ -973,9 +962,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         heads are sharded contiguously by tensor parallelism, so this rank owns
         rows [rank*per, (rank+1)*per).
         """
+        import torch.distributed as dist
         from pathlib import Path
 
-        import torch.distributed as dist
         from vllm.distributed import (
             get_tensor_model_parallel_rank,
             get_tensor_model_parallel_world_size,
@@ -995,7 +984,8 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         if tp_size > 1:
             if mu.shape[0] % tp_size:
                 raise RuntimeError(
-                    f"[kv_center] layer {layer_index}: {mu.shape[0]} kv heads cannot be split across TP={tp_size}"
+                    f"[kv_center] layer {layer_index}: {mu.shape[0]} kv heads cannot be "
+                    f"split across TP={tp_size}"
                 )
             per = mu.shape[0] // tp_size
             rank = get_tensor_model_parallel_rank()
@@ -1014,12 +1004,13 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             return None, sink_key
         center = getattr(self, "_kv_center", None)
         if center is None:
-            import regex as re
+            import re
 
             match = re.search(r"layers\.(\d+)\.", getattr(layer, "layer_name", "") or "")
             if match is None:
                 raise RuntimeError(
-                    f"[kv_center] cannot parse a layer index from layer_name={getattr(layer, 'layer_name', None)!r}"
+                    "[kv_center] cannot parse a layer index from layer_name=%r"
+                    % (getattr(layer, "layer_name", None),)
                 )
             mu = self._kv_center_table(int(match.group(1)))
             center = mu.to(device=query.device, dtype=query.dtype)
@@ -1101,43 +1092,27 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
             key_in = key
             if kv_center is not None:
-                key_in = (key.reshape(-1, self.num_kv_heads, self.head_size) - kv_center).reshape_as(key)
-            # One Triton launch replaces four kernels on decode-sized batches.
-            if should_fuse_quant_scatter(attn_metadata.num_actual_tokens):
-                from vllm_ascend.ops.triton.mxfp_quant_scatter import quant_scatter_mxfp8
+                key_in = (
+                    key.reshape(-1, self.num_kv_heads, self.head_size) - kv_center
+                ).reshape_as(key)
+            key_mxfp8, key_scale = torch_npu.npu_dynamic_mx_quant(
+                key_in[: attn_metadata.num_actual_tokens],
+                dst_type=torch.float8_e4m3fn,
+            )
 
-                num_fused = attn_metadata.num_actual_tokens
-                quant_scatter_mxfp8(
-                    key_in[:num_fused].reshape(num_fused, self.num_kv_heads, self.head_size),
-                    value[:num_fused].reshape(num_fused, self.num_kv_heads, self.head_size),
-                    layer.v_cache_scale_float_reciprocal,
-                    kv_cache[0],
-                    kv_cache[1],
-                    kv_cache[2],
-                    attn_metadata.slot_mapping[:num_fused],
-                )
-                notify_kv_cache_written()
-            else:
-                key_mxfp8, key_scale = torch_npu.npu_dynamic_mx_quant(
-                    key_in[: attn_metadata.num_actual_tokens],
-                    dst_type=torch.float8_e4m3fn,
-                    scale_alg=1,
-                )
+            original_value_shape = value.shape
+            value = value.view(original_value_shape[0], -1)
+            value_mxfp8 = torch_npu.npu_quantize(
+                value[: attn_metadata.num_actual_tokens],
+                layer.v_cache_scale_float_reciprocal,
+                None,
+                torch.float8_e4m3fn,
+                -1,
+                False,
+            )
+            value_mxfp8 = value_mxfp8.view((attn_metadata.num_actual_tokens, *original_value_shape[1:]))
 
-                original_value_shape = value.shape
-                value = value.view(original_value_shape[0], -1)
-                value_mxfp8 = torch_npu.npu_quantize(
-                    value[: attn_metadata.num_actual_tokens],
-                    layer.v_cache_scale_float_reciprocal,
-                    None,
-                    torch.float8_e4m3fn,
-                    -1,
-                    False,
-                )
-                value_mxfp8 = value_mxfp8.view(
-                    (attn_metadata.num_actual_tokens, *original_value_shape[1:]))
-
-                self.reshape_and_cache(key_mxfp8, value_mxfp8, key_scale, kv_cache, attn_metadata)
+            self.reshape_and_cache(key_mxfp8, value_mxfp8, key_scale, kv_cache, attn_metadata)
 
         # PA_NZ: QFA reads the packet-packed strided cache views directly
         # (built once at allocation) -- no transpose, no storage copy.
