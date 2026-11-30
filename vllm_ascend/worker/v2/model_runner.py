@@ -549,8 +549,6 @@ class NPUModelRunner(GPUModelRunner):
             return
         for layer in self.compilation_config.static_forward_context.values():
             if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl):
-                if layer.impl.q_quant_mode in ("per_token", "per_token_head") or layer.impl.v_quant_mode == "per_token":
-                    continue
                 value_scale_cache = layer.kv_cache[3]
                 view_key = (value_scale_cache.data_ptr(), value_scale_cache.shape, value_scale_cache.stride())
                 previous_scale = scale_views.get(view_key)

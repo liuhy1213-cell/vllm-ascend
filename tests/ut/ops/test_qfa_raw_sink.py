@@ -88,19 +88,6 @@ class TestQFARawSinkLaunch(unittest.TestCase):
         self.assertEqual(kwargs["Q_HEAD_STRIDE"], case.dim)
         self.assertFalse(kwargs["HAS_Q_SCALE"])
 
-    def test_quantized_query_retains_token_and_head_scale_strides(self):
-        case = self.make_case()
-        for shape in ((case.tokens,), (case.tokens, case.heads)):
-            with self.subTest(shape=shape):
-                query_scale = torch.empty(shape)
-                kernel = MagicMock()
-                self.launch(case, query_scale, kernel)
-                args, kwargs = kernel.__getitem__.return_value.call_args
-                self.assertIs(args[1], query_scale)
-                self.assertTrue(kwargs["HAS_Q_SCALE"])
-                self.assertEqual(kwargs["Q_SCALE_TOKEN_STRIDE"], query_scale.stride(0))
-                self.assertEqual(kwargs["Q_SCALE_HEAD_STRIDE"], query_scale.stride(1) if query_scale.ndim == 2 else 0)
-
     def test_empty_query_does_not_initialize_or_launch(self):
         kernel = MagicMock()
         with patch.object(self.sink, "init_device_properties_triton") as init:
@@ -120,7 +107,6 @@ class TestQFARawSinkLaunch(unittest.TestCase):
         self.assertEqual(kwargs["Q_SCALE_GROUP_SIZE"], 32)
         self.assertEqual(kwargs["Q_SCALE_GROUP_STRIDE"], 1)
         self.assertEqual(kwargs["Q_SCALE_HEAD_STRIDE"], 4)
-
 
     def test_v_output_scale_without_sink_allows_none_query_and_lse(self):
         case = self.make_case()

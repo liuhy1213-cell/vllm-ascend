@@ -60,6 +60,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
+    AscendC8MXFPAttentionBackendImpl,
     is_mxfp_cache_spec,
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
@@ -339,9 +340,7 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
         # the packet-packed FP8 layout made the BF16 kernels write into an FP8
         # cache (Invalid_Argument_Tensor_Dtype in ScatterPaKvCache).
         if is_c8_mxfp_kv_quant(vllm_config) and is_mxfp_cache_spec(spec):
-            spec = mxfp_cache_spec(
-                spec, reserve_k_offset=getattr(getattr(attn_module, "impl", None), "k_offset_reserve", False)
-            )
+            spec = mxfp_cache_spec(spec)
         kv_cache_spec[layer_name] = spec
         if isinstance(spec, AttentionSpec) and getattr(attn_module, "align_kv_cache_with_mamba", True):
             attention_layer_names.append(layer_name)
@@ -998,9 +997,7 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     text_config = getattr(model_config, "hf_text_config", None)
     additional = getattr(vllm_config, "additional_config", None) or {}
     c8_packets = getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) == "mxfp8" and (
-        additional.get("c8_q_quant_mode") == "per_token_head"
-        or additional.get("c8_q_quant_mode") == "per_token_group"
-        and additional.get("c8_full_mx_scale_alg") in (0, 1)
+        additional.get("c8_full_mx_scale_alg") in (0, 1)
     )
     if not c8_packets and getattr(text_config, "model_type", None) != "gemma4_text":
         return False
@@ -1031,7 +1028,7 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
         mx_layers = [
             layer
             for layer in context.values()
-            if getattr(getattr(layer, "impl", None), "q_quant_mode", None) == "per_token_group"
+            if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl)
         ]
         # Startup only, after checkpoint loading; never queried in a graph.
         return bool(mx_layers) and all(
@@ -1636,12 +1633,6 @@ def _reshape_kv_cache_v2(
                     raw_cache,
                     kv_cache_spec,
                     kernel_block_size,
-                    fia_pseudo=(vllm_config.additional_config or {}).get("c8_v_quant_mode") == "per_token",
-                    qfa_fp8=vllm_config.compilation_config.static_forward_context[layer_name].impl.q_quant_mode
-                    in ("per_token", "per_token_head"),
-                    k_offset_mode=getattr(
-                        vllm_config.compilation_config.static_forward_context[layer_name].impl, "k_offset_mode", "none"
-                    ),
                 )
                 continue
 

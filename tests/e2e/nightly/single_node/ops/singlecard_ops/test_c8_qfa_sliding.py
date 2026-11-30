@@ -2,8 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Production MXFP8 SWA producer, exact window boundaries and graph replay."""
 
-import runpy
+import ast
+import importlib.machinery
+import importlib.util
+import math
 import sys
+import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,14 +20,80 @@ import torch
 import torch_npu
 
 
+def load_triton_helper(root, name):
+    import triton
+    import triton.language as tl
+
+    module_name = f"vllm_ascend.ops.triton.{name}"
+    spec = importlib.util.spec_from_file_location(module_name, root / f"vllm_ascend/ops/triton/{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    with patch.dict(
+        sys.modules,
+        {
+            "vllm.triton_utils": SimpleNamespace(triton=triton, tl=tl),
+            "vllm_ascend.ops.triton.triton_utils": SimpleNamespace(init_device_properties_triton=lambda: None),
+        },
+    ):
+        spec.loader.exec_module(module)
+    return module
+
+
+def load_qfa_helpers():
+    root = next(p for p in Path(__file__).resolve().parents if (p / "vllm_ascend").is_dir())
+    path = root / "vllm_ascend/attention/attention_c8_mxfp.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    definitions = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        or (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Constant)
+            and all(isinstance(t, ast.Name) and t.id.isupper() for t in node.targets)
+        )
+    ]
+    impl = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendC8MXFPAttentionBackendImpl")
+    impl.bases = [ast.Name(id="object", ctx=ast.Load())]
+    definitions.append(impl)
+    future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
+    module = ast.fix_missing_locations(ast.Module(body=[future, *definitions], type_ignores=[]))
+    namespace = {
+        "torch": torch,
+        "torch_npu": torch_npu,
+        "math": math,
+        "os": SimpleNamespace(environ={}),
+        "notify_kv_cache_written": lambda: None,
+        "record_attention_compute_start": lambda: None,
+    }
+    exec(compile(module, str(path), "exec"), namespace)
+
+    package = Path(importlib.util.find_spec("cann_ops_transformer").origin).parent
+    parent = types.ModuleType("cann_ops_transformer")
+    parent.__path__ = [str(package)]
+    parent.__file__ = str(package / "__init__.py")
+    parent.__spec__ = importlib.machinery.ModuleSpec("cann_ops_transformer", loader=None, is_package=True)
+    sys.modules[parent.__name__] = parent
+    name = "c8_qfa_native_api"
+    spec = importlib.util.spec_from_file_location(name, package / "ops/attention/quant_flash_attn/quant_flash_attn.py")
+    native = importlib.util.module_from_spec(spec)
+    sys.modules[name] = native
+    spec.loader.exec_module(native)
+    ops = types.ModuleType("cann_ops_transformer.ops")
+    ops.__path__ = [str(package / "ops")]
+    ops.quant_flash_attn = native.quant_flash_attn
+    ops.quant_flash_attn_metadata = native.quant_flash_attn_metadata
+    sys.modules[ops.__name__] = ops
+    for helper_name in ("mxfp_k_scale", "sink"):
+        load_triton_helper(root, helper_name)
+    return SimpleNamespace(**namespace), native
+
+
 class TestQfaSlidingNPU(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         torch.npu.set_device(0)
-        root = next(p for p in Path(__file__).resolve().parents if (p / "vllm_ascend").is_dir())
-        loaders = runpy.run_path(str(Path(__file__).with_name("test_c8_qfa_fp8.py")))
-        cls.helpers, cls.native = loaders["load_qfa_helpers"]()
-        loaders["load_triton_helper"](root, "mxfp_k_scale")
+        cls.helpers, cls.native = load_qfa_helpers()
 
     def make_case(self, q_len, window, kv_len=1025):
         torch.manual_seed(42)

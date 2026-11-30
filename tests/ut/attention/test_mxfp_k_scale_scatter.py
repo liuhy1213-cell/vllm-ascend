@@ -32,7 +32,6 @@ class TestKScaleScatterDispatch(TestBase):
 
     def test_shared_metadata_keeps_raw_group_slot_mappings_independent(self):
         impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
-        impl.q_quant_mode = "per_token_group"
         shared = {}
         mappings = torch.tensor([[2, 99, 513, 99, -1, 99], [514, 99, 1025, 99, -7, 99]], dtype=torch.int32)[:, ::2]
         key = value = torch.ones((3, 1, 128), dtype=torch.uint8)

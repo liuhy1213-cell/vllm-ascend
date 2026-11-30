@@ -220,21 +220,15 @@ def _triton_qfa_sink_apply(
             other=0.0,
         ).to(tl.float32)
         if HAS_Q_SCALE:
-            if Q_SCALE_GROUP_SIZE:
-                scale_offsets = (
-                    token[:, None] * Q_SCALE_TOKEN_STRIDE
-                    + head[:, None] * Q_SCALE_HEAD_STRIDE
-                    + (dim[None, :] // Q_SCALE_GROUP_SIZE) * Q_SCALE_GROUP_STRIDE
-                )
-                codes = tl.load(q_scale_ptr + scale_offsets, mask=valid[:, None], other=0).to(tl.int32)
-                # E8M0 bytes encode 2**(code-127); 255 denotes NaN.
-                descale = tl.where(codes == 255, float("nan"), tl.exp2((codes - 127).to(tl.float32)))
-                query = query * descale
-            else:
-                query_scale = tl.load(
-                    q_scale_ptr + token * Q_SCALE_TOKEN_STRIDE + head * Q_SCALE_HEAD_STRIDE, mask=valid, other=0
-                ).to(tl.float32)
-                query = query * query_scale[:, None]
+            scale_offsets = (
+                token[:, None] * Q_SCALE_TOKEN_STRIDE
+                + head[:, None] * Q_SCALE_HEAD_STRIDE
+                + (dim[None, :] // Q_SCALE_GROUP_SIZE) * Q_SCALE_GROUP_STRIDE
+            )
+            codes = tl.load(q_scale_ptr + scale_offsets, mask=valid[:, None], other=0).to(tl.int32)
+            # E8M0 bytes encode 2**(code-127); 255 denotes NaN.
+            descale = tl.where(codes == 255, float("nan"), tl.exp2((codes - 127).to(tl.float32)))
+            query = query * descale
         if SINK_1D:
             sink_row = tl.load(sink_ptr + dim).to(tl.float32)
             sink = tl.broadcast_to(sink_row[None, :], (BLOCK_ROWS, HEAD_DIM))
@@ -282,12 +276,11 @@ def qfa_sink_apply_triton(
 ) -> None:
     """Write QFA output with the learned-key sink directly to ``output``.
 
-    Q descales are FP32 ``[T]``/``[T, Hq]`` or paired group32 E8M0
-    ``[T, Hq, D/64, 2]``; ``None`` uses the raw BF16 query.
-    Optional static V scales ``[Hkv, D]`` are restored in the same
-    kernel as the learned-key sink. LSE is head-major ``[Hq, T]``. Without
-    a sink, only the V channel restoration is performed. Qhat (or raw Q),
-    sink weights, channel restoration and sink arithmetic stay FP32 until
+    Q descales are paired group32 E8M0 ``[T, Hq, D/64, 2]``; ``None`` uses
+    the raw BF16 query. Optional static V scales ``[Hkv, D]`` are restored in
+    the same kernel as the learned-key sink. LSE is head-major ``[Hq, T]``.
+    Without a sink, only the V channel restoration is performed. Qhat (or raw
+    Q), sink weights, channel restoration and sink arithmetic stay FP32 until
     the final store, without the FIA path's intermediate BF16 roundings.
     """
     num_rows = num_tokens * num_heads
@@ -303,8 +296,7 @@ def qfa_sink_apply_triton(
             query = query.contiguous()
         lse = lse.reshape(num_heads, num_tokens)
     has_q_scale = has_sink and query_scale is not None
-    mx_scale = has_q_scale and query_scale.ndim == 4
-    if mx_scale:
+    if has_q_scale:
         query_scale = query_scale.view(torch.uint8).flatten(-2)
     init_device_properties_triton()
     grid = triton.cdiv(num_rows, _SINK_BLOCK_ROWS)
@@ -325,9 +317,9 @@ def qfa_sink_apply_triton(
         Q_TOKEN_STRIDE=query.stride(0) if has_sink else 0,
         Q_HEAD_STRIDE=query.stride(1) if has_sink else 0,
         Q_SCALE_TOKEN_STRIDE=query_scale.stride(0) if has_q_scale else 0,
-        Q_SCALE_HEAD_STRIDE=query_scale.stride(1) if has_q_scale and query_scale.ndim >= 2 else 0,
-        Q_SCALE_GROUP_STRIDE=query_scale.stride(2) if mx_scale else 0,
-        Q_SCALE_GROUP_SIZE=32 if mx_scale else 0,
+        Q_SCALE_HEAD_STRIDE=query_scale.stride(1) if has_q_scale else 0,
+        Q_SCALE_GROUP_STRIDE=query_scale.stride(2) if has_q_scale else 0,
+        Q_SCALE_GROUP_SIZE=32 if has_q_scale else 0,
         LSE_HEAD_STRIDE=lse.stride(0) if sink_key is not None else 0,
         LSE_TOKEN_STRIDE=lse.stride(1) if sink_key is not None else 0,
         BLOCK_ROWS=_SINK_BLOCK_ROWS,

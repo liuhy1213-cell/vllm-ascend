@@ -4721,8 +4721,6 @@ class NPUModelRunner(GPUModelRunner):
         for layer_name, cache in kv_caches.items():
             layer = self.compilation_config.static_forward_context.get(layer_name)
             if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl):
-                if layer.impl.q_quant_mode in ("per_token", "per_token_head") or layer.impl.v_quant_mode == "per_token":
-                    continue
                 value_scale_cache = cache[3]
                 assert value_scale_cache.shape[0] % self.kv_cache_config.num_blocks == 0
                 kernel_blocks_per_page = value_scale_cache.shape[0] // self.kv_cache_config.num_blocks
@@ -5513,13 +5511,9 @@ class NPUModelRunner(GPUModelRunner):
                     if not isinstance(raw, torch.Tensor):
                         raise ValueError("C8_MXFP requires one combined raw allocation per layer.")
                     kv_caches[layer_name] = mxfp_cache_views_for_spec(
-                        raw, current_kv_cache_spec, kernel_block_size,
-                        fia_pseudo=self.ascend_config.c8_v_quant_mode == "per_token",
-                        qfa_fp8=self.compilation_config.static_forward_context[layer_name].impl.q_quant_mode
-                        in ("per_token", "per_token_head"),
-                        k_offset_mode=getattr(
-                            self.compilation_config.static_forward_context[layer_name].impl, "k_offset_mode", "none"
-                        ),
+                        raw,
+                        current_kv_cache_spec,
+                        kernel_block_size,
                     )
                     continue
 
@@ -6367,10 +6361,7 @@ class NPUModelRunner(GPUModelRunner):
             elif isinstance(attn_module, Attention):
                 if spec := attn_module.get_kv_cache_spec(self.vllm_config):
                     if self._is_c8_mxfp_kv_cache(spec):
-                        spec = mxfp_cache_spec(
-                            spec,
-                            reserve_k_offset=getattr(getattr(attn_module, "impl", None), "k_offset_reserve", False),
-                        )
+                        spec = mxfp_cache_spec(spec)
                     kv_cache_spec[layer_name] = spec
                     attn_layer_names.add(layer_name)
             elif isinstance(attn_module, MLAAttention):

@@ -4289,7 +4289,7 @@ class TestC8MXFPVScaleCacheFill(unittest.TestCase):
 
     def _runner(self, layers):
         runner = NPUModelRunner.__new__(NPUModelRunner)
-        runner.ascend_config = SimpleNamespace(c8_q_quant_mode="per_token_group", c8_v_quant_mode="per_channel")
+        runner.ascend_config = SimpleNamespace()
         runner.kv_cache_config = SimpleNamespace(num_blocks=self.NUM_BLOCKS)
         runner.compilation_config = SimpleNamespace(static_forward_context=layers)
         runner.vllm_config = SimpleNamespace(
@@ -4318,7 +4318,6 @@ class TestC8MXFPVScaleCacheFill(unittest.TestCase):
         layers = {f"layer.{i}": self._c8_layer() for i in range(3)}
         kv_caches = {name: self._c8_cache() for name in layers}
         runner = self._runner(layers)
-        runner.ascend_config.c8_q_quant_mode = "per_token_head"
         runner._fill_c8_mxfp_v_scale_caches(kv_caches)
         for name, layer in layers.items():
             self.assertEqual(
@@ -4335,27 +4334,6 @@ class TestC8MXFPVScaleCacheFill(unittest.TestCase):
 
     def test_a_layer_without_a_forward_context_entry_is_skipped(self):
         self._runner({})._fill_c8_mxfp_v_scale_caches({"stray": (MagicMock(), MagicMock())})
-
-    def test_dynamic_c8_v_scales_are_not_filled_from_checkpoint(self):
-        runner = self._runner({})
-        runner.ascend_config.c8_v_quant_mode = "per_token"
-        cache = self._c8_cache()
-        runner._fill_c8_mxfp_v_scale_caches({"attn": cache})
-        self.assertEqual(runner._c8_mxfp_v_scale_caches, [])
-        self.assertTrue(torch.all(cache[3] == 0))
-
-    def test_qfa_fp8_page_v_scales_are_not_filled_from_checkpoint(self):
-        for q_mode, v_mode in (("per_token", "per_head"), ("per_token_head", "per_channel")):
-            with self.subTest(q_mode=q_mode):
-                runner = self._runner({"attn": self._c8_layer()})
-                runner.ascend_config.c8_q_quant_mode = q_mode
-                runner.ascend_config.c8_v_quant_mode = v_mode
-                runner.compilation_config.static_forward_context["attn"].impl.q_quant_mode = q_mode
-                runner.compilation_config.static_forward_context["attn"].impl.v_quant_mode = v_mode
-                page_v_scale = torch.zeros((self.NUM_BLOCKS, self.NUM_KV_HEADS), dtype=torch.float32)
-                runner._fill_c8_mxfp_v_scale_caches({"attn": (MagicMock(), MagicMock(), MagicMock(), page_v_scale)})
-                self.assertEqual(runner._c8_mxfp_v_scale_caches, [])
-                self.assertTrue(torch.all(page_v_scale == 0))
 
     def test_cache_setup_hands_back_a_filled_cache(self):
         # The wiring, not just the helper: nothing downstream of

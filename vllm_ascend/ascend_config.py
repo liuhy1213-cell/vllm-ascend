@@ -585,25 +585,13 @@ class AscendConfig:
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
-    # K per_token shares one scale across local KV heads/channels: E8M0 in
-    # MXFP8 mode, FP32 when c8_q_quant_mode selects the FP8 token path.
-    # per_token_head uses one FP32 scale for each token/head pair.
-    c8_k_quant_mode: Literal["per_token_group", "per_token", "per_token_head"] = "per_token_group"
-    # FP32 QFA modes: per_token pairs with dynamic V; per_token_head with static V.
-    c8_q_quant_mode: Literal["per_token_group", "per_token", "per_token_head"] = "per_token_group"
-    # Select Full's group32 recipe with Qhat sink, output-side V restoration
-    # and P448. None keeps legacy Full recipes.
+    # Select Full's group32 recipe with output-side V restoration and P448.
+    # None keeps legacy Full recipes.
     c8_full_mx_scale_alg: Literal[0, 1] | None = None
     # SWA Q/K MX scales, independent of Full's sink/P/V recipe.
     c8_swa_mx_scale_alg: Literal[0, 1] = 0
     # Fixed orthogonal post-RoPE rotation before C8 Q/K quantization; V is unchanged.
     c8_qk_rotation: Literal["none", "hadamard"] = "none"
-    # Dynamic per-token V selects FIA; dynamic per-head V selects QFA mode 6.
-    c8_v_quant_mode: Literal["per_channel", "per_token", "per_head"] = "per_channel"
-    # Online K offsets, reconstructed by QFA before softmax; no calibration table.
-    c8_k_offset_mode: Literal["none", "per_token_head_scalar", "per_block_fp8_anchor"] = "none"
-    # Optional tracing subset. None applies the selected mode to every full layer.
-    c8_k_offset_layers: list[int] | None = None
     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
     enable_dsa_cp: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
@@ -723,69 +711,15 @@ class AscendConfig:
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         vc = vllm_config
         if self.c8_qk_rotation == "hadamard":
-            # Keep torch lazy during platform discovery, like the other C8 guards below.
+            # Keep torch lazy during platform discovery.
             import torch
 
             if vc.cache_config.cache_dtype != "mxfp8" or vc.model_config.dtype != torch.bfloat16:
                 raise ValueError("c8_qk_rotation=hadamard requires C8 mxfp8 and bfloat16.")
-            if self.c8_k_offset_mode != "none":
-                raise ValueError("c8_qk_rotation=hadamard requires c8_k_offset_mode=none in this stage.")
-            if self.c8_v_quant_mode == "per_token":
-                raise ValueError("c8_qk_rotation=hadamard requires the actual C8 QFA backend, not pseudo FIA.")
-        if self.c8_full_mx_scale_alg is not None and (
-            vc.cache_config.cache_dtype != "mxfp8"
-            or self.c8_q_quant_mode != "per_token_group"
-            or self.c8_k_quant_mode != "per_token_group"
-            or self.c8_v_quant_mode != "per_channel"
-        ):
-            raise ValueError("c8_full_mx_scale_alg requires mxfp8, group32 Q/K and per_channel V.")
-        if self.c8_swa_mx_scale_alg == 1 and (
-            vc.cache_config.cache_dtype != "mxfp8"
-            or self.c8_v_quant_mode == "per_token"
-            or (self.c8_q_quant_mode == "per_token_group" and self.c8_k_quant_mode != "per_token_group")
-        ):
-            raise ValueError("c8_swa_mx_scale_alg=1 requires C8 mxfp8 QFA with group32 SWA Q/K.")
-        if self.c8_k_offset_mode != "none" and (
-            self.c8_q_quant_mode != "per_token_head"
-            or self.c8_k_quant_mode != "per_token_head"
-            or self.c8_v_quant_mode != "per_channel"
-        ):
-            raise ValueError("c8_k_offset_mode requires per_token_head Q/K and per_channel V.")
-        if self.c8_k_offset_layers is not None:
-            if self.c8_k_offset_mode == "none" or any(layer < 0 for layer in self.c8_k_offset_layers):
-                raise ValueError("c8_k_offset_layers requires an offset mode and nonnegative layer indices.")
-        if self.c8_q_quant_mode in ("per_token", "per_token_head"):
-            import torch
-
-            if vc.cache_config.cache_dtype != "mxfp8":
-                raise ValueError(f"c8_q_quant_mode={self.c8_q_quant_mode} requires --kv-cache-dtype mxfp8.")
-            if self.c8_k_quant_mode != self.c8_q_quant_mode:
-                raise ValueError(
-                    f"c8_q_quant_mode={self.c8_q_quant_mode} requires c8_k_quant_mode={self.c8_q_quant_mode}."
-                )
-            expected_v_mode = "per_channel" if self.c8_q_quant_mode == "per_token_head" else "per_head"
-            if self.c8_v_quant_mode != expected_v_mode:
-                raise ValueError(f"c8_q_quant_mode={self.c8_q_quant_mode} requires c8_v_quant_mode={expected_v_mode}.")
-            if vc.model_config.dtype != torch.bfloat16:
-                raise ValueError("QFA FP8 per-token Q/K requires --dtype bfloat16.")
-            if vc.kv_transfer_config is not None:
-                raise ValueError("QFA FP8 per-token Q/K does not support PD KV transfer.")
-        elif self.c8_k_quant_mode == "per_token_head":
-            raise ValueError("c8_k_quant_mode=per_token_head requires c8_q_quant_mode=per_token_head.")
-        elif self.c8_k_quant_mode == "per_token" and vc.cache_config.cache_dtype != "mxfp8":
-            raise ValueError("c8_k_quant_mode=per_token requires --kv-cache-dtype mxfp8.")
-        if self.c8_v_quant_mode == "per_head" and self.c8_q_quant_mode != "per_token":
-            raise ValueError("c8_v_quant_mode=per_head requires c8_q_quant_mode=per_token.")
-        if self.c8_v_quant_mode == "per_token":
-            # Keep torch lazy: this module is imported during platform discovery.
-            import torch
-
-            if self.c8_k_quant_mode != "per_token":
-                raise ValueError("c8_v_quant_mode=per_token requires c8_k_quant_mode=per_token.")
-            if vc.model_config.dtype != torch.bfloat16:
-                raise ValueError("Dynamic per-token KV requires --dtype bfloat16.")
-            if vc.kv_transfer_config is not None:
-                raise ValueError("Dynamic per-token KV does not support PD KV transfer.")
+        if self.c8_full_mx_scale_alg is not None and vc.cache_config.cache_dtype != "mxfp8":
+            raise ValueError("c8_full_mx_scale_alg requires mxfp8.")
+        if self.c8_swa_mx_scale_alg == 1 and vc.cache_config.cache_dtype != "mxfp8":
+            raise ValueError("c8_swa_mx_scale_alg=1 requires C8 mxfp8.")
         engram_config = getattr(vc, "engram_config", None)
         if (
             engram_config is not None

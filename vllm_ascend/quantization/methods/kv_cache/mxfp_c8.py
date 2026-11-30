@@ -56,13 +56,8 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
     K/V are cached as FP8 E4M3 and their E8M0 scales are stored in extra
     cache tensors: K uses dynamic per-token-group scales written at scatter
     time, V uses the static per-channel E8M0 scale stored in the ModelSlim
-    checkpoint. QFA FP8 uses FP32 Q/K scales per token with dynamic per-head
-    V, or per token/head with checkpoint static per-channel V.
-    Enabled with ``--kv-cache-dtype mxfp8``.
+    checkpoint. Enabled with ``--kv-cache-dtype mxfp8``.
     """
-
-    v_quant_mode = "per_channel"
-    q_quant_mode = "per_token_group"
 
     def __init__(self, quant_description: dict, prefix: str):
         self.quant_description = quant_description
@@ -72,7 +67,6 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
         layer.kv_cache_torch_dtype = torch.float8_e4m3fn
         if hasattr(layer, "impl"):
             from vllm_ascend.attention.attention_c8_mxfp import (
-                MXFP_MAX_QUANT_BLOCK_SIZE,
                 AscendC8MXFPAttentionBackend,
                 AscendC8MXFPAttentionBackendImpl,
             )
@@ -81,68 +75,18 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
             rotation = getattr(config, "c8_qk_rotation", "none")
             if rotation == "hadamard" and layer.head_size != 128:
                 raise ValueError("c8_qk_rotation=hadamard requires Q/K head dimension 128.")
-            self.q_quant_mode = config.c8_q_quant_mode
-            self.v_quant_mode = config.c8_v_quant_mode
-            # The delivered QFA supports SWA in MXFP8 mode 1 only. Keep the
-            # configured full-attention scheme; use PR #13's scheme for SWA.
-            sliding_mxfp = getattr(layer, "sliding_window", None) is not None and self.q_quant_mode in (
-                "per_token",
-                "per_token_head",
-            )
-            if sliding_mxfp:
-                self.q_quant_mode = "per_token_group"
-                self.v_quant_mode = "per_channel"
-            if self.q_quant_mode in ("per_token", "per_token_head"):
-                from vllm_ascend.attention.attention_c8_mxfp import AscendC8QFAFP8AttentionBackend
-
-                if (layer.head_size, layer.head_size_v) != (128, 128):
-                    raise ValueError("QFA FP8 per-token Q/K requires K/V head dimensions of 128.")
-                layer.attn_backend = AscendC8QFAFP8AttentionBackend
-                layer.impl.__class__ = AscendC8MXFPAttentionBackendImpl
-                layer.impl.supports_quant_query_input = False
-            elif self.v_quant_mode == "per_token":
-                from vllm_ascend.attention.attention_c8_fia import (
-                    AscendC8FIAPseudoAttentionBackend,
-                    AscendC8FIAPseudoAttentionBackendImpl,
-                )
-
-                if layer.head_size != layer.head_size_v:
-                    raise ValueError("Dynamic per-token KV requires equal K/V head dimensions.")
-                layer.attn_backend = AscendC8FIAPseudoAttentionBackend
-                layer.impl.__class__ = AscendC8FIAPseudoAttentionBackendImpl
-            else:
-                layer.attn_backend = AscendC8MXFPAttentionBackend
-                layer.impl.__class__ = AscendC8MXFPAttentionBackendImpl
+            layer.attn_backend = AscendC8MXFPAttentionBackend
+            layer.impl.__class__ = AscendC8MXFPAttentionBackendImpl
             # Changing __class__ does not invoke the new class's __init__, so
             # initialize the state the impl relies on here.
             layer.impl.enable_hamming_sparse = False
-            layer.impl.q_quant_mode = self.q_quant_mode
-            layer.impl.k_quant_mode = "per_token_group" if sliding_mxfp else config.c8_k_quant_mode
-            layer.impl.v_quant_mode = self.v_quant_mode
             layer.impl.c8_qk_rotation = rotation
             full_mx_scale_alg = getattr(config, "c8_full_mx_scale_alg", None)
             layer.impl.full_mx_recipe = full_mx_scale_alg is not None and getattr(layer, "sliding_window", None) is None
             layer.impl.mx_scale_alg = full_mx_scale_alg if layer.impl.full_mx_recipe else 0
             if getattr(layer, "sliding_window", None) is not None:
                 layer.impl.mx_scale_alg = getattr(config, "c8_swa_mx_scale_alg", 0)
-            # Reserve equal full-layer pages even when tracing selects a subset.
-            offset_mode = getattr(config, "c8_k_offset_mode", "none")
-            layer.impl.k_offset_reserve = offset_mode != "none" and not sliding_mxfp
-            layer.impl.k_offset_mode = offset_mode if layer.impl.k_offset_reserve else "none"
-            offset_layers = getattr(config, "c8_k_offset_layers", None)
-            if layer.impl.k_offset_reserve and offset_layers is not None:
-                from vllm.model_executor.models.utils import extract_layer_index
 
-                if extract_layer_index(self.prefix) not in offset_layers:
-                    layer.impl.k_offset_mode = "none"
-            if (
-                self.q_quant_mode not in ("per_token", "per_token_head")
-                and layer.impl.k_quant_mode == "per_token"
-                and layer.num_kv_heads * layer.head_size > MXFP_MAX_QUANT_BLOCK_SIZE
-            ):
-                raise ValueError("Per-token C8 K requires at most 1024 local KV channels; increase tensor parallelism.")
-
-        # Keep the checkpoint parameter even when runtime V scales are dynamic.
         hidden_size = layer.num_kv_heads * layer.head_size_v
         weight_param = torch.nn.Parameter(
             torch.full((hidden_size,), 127, dtype=torch.uint8),
@@ -171,22 +115,6 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
                 layer.register_buffer(
                     "_c8_rotated_sink_key", (sink_key.float() @ hadamard) * 0.08838834764831845, persistent=False
                 )
-        if self.v_quant_mode == "per_head":
-            initial_scale = torch.finfo(torch.float32).tiny
-            fp8_max = torch.finfo(torch.float8_e4m3fn).max
-            device = layer.v_cache_scale.device
-            layer.impl.qfa_v_head_bound = torch.full(
-                (layer.num_kv_heads,), initial_scale * fp8_max, dtype=torch.bfloat16, device=device
-            )
-            layer.impl.qfa_v_descale = torch.full(
-                (layer.num_kv_heads,), initial_scale, dtype=torch.float32, device=device
-            )
-            layer.impl.qfa_p_scale = torch.tensor([fp8_max], dtype=torch.float32, device=device)
-            return
-        if self.v_quant_mode == "per_token":
-            # Load fa_v.scale for checkpoint compatibility; runtime generates
-            # and caches a fresh scale for every V token instead.
-            return
         vllm_config = get_current_vllm_config()
         target_dtype = vllm_config.model_config.dtype
         raw = layer.v_cache_scale.data
@@ -204,12 +132,8 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
             requires_grad=False,
         )
         impl = getattr(layer, "impl", None)
-        if self.q_quant_mode == "per_token_head":
-            layer.impl.qfa_v_descale = torch.ones(layer.num_kv_heads, dtype=torch.float32, device=raw.device)
         if impl is not None and (
-            self.q_quant_mode == "per_token_head"
-            or getattr(impl, "full_mx_recipe", False)
-            or getattr(layer, "sliding_window", None) is not None
+            getattr(impl, "full_mx_recipe", False) or getattr(layer, "sliding_window", None) is not None
         ):
             # Restore static per-channel V scales at output and enable P448 so
             # Full, SWA and BF16 draft pages keep neutral 127 scale bytes in
@@ -218,10 +142,9 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
             impl.qfa_p_scale = torch.tensor(
                 [torch.finfo(torch.float8_e4m3fn).max], dtype=torch.float32, device=raw.device
             )
-            if self.q_quant_mode == "per_token_group":
-                # Neutral scale bytes keep recycled packets compatible with
-                # shared Full/SWA/BF16-draft pages; retain the checkpoint parameter.
-                layer.register_buffer("_c8_v_cache_scale", torch.full_like(raw, 127), persistent=False)
+            # Neutral scale bytes keep recycled packets compatible with
+            # shared Full/SWA/BF16-draft pages; retain the checkpoint parameter.
+            layer.register_buffer("_c8_v_cache_scale", torch.full_like(raw, 127), persistent=False)
 
     def apply(
         self,

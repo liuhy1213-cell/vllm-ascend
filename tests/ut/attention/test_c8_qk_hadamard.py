@@ -47,6 +47,11 @@ class ShapeTensor:
         self.shape = shape
         return self
 
+    def view(self, *shape):
+        if len(shape) == 1 and isinstance(shape[0], tuple):
+            shape = shape[0]
+        return ShapeTensor(shape, matmul_hook=self._matmul_hook, dtype=self.dtype)
+
     def float(self):
         return ShapeTensor(self.shape, matmul_hook=self._matmul_hook, dtype="fp32")
 
@@ -117,14 +122,14 @@ class TestC8QKHadamard(unittest.TestCase):
             for a, b in zip(rotate(qr), query):
                 self.assertAlmostEqual(a, b, places=12)
 
-    def test_configuration_is_opt_in_and_rejects_combined_offset(self):
+    def test_configuration_is_opt_in_and_requires_mxfp8_bf16(self):
         root = next(p for p in Path(__file__).resolve().parents if (p / "vllm_ascend").is_dir())
         tree = ast.parse((root / "vllm_ascend/ascend_config.py").read_text(encoding="utf-8"))
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendConfig")
         field = next(n for n in cls.body if isinstance(n, ast.AnnAssign) and n.target.id == "c8_qk_rotation")
         self.assertEqual(ast.literal_eval(field.value), "none")
         method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "derive_and_validate")
-        # Execute the actual new entry validation, without unrelated vLLM setup.
+        # Execute the actual entry validation, without unrelated vLLM setup.
         method.body = method.body[:2]
         module = ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[]))
         method.returns = None
@@ -135,43 +140,59 @@ class TestC8QKHadamard(unittest.TestCase):
         vc = SimpleNamespace(
             cache_config=SimpleNamespace(cache_dtype="mxfp8"), model_config=SimpleNamespace(dtype="bf16")
         )
-        cfg = SimpleNamespace(c8_qk_rotation="hadamard", c8_k_offset_mode="none", c8_v_quant_mode="per_channel")
+        cfg = SimpleNamespace(c8_qk_rotation="hadamard")
         with patch.dict(sys.modules, {"torch": SimpleNamespace(bfloat16="bf16")}):
             scope[method.name](cfg, vc)
-            cfg.c8_k_offset_mode = "per_block_fp8_anchor"
-            with self.assertRaisesRegex(ValueError, "offset_mode=none"):
+            vc.cache_config.cache_dtype = "auto"
+            with self.assertRaisesRegex(ValueError, "requires C8 mxfp8"):
                 scope[method.name](cfg, vc)
-            cfg.c8_k_offset_mode, cfg.c8_v_quant_mode = "none", "per_token"
-            with self.assertRaisesRegex(ValueError, "actual C8"):
+            vc.cache_config.cache_dtype = "mxfp8"
+            vc.model_config.dtype = "fp16"
+            with self.assertRaisesRegex(ValueError, "requires C8 mxfp8 and bfloat16"):
                 scope[method.name](cfg, vc)
             cfg.c8_qk_rotation = "none"
             scope[method.name](cfg, vc)
 
     def test_forward_rotates_owner_qk_once_preserves_v_and_default(self):
+        mx_quant = MagicMock(side_effect=lambda x, **kwargs: (x, object()))
+        v_quant = MagicMock(side_effect=lambda x, *args: x)
         forward = load_method(
-            "vllm_ascend/attention/attention_c8_mxfp.py", "AscendC8MXFPAttentionBackendImpl", "forward"
+            "vllm_ascend/attention/attention_c8_mxfp.py",
+            "AscendC8MXFPAttentionBackendImpl",
+            "forward",
+            {
+                "os": SimpleNamespace(environ={}),
+                "record_attention_compute_start": lambda: None,
+                "torch": SimpleNamespace(float8_e4m3fn="fp8"),
+                "torch_npu": SimpleNamespace(npu_dynamic_mx_quant=mx_quant, npu_quantize=v_quant),
+            },
         )
         for mode, sharing, expected_calls in (("none", None, 0), ("hadamard", None, 2), ("hadamard", "owner", 1)):
             with self.subTest(mode=mode, sharing=sharing):
+                mx_quant.reset_mock()
+                v_quant.reset_mock()
                 q_rot, k_rot, output = ShapeTensor((7, 6, 128)), ShapeTensor((7, 2, 128)), object()
                 rotation = MagicMock(side_effect=(q_rot, k_rot))
                 query = ShapeTensor((10, 768), matmul_hook=rotation)
                 key = ShapeTensor((10, 256), matmul_hook=rotation)
-                value = object()
+                value = ShapeTensor((10, 2, 128))
                 hadamard = object()
-                layer = object()
+                layer = SimpleNamespace(v_cache_scale_float_reciprocal=object())
                 attn_metadata = SimpleNamespace(num_actual_tokens=7)
                 downstream = MagicMock(return_value=output)
+                cache_update = MagicMock()
                 impl = SimpleNamespace(
                     c8_qk_rotation=mode,
                     qk_hadamard=hadamard,
-                    q_quant_mode="per_token_head",
+                    mx_scale_alg=1,
                     num_heads=6,
                     num_kv_heads=2,
                     head_size=128,
                     kv_sharing_target_layer_name=sharing,
                     vllm_config=SimpleNamespace(kv_transfer_config=None),
-                    _forward_fp8_per_token=downstream,
+                    _qfa_sink_key=lambda _layer: None,
+                    reshape_and_cache=cache_update,
+                    _forward_mxfp8_attention=downstream,
                 )
                 result = forward(impl, layer, query, key, value, (1, 2, 3, 4), attn_metadata, output)
                 self.assertIs(result, output)
@@ -180,13 +201,19 @@ class TestC8QKHadamard(unittest.TestCase):
                     self.assertEqual(query.slices, [slice(None, 7)])
                     self.assertEqual(rotation.call_args_list[0].args[0].shape, (7, 6, 128))
                     self.assertIs(rotation.call_args_list[0].args[1], hadamard)
+                    self.assertEqual(q_rot.slices, [slice(None, 7)])
+                else:
+                    self.assertEqual(query.slices, [slice(None, 7)])
                 if expected_calls == 2:
                     self.assertEqual(key.slices, [slice(None, 7)])
                     self.assertEqual(rotation.call_args_list[1].args[0].shape, (7, 2, 128))
                     self.assertIs(rotation.call_args_list[1].args[1], hadamard)
-                self.assertIs(downstream.call_args.args[1], q_rot if mode == "hadamard" else query)
-                self.assertIs(downstream.call_args.args[2], k_rot if expected_calls == 2 else key)
-                self.assertIs(downstream.call_args.args[3], value)
+                    self.assertEqual(k_rot.slices, [slice(None, 7)])
+                self.assertEqual(mx_quant.call_count, 1 if sharing else 2)
+                self.assertEqual(v_quant.call_count, 0 if sharing else 1)
+                self.assertEqual(cache_update.call_count, 0 if sharing else 1)
+                if not sharing:
+                    self.assertEqual(value.slices, [])
 
     def test_sink_uses_fp32_derived_buffer_without_mutating_parameter(self):
         class FakeTensor:
