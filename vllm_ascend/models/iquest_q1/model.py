@@ -82,6 +82,16 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.ops.linear_op import OProjMMAllReduceOp
+from vllm_ascend.ops.triton.iquest_qk_norm import strided_qk_norm
+
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.ops.linear_op import OProjMMAllReduceOp
+from vllm_ascend.ops.triton.iquest_qk_norm import strided_qk_norm
+
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, use_cann_megamoe
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -93,7 +103,7 @@ from vllm_ascend.ops.fused_moe.routed_experts import moe_input_is_sharded
 from vllm_ascend.ops.linear_op import OProjMMAllReduceOp
 from vllm_ascend.ops.triton.iquest_qk_norm import strided_qk_norm
 
-
+logger = init_logger(__name__)
 # Phase-2 sequence parallelism follows the Ascend FlashComm switch
 # (additional_config.enable_flashcomm1), the same switch the framework SP
 # path uses. It also needs the patched use_sequence_parallel_moe flag
@@ -578,11 +588,8 @@ class IQuestQ1Attention(nn.Module):
             # next to the target's promoted SWA window. Allocation is full
             # either way; clearing the module attr only changes the spec view.
             self.attn.sliding_window = None
-            # All-layer C8 must not capture the draft: its checkpoint has no
-            # C8 V scale and its attention keeps the generic BF16 FIA path.
-            # Without --kv-cache-dtype-skip-layers the draft would inherit
-            # --kv-cache-dtype=mxfp8, so pin its cache to the model dtype
-            # before the KV-cache specs are built.
+        if is_mtp_layer:
+            # The draft keeps BF16 even when every target layer uses C8.
             self.attn.kv_cache_dtype = "auto"
             self.attn.kv_cache_torch_dtype = vllm_config.model_config.dtype
 
@@ -1014,6 +1021,7 @@ class IQuestQ1Model(nn.Module):
         self.vocab_size = config.vocab_size
         self.config = config
         if get_pp_group().is_first_rank or (config.tie_word_embeddings and get_pp_group().is_last_rank):
+        if get_pp_group().is_first_rank or (config.tie_word_embeddings and get_pp_group().is_last_rank):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -1037,9 +1045,11 @@ class IQuestQ1Model(nn.Module):
         self.use_oe_embedding = getattr(config, "use_over_encoding", False)
         if self.use_oe_embedding:
             raise NotImplementedError("IQuestQ1 over-encoding embeddings are not supported")
+            raise NotImplementedError("IQuestQ1 over-encoding embeddings are not supported")
         self.enable_sink_attention = getattr(config, "enable_sink_attention", False)
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
 
+    def embed_input_ids(self, input_ids: torch.Tensor, oe_input_ids: torch.Tensor | None = None) -> torch.Tensor:
     def embed_input_ids(self, input_ids: torch.Tensor, oe_input_ids: torch.Tensor | None = None) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
@@ -1191,7 +1201,9 @@ class IQuestQ1Model(nn.Module):
                     # same [experts, ...] layout), while bf16 checkpoints
                     # store them as experts.fc / experts.proj.
                     if "experts.fc" in name or "experts.routed_experts.w13_weight" in name:
+                    if "experts.fc" in name or "experts.routed_experts.w13_weight" in name:
                         # Shape: [experts, 2 * intermediate_size, hidden_size].
+                        name = name.replace("experts.fc", "experts.routed_experts.w13_weight")
                         name = name.replace("experts.fc", "experts.routed_experts.w13_weight")
                         param = params_dict[name]
                         weight_loader = param.weight_loader
@@ -1200,6 +1212,7 @@ class IQuestQ1Model(nn.Module):
                             weight_loader(
                                 param,
                                 loaded_weight[expert_id][: self.config.intermediate_size],
+                                loaded_weight[expert_id][: self.config.intermediate_size],
                                 name,
                                 shard_id="w1",
                                 expert_id=expert_id,
@@ -1207,6 +1220,7 @@ class IQuestQ1Model(nn.Module):
                             # w3 shard
                             weight_loader(
                                 param,
+                                loaded_weight[expert_id][self.config.intermediate_size :],
                                 loaded_weight[expert_id][self.config.intermediate_size :],
                                 name,
                                 shard_id="w3",
@@ -1220,7 +1234,9 @@ class IQuestQ1Model(nn.Module):
                         continue
 
                     if "experts.proj" in name or "experts.routed_experts.w2_weight" in name:
+                    if "experts.proj" in name or "experts.routed_experts.w2_weight" in name:
                         # Shape: [experts, hidden_size, intermediate_size].
+                        name = name.replace("experts.proj", "experts.routed_experts.w2_weight")
                         name = name.replace("experts.proj", "experts.routed_experts.w2_weight")
                         param = params_dict[name]
                         weight_loader = param.weight_loader
@@ -1243,6 +1259,7 @@ class IQuestQ1Model(nn.Module):
                         continue
                     # Remapping the name of FP8 kv-scale.
                     if name.endswith("kv_scale"):
+                        remapped_kv_scale_name = name.replace(".kv_scale", ".attn.kv_scale")
                         remapped_kv_scale_name = name.replace(".kv_scale", ".attn.kv_scale")
                         if remapped_kv_scale_name not in params_dict:
                             logger.warning_once(
@@ -1278,10 +1295,13 @@ class IQuestQ1Model(nn.Module):
                         logger.warning_once(
                             "Skipping ModelSlim KV-recipe tensor %s: it has no consumer without KV cache quantization.",
                             name,
+                            "Skipping ModelSlim KV-recipe tensor %s: it has no consumer without KV cache quantization.",
+                            name,
                         )
                         continue
 
                     param = params_dict[name]
+                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
                     weight_loader = getattr(param, "weight_loader", default_weight_loader)
                     weight_loader(param, loaded_weight)
             loaded_params.add(name)
@@ -1318,6 +1338,7 @@ class IQuestQ1ForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
         speculative_config = vllm_config.speculative_config
         if speculative_config is not None and speculative_config.method == "mtp":
             raise ValueError("IQuestQ1 requires method='eagle' with a standalone recursive draft")
+            raise ValueError("IQuestQ1 requires method='eagle' with a standalone recursive draft")
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.config = config
@@ -1340,9 +1361,12 @@ class IQuestQ1ForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
         else:
             self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(config.vocab_size, scale=getattr(config, "logit_scale", 1.0))
+        self.logits_processor = LogitsProcessor(config.vocab_size, scale=getattr(config, "logit_scale", 1.0))
         self.logits_processor.head_dtype = (
             torch.float32 if config.enable_lm_head_fp32 else vllm_config.model_config.dtype
+            torch.float32 if config.enable_lm_head_fp32 else vllm_config.model_config.dtype
         )
+        self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:

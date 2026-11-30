@@ -26,6 +26,7 @@ shared by the backend and the model runner.
 """
 
 import math
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -198,14 +199,18 @@ def mxfp_packet_size_bytes(num_kv_heads: int, block_size: int, k_dim: int, v_dim
     return sum(mxfp_packet_section_sizes(num_kv_heads, block_size, k_dim, v_dim))
 
 
-def mxfp_cache_spec(spec: "FullAttentionSpec | SlidingWindowSpec") -> "FullAttentionSpec | SlidingWindowSpec":
+def mxfp_cache_spec(
+    spec: "FullAttentionSpec | SlidingWindowSpec",
+) -> "FullAttentionSpec | SlidingWindowSpec":
     """Budget scales through upstream state_content_bytes, preserving real D."""
     k_dim, v_dim = spec.head_size, spec.head_size_v
     if spec.tokens_per_state != 1 or spec.num_heads != spec.num_kv_heads:
         raise ValueError("MXFP cache requires one stored state per token and one slot per KV head.")
     mxfp_packet_section_sizes(spec.num_kv_heads, spec.block_size, k_dim, v_dim)
     result = replace(
-        spec, dtype=torch.float8_e4m3fn, state_content_bytes=k_dim + v_dim + (k_dim + v_dim) // MXFP8_GROUP_SIZE
+        spec,
+        dtype=torch.float8_e4m3fn,
+        state_content_bytes=k_dim + v_dim + (k_dim + v_dim) // MXFP8_GROUP_SIZE,
     )
     if result.page_size_padded is not None and result.page_size_padded < result.unpadded_page_size_bytes:
         raise ValueError("MXFP padded page is smaller than its K/V and scale payload.")
@@ -224,13 +229,8 @@ def is_mxfp_cache_spec(spec: "KVCacheSpec") -> bool:
     a hybrid model -- so ``type(spec) is FullAttentionSpec`` alone also matches
     BF16 layers. ``mxfp_cache_spec`` is what marks a layer as MXFP8, and it
     rewrites the dtype, so test the dtype instead of the global flag.
-
-    All-layer C8 mode (no ``--kv-cache-dtype-skip-layers``) also converts
-    sliding-window specs: ``get_kv_cache_spec`` upgrades them while they are
-    still ``SlidingWindowSpec`` (with the hybrid KV cache manager enabled they
-    stay that type; with it disabled vLLM promotes them to
-    ``FullAttentionSpec`` afterwards). Both forms must therefore be accepted.
     """
+    return type(spec) in (FullAttentionSpec, SlidingWindowSpec) and spec.dtype == torch.float8_e4m3fn
     return type(spec) in (FullAttentionSpec, SlidingWindowSpec) and spec.dtype == torch.float8_e4m3fn
 
 
@@ -275,7 +275,11 @@ def mxfp_paged_cache_views(
     return tuple(views)
 
 
-def mxfp_cache_views_for_spec(raw_tensor: torch.Tensor, spec: "FullAttentionSpec", kernel_block_size: int):
+def mxfp_cache_views_for_spec(
+    raw_tensor: torch.Tensor,
+    spec: "FullAttentionSpec",
+    kernel_block_size: int,
+):
     """Translate scheduler pages (including padding) into kernel block views."""
     if kernel_block_size <= 0 or spec.block_size % kernel_block_size:
         raise ValueError("MXFP scheduler block must contain a whole number of kernel blocks.")
@@ -367,32 +371,10 @@ def fill_mxfp_v_scale_cache(value_scale: torch.Tensor, value_scale_cache: torch.
     value_scale_cache.copy_(value_scale.view(num_kv_heads, v_dim_frags, 1, v_dim_frag_size, 1))
 
 
-def mxfp_k_scale_slot_index(
-    slot_mapping: torch.Tensor,
-    block_size: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Decompose slots into the index tensors the K-scale scatter indexes with.
-
-    Returns ``(block_ids, seg_ids, frag_ids)`` for the PA_NZ K-scale cache,
-    where a token at in-block offset ``o`` lands at
-    ``[block, n, o // 16, :, o % 16, :]``. Derived once per step and shared
-    across layers (capture-safe for the same reason as the other per-step
-    quantities; see ``_qfa_k_scale_slot_index``).
-
-    Padded rows (slot -1) are clamped to slot 0, keeping the shapes static
-    for graph capture; slot 0 is the null block's, see
-    scatter_mxfp_k_scale_cache.
-    """
-    safe_slots = slot_mapping.to(torch.long).clamp(min=0)
-    block_ids = safe_slots // block_size
-    offsets = safe_slots % block_size
-    return block_ids, offsets // MXFP_K_SCALE_NZ_TOKEN_FRAG, offsets % MXFP_K_SCALE_NZ_TOKEN_FRAG
-
-
 def scatter_mxfp_k_scale_cache(
     key_scale: torch.Tensor,
     key_scale_cache: torch.Tensor,
-    slot_index: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    slot_mapping: torch.Tensor,
 ) -> None:
     """Scatter per-token K scales into the paged K-scale cache.
 
@@ -401,22 +383,21 @@ def scatter_mxfp_k_scale_cache(
     ``key_scale_cache`` shape (PA_NZ): ``[num_blocks, num_kv_heads,
     block_size // 16, head_dim // 64, 16, 2]``.
 
-    ``slot_index`` comes from :func:`mxfp_k_scale_slot_index` and is shared
-    across the step's layers; only the write below is per-layer. Capture
-    safe: no host-device sync and no data-dependent shapes.
+    The writer reads this cache group's raw ``slot_mapping`` and decomposes
+    addresses in-kernel. Capture safe: no host-device sync or index tensors.
 
-    Padded rows arrive clamped to slot 0 and are simply written there: slot 0
+    Padded rows are clamped to slot 0 in-kernel and written there: slot 0
     belongs to block 0, the null block BlockPool never hands to a request, so
     only dummy padding requests (whose output is discarded) read it back.
     """
-    if slot_index[0].numel() == 0:
+    if slot_mapping.numel() == 0:
         return
 
     # NPU IndexPut can copy back this strided view, overwriting asynchronous
     # KV transfers to other requests' cache pages. Write only addressed bytes.
     from vllm_ascend.ops.triton.mxfp_k_scale import scatter_k_scales
 
-    scatter_k_scales(key_scale, key_scale_cache, slot_index)
+    scatter_k_scales(key_scale, key_scale_cache, slot_mapping)
 
 
 class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
@@ -489,10 +470,6 @@ class AscendC8MXFPMetadataBuilder(AscendAttentionMetadataBuilder):
         return AttentionCGSupport.ALWAYS
 
 
-# Standard A8C8 MXFP8 mode (FP32 softmax). Sliding-window layers use it too:
-# the mask-mode/quant-mode checker restriction is lifted by the patched
-# ops-transformer (cann/ops-transformer PR #16121), so no separate
-# FP16-softmax mode is required.
 QFA_QUANT_MODE_MXFP8 = 1
 QFA_MASK_MODE_NO_MASK = 0
 QFA_MASK_MODE_CAUSAL = 3
@@ -524,10 +501,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     """MXFP8 KV cache backend computed by the QFA dual-operator interface.
 
     forward() quantizes Q/K dynamically (``npu_dynamic_mx_quant``, FP8 E4M3 +
-    per-token-group E8M0 scales) and V statically (the checkpoint's
-    per-channel E8M0 scale), scatters the quantized K/V plus their scale
-    caches into the paged cache, and calls the QFA metadata + main operators
-    directly on the paged cache.
+    E8M0 scales) and V statically (the checkpoint's per-channel E8M0 scale),
+    scatters the quantized K/V plus their scale caches into the paged cache,
+    and calls the QFA metadata + main operators directly on the paged cache.
 
     Layout: PA_NZ, packet-packed. One ``[K | K_scale | V | V_scale]``
     packet per 512-token kernel block; the four caches are strided views
@@ -558,8 +534,25 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     # this subclass's constructor. Class-level defaults are therefore
     # required for objects that predate the class swap.
     enable_hamming_sparse: bool = False
+    mx_scale_alg: int = 0
+    full_mx_recipe: bool = False
+    qfa_p_scale: torch.Tensor | None = None
+    c8_qk_rotation: str = "none"
+    enable_c8_kv_center: bool = False
+    qk_hadamard: torch.Tensor | None = None
+
+    def _qfa_sink_key(self, layer):
+        sink_key = getattr(layer, "sink_key", None)
+        if sink_key is not None and self.c8_qk_rotation == "hadamard":
+            return layer._c8_rotated_sink_key
+        if sink_key is not None and self.enable_c8_kv_center:
+            return layer._c8_centered_sink_key
+        return sink_key
 
     def _qfa_step_cache(self, attn_metadata: AscendMetadata) -> dict:
+        cache = getattr(attn_metadata, "qfa_shared_metadata_cache", None)
+        if cache is not None:
+            return cache
         cache = getattr(attn_metadata, "qfa_metadata_cache", None)
         if cache is None:
             cache = {}
@@ -588,22 +581,6 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             cache["lengths"] = lengths
         return lengths
 
-    def _qfa_k_scale_slot_index(
-        self, attn_metadata: AscendMetadata, slot_mapping: torch.Tensor, block_size: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return this step's K-scale slot decomposition, derived once.
-
-        Same story as _qfa_step_lengths: six device ops over slot_mapping
-        that every layer used to repeat, cached inside the captured region so
-        replay re-derives them exactly once.
-        """
-        cache = self._qfa_step_cache(attn_metadata)
-        slot_index = cache.get("k_scale_slots")
-        if slot_index is None:
-            slot_index = mxfp_k_scale_slot_index(slot_mapping, block_size)
-            cache["k_scale_slots"] = slot_index
-        return slot_index
-
     def _get_qfa_metadata(
         self,
         attn_metadata: AscendMetadata,
@@ -612,23 +589,20 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         seqused_kv: torch.Tensor,
         max_seqlen_q: int,
         mask_mode: int,
-        win_left: int,
-        win_right: int,
-        quant_mode: int,
         layout_q_descale: str,
     ):
         """Return the QFA metadata plan (AICPU op output), derived once a step.
 
         The plan's inputs are all non-layer-specific (head counts, lengths,
-        mask mode, window, layouts), so one plan serves every layer of a step
-        that shares the same mask/window configuration (all full-attention
-        layers; all sliding-window layers with the same window). Sharing is
-        safe under graph capture for the same reason as _qfa_step_lengths:
-        the deriving call runs inside the captured region, ahead of every QFA
-        call that reads its output, and the main operator treats ``metadata``
-        as a read-only input.
+        mask mode, window, layouts), so layers with the same configuration
+        share a plan for each step. Sharing is safe under graph capture for the same reason as
+        _qfa_step_lengths: the deriving call runs inside the captured region,
+        ahead of every QFA call that reads its output, and the main operator
+        treats ``metadata`` as a read-only input.
         """
         cache = self._qfa_step_cache(attn_metadata)
+        win_left = self.sliding_window - 1 if self.sliding_window is not None else -1
+        win_right = 0 if self.sliding_window is not None else -1
         plan_key = (
             self.num_heads,
             self.num_kv_heads,
@@ -637,7 +611,6 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             mask_mode,
             win_left,
             win_right,
-            quant_mode,
             layout_q_descale,
         )
         metadata = cache.get(plan_key)
@@ -651,7 +624,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 self.num_heads,
                 self.num_kv_heads,
                 self.head_size,
-                quant_mode,
+                QFA_QUANT_MODE_MXFP8,
                 cu_seqlens_q=cu_seqlens_q,
                 cu_seqlens_kv=None,
                 seqused_q=None,
@@ -721,13 +694,10 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         qfa_metadata,
         max_seqlen_q: int,
         mask_mode: int,
-        win_left: int,
-        win_right: int,
-        quant_mode: int,
         layout_q_descale: str,
         num_tokens: int,
         output: torch.Tensor,
-        query_bf16: torch.Tensor | None = None,
+        sink_query: torch.Tensor | None = None,
         sink_key: torch.Tensor | None = None,
     ) -> torch.Tensor:
         key, value, key_scale, value_scale = kv_cache
@@ -753,22 +723,22 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             query_scale,
             key_scale,
             value_scale,
-            quant_mode,
+            QFA_QUANT_MODE_MXFP8,
             block_table=attn_metadata.block_tables,
-            p_scale=None,
+            p_scale=self.qfa_p_scale,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_kv=None,
             seqused_q=None,
             seqused_kv=seqused_kv,
             sinks=None,
             # The doc forbids attn_mask under NO_MASK and requires it under
-            # CAUSAL/SLIDING_WINDOW, so the mask travels with the mask mode.
+            # CAUSAL, so the two travel together.
             attn_mask=(None if mask_mode == QFA_MASK_MODE_NO_MASK else self._qfa_int8_mask(attn_metadata)),
             metadata=qfa_metadata,
             softmax_scale=self.scale,
             mask_mode=mask_mode,
-            win_left=win_left,
-            win_right=win_right,
+            win_left=self.sliding_window - 1 if self.sliding_window is not None else -1,
+            win_right=0 if self.sliding_window is not None else -1,
             max_seqlen_q=max_seqlen_q,
             max_seqlen_kv=-1,
             layout_q=QFA_LAYOUT_TND,
@@ -781,27 +751,31 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # cann_ops flavor; tolerate both tuple and single-tensor returns.
         attn_output = result[0] if isinstance(result, tuple) else result
         attn_output = attn_output.view(num_tokens, self.num_heads, self.head_size)
-        if sink_key is not None:
-            # Learned-key sink correction, fused into one Triton kernel
-            # (it replaces ~10 torch kernels per layer: the q.sink dot, the
-            # LSE transpose, Sub/Neg/Sigmoid, the Cast/Mul pair). QFA's LSE
-            # is HEAD-major ([H, T]); the kernel indexes it directly.
-            from vllm_ascend.ops.triton.sink import sink_apply_triton
+        owner = self
+        if self.kv_sharing_target_layer_name is not None:
+            owner = self.vllm_config.compilation_config.static_forward_context[self.kv_sharing_target_layer_name].impl
+        v_output_scale = getattr(owner, "qfa_v_output_scale", None)
+        if sink_key is not None or v_output_scale is not None:
+            from vllm_ascend.ops.triton.sink import qfa_sink_apply_triton
 
-            sink_apply_triton(
-                query_bf16,
+            # Both Full and SWA MX paths use unquantized rotated BF16 Q for sink.
+            # QFA LSE is head-major [H, T].
+            qfa_sink_apply_triton(
+                sink_query,
+                None,
                 attn_output,
-                result[1].reshape(-1),
+                result[1] if sink_key is not None else None,
                 sink_key,
                 self.scale,
                 num_tokens,
                 self.num_heads,
                 self.num_kv_heads,
                 self.head_size,
-                lse_head_major=True,
-                exact_fp32=True,
+                output,
+                v_output_scale=v_output_scale,
             )
-        output[:num_tokens] = attn_output
+        else:
+            output[:num_tokens] = attn_output
         return output
 
     def _forward_mxfp8_attention(
@@ -811,7 +785,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         kv_cache: tuple[torch.Tensor, ...],
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
-        query_bf16: torch.Tensor | None = None,
+        sink_query: torch.Tensor | None = None,
         sink_key: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """One QFA call per step for the whole batch (decode + prefill alike).
@@ -852,35 +826,14 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # raises it, so an inflated value is never walked back.
         max_seqlen_q = attn_metadata.max_query_len or num_tokens
 
-        # Sliding-window layers let QFA enforce the window itself. QFA's
-        # ``win_left`` counts the tokens left of the diagonal (self excluded),
-        # so ``win_left = sliding_window - 1`` yields ``sliding_window``
-        # tokens including the query itself -- the HF definition
-        # (transformers.masking_utils: ``kv_idx > q_idx - sliding_window``)
-        # and the one used by the official GPU implementation
-        # (vLLM FlashAttentionImpl stores ``(sliding_window - 1, 0)`` and
-        # FlashAttention's window_size is inclusive on both ends).
-        # The mask stays attached because QFA requires attn_mask for every
-        # non-NO_MASK mode.
+        # Drop the mask entirely when every request contributes a single query
+        # row. hasAttenMask is one of the tiling-key axes, so NO_MASK selects
+        # a kernel template that never reads the mask; at Q_S == 1 that is
+        # exactly equivalent to CAUSAL (the KV range is bounded by seqused_kv).
+        # MTP verify steps (Q_S = 1 + num_spec) keep CAUSAL.
+        mask_mode = QFA_MASK_MODE_NO_MASK if max_seqlen_q == 1 else QFA_MASK_MODE_CAUSAL
         if self.sliding_window is not None:
             mask_mode = QFA_MASK_MODE_SLIDING_WINDOW
-            win_left = self.sliding_window - 1
-            win_right = 0
-        else:
-            # Drop the mask entirely when every request contributes a single
-            # query row. hasAttenMask is one of the tiling-key axes, so
-            # NO_MASK selects a kernel template that never reads the mask; at
-            # Q_S == 1 that is exactly equivalent to CAUSAL (the KV range is
-            # bounded by seqused_kv). MTP verify steps keep CAUSAL.
-            mask_mode = QFA_MASK_MODE_NO_MASK if max_seqlen_q == 1 else QFA_MASK_MODE_CAUSAL
-            win_left = -1
-            win_right = -1
-
-        # All C8 layers (full attention and sliding window) use the standard
-        # A8C8 MXFP8 mode with FP32 softmax. SLIDING_WINDOW for this mode
-        # requires the patched ops-transformer (cann/ops-transformer PR #16121:
-        # checker relaxation + BAND left-boundary mask fix).
-        quant_mode = QFA_QUANT_MODE_MXFP8
 
         # Both operators have to agree on the q scale layout: it is what
         # picks the kernel, and the metadata plan is computed for that kernel.
@@ -892,9 +845,6 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             seqused_kv=seqused_kv,
             max_seqlen_q=max_seqlen_q,
             mask_mode=mask_mode,
-            win_left=win_left,
-            win_right=win_right,
-            quant_mode=quant_mode,
             layout_q_descale=layout_q_descale,
         )
         return self._run_qfa(
@@ -907,13 +857,10 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             qfa_metadata=qfa_metadata,
             max_seqlen_q=max_seqlen_q,
             mask_mode=mask_mode,
-            win_left=win_left,
-            win_right=win_right,
-            quant_mode=quant_mode,
             layout_q_descale=layout_q_descale,
             num_tokens=num_tokens,
             output=output,
-            query_bf16=query_bf16,
+            sink_query=sink_query,
             sink_key=sink_key,
         )
 
@@ -943,9 +890,6 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         num_actual_tokens = quant_key.shape[0]
         slot_mapping = attn_metadata.slot_mapping[:num_actual_tokens]
         key_cache, value_cache = kv_cache[0], kv_cache[1]
-        # 5-D PA_NZ packet-packed views: (kernel_blocks, N, D//32, Bs, 32).
-        block_size = key_cache.shape[3]
-
         # Scatter the K/V payloads through the strided packet views; the
         # operator's tiling consumes the dim0 stride as the block stride.
         scatter_mxfp_pa_nz_kv_cache(
@@ -956,13 +900,13 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             slot_mapping,
         )
 
-        # Only K's scale is per-token; the runner fills static V scales at
-        # setup and restores them when a physical page is reassigned to C8.
+        # Only K's scale is per-token-group; the runner fills static V scales
+        # at setup and restores them when a physical page is reassigned to C8.
         scatter_mxfp_k_scale_cache(
             # Byte view: index_put_ on float8 falls back to AICPU.
             key_scale.view(torch.uint8) if key_scale.dtype != torch.uint8 else key_scale,
             kv_cache[2],
-            self._qfa_k_scale_slot_index(attn_metadata, slot_mapping, block_size),
+            slot_mapping,
         )
         notify_kv_cache_written()
 
@@ -1073,27 +1017,60 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 f"{len(kv_cache) if kv_cache is not None else 0}."
             )
 
+        if self.enable_c8_kv_center and key is not None and self.kv_sharing_target_layer_name is None:
+            num_actual_tokens = attn_metadata.num_actual_tokens
+            key = (
+                key[:num_actual_tokens].reshape(num_actual_tokens, self.num_kv_heads, self.head_size)
+                - layer._c8_k_center
+            )
+
+        if self.c8_qk_rotation == "hadamard":
+            assert self.qk_hadamard is not None
+            num_actual_tokens = attn_metadata.num_actual_tokens
+            # The model has already applied QK norm/RoPE. Rotate only actual
+            # tokens via exact +/-1 FP32 Cube matmul followed by * inv_sqrt_128
+            # to match the FP32 butterfly bit-for-bit; cache owners rotate K
+            # once, sharing consumers rotate only Q.
+            if num_actual_tokens:
+                query = (
+                    (
+                        query[:num_actual_tokens].reshape(num_actual_tokens, self.num_heads, self.head_size).float()
+                        @ self.qk_hadamard
+                    )
+                    * 0.08838834764831845
+                ).to(query.dtype)
+                if key is not None and self.kv_sharing_target_layer_name is None:
+                    key = (
+                        (
+                            key[:num_actual_tokens]
+                            .reshape(num_actual_tokens, self.num_kv_heads, self.head_size)
+                            .float()
+                            @ self.qk_hadamard
+                        )
+                        * 0.08838834764831845
+                    ).to(key.dtype)
+            else:
+                query = query[:0].reshape(0, self.num_heads, self.head_size)
+                if key is not None and self.kv_sharing_target_layer_name is None:
+                    key = key[:0].reshape(0, self.num_kv_heads, self.head_size)
+
         # IQuest-Q1 learned-key sink: an always-visible KV entry with a zero
         # value, so it only rescales the softmax denominator. QFA owns the
         # cache read, so request its LSE and fold the correction in _run_qfa
         # (same formula as the FIA path in vllm_ascend.models.iquest_q1.
-        # attention). sink_logit = scale * (q . sink_k[kv head]) on the raw
-        # bf16 query, computed before dynamic quantization.
-        sink_key = getattr(layer, "sink_key", None)
-        # K centering: only full-attention layers carry a calibration table.
-        # <q, k-mu> = <q,k> - <q,mu>, and the second term depends only on the
-        # query, so the softmax is unchanged. sink_key subtracts the same mu,
-        # otherwise the sink column keeps its old weight against the keys.
-        # vllm-ascend PR #13 moved the sink fold into _run_qfa (sink_key is
-        # passed to QFA); the old torch-side sink_logits block and the
-        # C8_DISABLE_SINK A/B switch are both superseded.
-        kv_center, sink_key = self._apply_kv_center(layer, query, sink_key)
-
+        # attention). The fused correction uses the raw BF16 query and
+        # computes sink_logit = scale * (q . sink_k[kv head]) in FP32.
+        # C8_DISABLE_SINK=1 skips the correction (A/B diagnostic for the QFA
+        # LSE convention).
+        sink_key = self._qfa_sink_key(layer)
+        if sink_key is not None and os.environ.get("C8_DISABLE_SINK") == "1":
+            sink_key = None
         record_attention_compute_start()
 
         query_mxfp8, query_scale = torch_npu.npu_dynamic_mx_quant(
             query[: attn_metadata.num_actual_tokens],
             dst_type=torch.float8_e4m3fn,
+            scale_alg=self.mx_scale_alg,
         )
 
         # KV-sharing consumer layers reuse another layer's cache; writing
@@ -1124,6 +1101,11 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                     dst_type=torch.float8_e4m3fn,
                     scale_alg=1,
                 )
+            key_mxfp8, key_scale = torch_npu.npu_dynamic_mx_quant(
+                key[: attn_metadata.num_actual_tokens],
+                dst_type=torch.float8_e4m3fn,
+                scale_alg=self.mx_scale_alg,
+            )
 
                 original_value_shape = value.shape
                 value = value.view(original_value_shape[0], -1)
@@ -1147,6 +1129,6 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             kv_cache,
             attn_metadata,
             output,
-            query_bf16=query[: attn_metadata.num_actual_tokens],
+            sink_query=query[: attn_metadata.num_actual_tokens] if sink_key is not None else None,
             sink_key=sink_key,
         )
