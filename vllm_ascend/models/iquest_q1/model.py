@@ -82,7 +82,14 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, use_cann_megamoe
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.models.common.ops.sequence_parallel import (
+    sp_all_gather,
+    sp_reduce_scatter,
+    sp_shard,
+)
+from vllm_ascend.ops.fused_moe.routed_experts import moe_input_is_sharded
 from vllm_ascend.ops.linear_op import OProjMMAllReduceOp
 from vllm_ascend.ops.triton.iquest_qk_norm import strided_qk_norm
 
@@ -104,6 +111,70 @@ from vllm_ascend.ops.linear_op import OProjMMAllReduceOp
 from vllm_ascend.ops.triton.iquest_qk_norm import strided_qk_norm
 
 logger = init_logger(__name__)
+# Phase-2 sequence parallelism follows the Ascend FlashComm switch
+# (additional_config.enable_flashcomm1), the same switch the framework SP
+# path uses. It also needs the patched use_sequence_parallel_moe flag
+# (TP>1 + EP) so the framework topology agrees with this layout.
+def _flashcomm_enabled(vllm_config) -> bool:
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    switch = additional.get("enable_flashcomm1", False)
+    if isinstance(switch, str):
+        return switch.strip().lower() in ("1", "true")
+    if bool(switch):
+        return True
+    return _os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0").strip().lower() in ("1", "true")
+
+
+def _use_sequence_parallel(vllm_config) -> bool:
+    """Whether this model is capable of sequence parallelism.
+
+    The actual layout is chosen per forward (``_is_prefill_forward``) so MTP
+    decode and mixed batches keep the full-token all-reduce path.
+    """
+    parallel = vllm_config.parallel_config
+    if parallel.tensor_parallel_size <= 1:
+        return False
+    if not getattr(parallel, "use_sequence_parallel_moe", False):
+        return False
+    return _flashcomm_enabled(vllm_config)
+
+
+def _is_prefill_forward() -> bool:
+    """True only for a pure-prefill batch.
+
+    Decode steps and mixed prefill+decode batches keep the non-SP layout: the
+    MTP draft and the decode path are not sequence-parallel today.
+    """
+    try:
+        from vllm.forward_context import get_forward_context
+
+        ctx = get_forward_context()
+    except Exception:
+        return False
+    md = getattr(ctx, "attn_metadata", None)
+    if isinstance(md, dict):
+        md = next((m for m in md.values() if hasattr(m, "num_prefills")), None)
+    if md is None:
+        return False
+    return getattr(md, "num_prefills", 0) > 0 and getattr(md, "num_decodes", 0) == 0
+
+
+IQUEST_MXFP8_GROUP_SIZE = 32
+IQUEST_MXFP8_GROUP_SIZES = (1, 1, IQUEST_MXFP8_GROUP_SIZE)
+ACL_DTYPE_BF16 = 15
+ACL_DTYPE_FP8_E8M0 = 293
+IQUEST_QKV_AGMM_COMM_MODE = "aiv_urma"
+# Process-wide entry point of the fused QKV AG+MM, fixed on the first fused
+# call (layer 0 of the first prefill / warmup), which every TP rank reaches in
+# lockstep. Both entries launch a TP collective on different communicators,
+# so re-selecting mid-run per rank could split the group; after the choice is
+# fixed, failures surface instead of being converted into a fallback.
+_AGMM_ENTRY: str | None = None
+# One-shot per-process logging for an unavailable entry point: every attention
+# layer probes both entries at init, so warn once instead of 88 times.
+_AGMM_UNAVAILABLE_WARNED: set[str] = set()
+
+
 # Phase-2 sequence parallelism follows the Ascend FlashComm switch
 # (additional_config.enable_flashcomm1), the same switch the framework SP
 # path uses. It also needs the patched use_sequence_parallel_moe flag
