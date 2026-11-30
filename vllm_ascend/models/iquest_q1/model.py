@@ -35,6 +35,63 @@ from itertools import islice
 import torch
 import torch_npu
 from torch import nn
+from vllm.compilation.decorators import support_torch_compile
+from vllm.config import VllmConfig
+from vllm.config.model import str_dtype_to_torch_dtype
+from vllm.distributed import (
+    get_pp_group,
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
+from vllm.distributed.parallel_state import get_tp_group
+from vllm.logger import logger
+from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.fused_moe import (
+    FusedMoEFactory,
+    fused_moe_make_expert_params_mapping,
+)
+from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
+    RowParallelLinear,
+)
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.interfaces import SupportsLoRA, SupportsPP
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    PPMissingLayer,
+    WeightsMapper,
+    extract_layer_index,
+    is_pp_missing_parameter,
+    make_empty_intermediate_tensors_factory,
+    make_layers,
+    maybe_prefix,
+)
+from vllm.model_executor.utils import set_weight_attrs
+from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backend import AttentionType
+
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, use_cann_megamoe
+from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.models.common.ops.sequence_parallel import (
+    sp_all_gather,
+    sp_reduce_scatter,
+    sp_shard,
+)
+from vllm_ascend.ops.fused_moe.routed_experts import moe_input_is_sharded
+from vllm_ascend.ops.linear_op import OProjMMAllReduceOp
+from vllm_ascend.ops.triton.iquest_qk_norm import strided_qk_norm
 
 
 # Phase-2 sequence parallelism follows the Ascend FlashComm switch
@@ -85,64 +142,6 @@ def _is_prefill_forward() -> bool:
     return getattr(md, "num_prefills", 0) > 0 and getattr(md, "num_decodes", 0) == 0
 
 
-from vllm.compilation.decorators import support_torch_compile
-from vllm.config import VllmConfig
-from vllm.config.model import str_dtype_to_torch_dtype
-from vllm.distributed import (
-    get_pp_group,
-    get_tensor_model_parallel_rank,
-    get_tensor_model_parallel_world_size,
-    tensor_model_parallel_all_reduce,
-)
-from vllm.distributed.parallel_state import get_tp_group
-from vllm.logger import init_logger
-from vllm.model_executor.layers.activation import SiluAndMul
-from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.layers.fused_moe import (
-    FusedMoEFactory,
-    fused_moe_make_expert_params_mapping,
-)
-from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
-from vllm.model_executor.layers.linear import (
-    MergedColumnParallelLinear,
-    QKVParallelLinear,
-    RowParallelLinear,
-)
-from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.rotary_embedding import get_rope
-from vllm.model_executor.layers.vocab_parallel_embedding import (
-    ParallelLMHead,
-    VocabParallelEmbedding,
-)
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.interfaces import SupportsLoRA, SupportsPP
-from vllm.model_executor.models.utils import (
-    AutoWeightsLoader,
-    PPMissingLayer,
-    WeightsMapper,
-    extract_layer_index,
-    is_pp_missing_parameter,
-    make_empty_intermediate_tensors_factory,
-    make_layers,
-    maybe_prefix,
-)
-from vllm.model_executor.utils import set_weight_attrs
-from vllm.sequence import IntermediateTensors
-from vllm.v1.attention.backend import AttentionType
-
-from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, use_cann_megamoe
-from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.models.common.ops.sequence_parallel import (
-    sp_all_gather,
-    sp_reduce_scatter,
-    sp_shard,
-)
-from vllm_ascend.ops.fused_moe.routed_experts import moe_input_is_sharded
-from vllm_ascend.ops.linear_op import OProjMMAllReduceOp
-from vllm_ascend.ops.triton.iquest_qk_norm import strided_qk_norm
-
 IQUEST_MXFP8_GROUP_SIZE = 32
 IQUEST_MXFP8_GROUP_SIZES = (1, 1, IQUEST_MXFP8_GROUP_SIZE)
 ACL_DTYPE_BF16 = 15
@@ -157,8 +156,6 @@ _AGMM_ENTRY: str | None = None
 # One-shot per-process logging for an unavailable entry point: every attention
 # layer probes both entries at init, so warn once instead of 88 times.
 _AGMM_UNAVAILABLE_WARNED: set[str] = set()
-
-logger = init_logger(__name__)
 
 
 def get_layer_sliding_window_size(
@@ -345,9 +342,7 @@ def _can_use_split_qkv_rmsnorm_rope(
     if not getattr(rotary_emb, "is_neox_style", False):
         return False
     cache = getattr(rotary_emb, "cos_sin_cache", None)
-    if cache is None or cache.dim() != 2 or cache.shape[-1] != rotary_emb.rotary_dim:
-        return False
-    return True
+    return not (cache is None or cache.dim() != 2 or cache.shape[-1] != rotary_emb.rotary_dim)
 
 
 class IQuestQ1Attention(nn.Module):
@@ -1090,8 +1085,7 @@ class IQuestQ1Model(nn.Module):
                 pre_normed = index > 0 and not layers[index - 1].use_sandwich_norm
                 next_norm_weight = (
                     layers[index + 1].attention_norm.weight
-                    if index + 1 < len(layers)
-                    and not layers[index + 1].use_sandwich_norm
+                    if index + 1 < len(layers) and not layers[index + 1].use_sandwich_norm
                     else None
                 )
                 hidden_states = layer(
