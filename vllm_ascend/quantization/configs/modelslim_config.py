@@ -804,36 +804,19 @@ class AscendModelSlimConfig(QuantizationConfig):
 
     @staticmethod
     def _is_c8_mxfp_attention_layer(layer: torch.nn.Module, prefix: str) -> bool:
-        """C8-MXFP applies to standard ``Attention`` layers, including
-        per-layer sliding-window ones (all-layer C8 mode).
+        """Select full/SWA Attention layers that resolved to MXFP8 cache.
 
-        Other AttentionLayerBase subclasses (GDN/Mamba, encoder attention,
-        ...) must not get the MXFP KV-cache method: they have no
-        ``num_kv_heads``/``head_size_v`` and install the QFA backend on the
-        wrong layer type.
-
-        The Eagle draft layer (``*.mtp_model_layer.*``) is excluded: its
-        checkpoint carries no C8 V scale and its attention keeps the generic
-        BF16 FIA path.
-
-        Sliding-window layers are supported: ``mxfp_cache_spec`` converts
-        their spec (see ``is_mxfp_cache_spec``), so they receive the
-        (k, v, k_scale, v_scale) cache tuple, and the QFA backend enforces
-        the window through ``MaskMode.SLIDING_WINDOW``. These layers carry no
-        static V scale in the checkpoint; ``create_weights`` initializes it
-        to the neutral E8M0 value (127 -> 1.0), so the V cache stays
-        numerically valid without calibration.
+        Respect per-layer cache skips and exclude the Eagle draft, whose
+        checkpoint has no C8 V scale. SWA layers without calibration retain
+        the existing neutral V scale initialized by create_weights.
         """
         from vllm.model_executor.layers.attention import Attention
 
-        if "mtp_model_layer" in prefix:
-            return False
-        # Only layers that actually resolved to the MXFP8 cache policy get the
-        # C8 method. With --kv-cache-dtype-skip-layers the skipped layers hold
-        # "auto" (BF16) and must keep their unquantized path.
-        if not str(getattr(layer, "kv_cache_dtype", "")).startswith("mxfp8"):
-            return False
-        return isinstance(layer, Attention)
+        return (
+            isinstance(layer, Attention)
+            and "mtp_model_layer" not in prefix
+            and str(getattr(layer, "kv_cache_dtype", "")).startswith("mxfp8")
+        )
 
     @property
     def enable_mxfp_c8_quant(self) -> bool:
