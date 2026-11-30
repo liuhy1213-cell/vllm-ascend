@@ -87,6 +87,7 @@ def should_fuse_quant_scatter(num_actual_tokens: int) -> bool:
     enabled = bool(get_ascend_config().enable_c8_fused_quant_scatter)
     return enabled and 0 < num_actual_tokens <= FUSED_QUANT_SCATTER_MAX_TOKENS
 
+
 MXFP_V_SCALE_NZ_DIM_FRAG = 16
 # Unified per-block scale bytes: num_kv_heads * block_size * head_dim / MXFP8_GROUP_SIZE (K and V).
 MXFP8_GROUP_SIZE = 32
@@ -1134,8 +1135,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                     -1,
                     False,
                 )
-                value_mxfp8 = value_mxfp8.view(
-                    (attn_metadata.num_actual_tokens, *original_value_shape[1:]))
+                value_mxfp8 = value_mxfp8.view((attn_metadata.num_actual_tokens, *original_value_shape[1:]))
 
                 self.reshape_and_cache(key_mxfp8, value_mxfp8, key_scale, kv_cache, attn_metadata)
 

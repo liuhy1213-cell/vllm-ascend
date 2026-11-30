@@ -84,22 +84,17 @@ def _quant_scatter_kernel(
                     # 即 exp = ceil(log2(amax/448))；alg0 则是 floor(log2(amax))-8。
                     # 两者只差一次进位：floor 口径下 amax/2^e ∈ [256,512)，>448 就 +1。
                     if SCALE_ALG == 1:
-                        e0 = ((e + 127) << 23).to(tl.float32, bitcast=True)   # 2^e
                         inv0 = ((127 - e) << 23).to(tl.float32, bitcast=True)  # 2^-e
                         need = amax * inv0 > 448.0
                         e = tl.where(need, e + 1, e)
-                    # 2^e and 2^-e from the exponent field (no exp2/div).
-                    scale = ((e + 127) << 23).to(tl.float32, bitcast=True)
+                    # 2^-e from the exponent field (no exp2/div).
                     inv = ((127 - e) << 23).to(tl.float32, bitcast=True)
                     qf = tl.minimum(tl.maximum(x * inv, -448.0), 448.0)
                     q = qf.to(tl.float8e4nv)
                     tl.store(k_row + g * (BLOCK_SIZE * 32) + d32, q)
                     sbyte = (e + 127).to(tl.uint8)
                     tl.store(
-                        ks_ptr
-                        + ks_base
-                        + (g // 2) * KS_D1_STRIDE
-                        + (g % 2) * KS_PAIR_STRIDE,
+                        ks_ptr + ks_base + (g // 2) * KS_D1_STRIDE + (g % 2) * KS_PAIR_STRIDE,
                         sbyte,
                     )
 
@@ -145,8 +140,8 @@ def _wide_quant_scatter_kernel(
     valid = tok < num_tokens
 
     slot_raw = tl.load(slot_ptr + tok, mask=valid, other=0)
-    slot_ok = slot_raw >= 0          # 与 npu_scatter_pa_kv_cache 一致：PAD 不写 K/V
-    slot = tl.where(slot_ok, slot_raw, 0)   # 但 k_scale 与生产链一致：PAD clamp 到 slot 0
+    slot_ok = slot_raw >= 0  # 与 npu_scatter_pa_kv_cache 一致：PAD 不写 K/V
+    slot = tl.where(slot_ok, slot_raw, 0)  # 但 k_scale 与生产链一致：PAD clamp 到 slot 0
     blk = slot // BLOCK_SIZE
     off = slot % BLOCK_SIZE
 
@@ -154,8 +149,7 @@ def _wide_quant_scatter_kernel(
     row = tok * HEAD_DIM
 
     for g in tl.static_range(HEAD_DIM // 32):
-        x = tl.load(key_ptr + row[:, None] + g * 32 + d32[None, :],
-                    mask=valid[:, None], other=0.0).to(tl.float32)
+        x = tl.load(key_ptr + row[:, None] + g * 32 + d32[None, :], mask=valid[:, None], other=0.0).to(tl.float32)
         amax = tl.max(tl.abs(x), axis=1)
         abits = amax.to(tl.int32, bitcast=True)
         e = ((abits >> 23) & 0xFF) - 135
@@ -168,23 +162,26 @@ def _wide_quant_scatter_kernel(
         qf = tl.minimum(tl.maximum(x * inv[:, None], -448.0), 448.0)
         q = qf.to(tl.float8e4nv)
 
-        k_off = (blk[:, None] * K_PAGE_STRIDE + off[:, None] * 32
-                 + g * (BLOCK_SIZE * 32) + d32[None, :])
+        k_off = blk[:, None] * K_PAGE_STRIDE + off[:, None] * 32 + g * (BLOCK_SIZE * 32) + d32[None, :]
         tl.store(k_ptr + k_off, q, mask=valid[:, None] & slot_ok[:, None])
 
-        ks_off = (blk * KS_PAGE_STRIDE + (off // 16) * KS_SEG_STRIDE
-                  + (off % 16) * KS_FRAG_STRIDE
-                  + (g // 2) * KS_D1_STRIDE + (g % 2) * KS_PAIR_STRIDE)
+        ks_off = (
+            blk * KS_PAGE_STRIDE
+            + (off // 16) * KS_SEG_STRIDE
+            + (off % 16) * KS_FRAG_STRIDE
+            + (g // 2) * KS_D1_STRIDE
+            + (g % 2) * KS_PAIR_STRIDE
+        )
         tl.store(ks_ptr + ks_off, (e + 127).to(tl.uint8), mask=valid)
 
     dv = tl.arange(0, HEAD_DIM)
     vs = tl.load(vscale_ptr + dv).to(tl.float32)
-    v = tl.load(value_ptr + row[:, None] + dv[None, :],
-                mask=valid[:, None], other=0.0).to(tl.float32)
+    v = tl.load(value_ptr + row[:, None] + dv[None, :], mask=valid[:, None], other=0.0).to(tl.float32)
     vf = tl.minimum(tl.maximum(v * vs[None, :], -448.0), 448.0)
     qv = vf.to(tl.float8e4nv)
-    v_off = (blk[:, None] * V_PAGE_STRIDE + off[:, None] * 32
-             + (dv[None, :] // 32) * (BLOCK_SIZE * 32) + (dv[None, :] % 32))
+    v_off = (
+        blk[:, None] * V_PAGE_STRIDE + off[:, None] * 32 + (dv[None, :] // 32) * (BLOCK_SIZE * 32) + (dv[None, :] % 32)
+    )
     tl.store(v_ptr + v_off, qv, mask=valid[:, None] & slot_ok[:, None])
 
 

@@ -101,9 +101,7 @@ def test_decoder_skips_bf16_gather_when_qkv_agmm_is_ready(monkeypatch):
     monkeypatch.setattr(
         iquest_model,
         "sp_all_gather",
-        lambda value: (_ for _ in ()).throw(
-            AssertionError("BF16 AllGather must be fused into QKV")
-        ),
+        lambda value: (_ for _ in ()).throw(AssertionError("BF16 AllGather must be fused into QKV")),
     )
 
     class FusedAttention:
@@ -121,9 +119,7 @@ def test_decoder_skips_bf16_gather_when_qkv_agmm_is_ready(monkeypatch):
             sp_active,
             qkv_input_is_sharded,
         ):
-            self.calls.append(
-                (positions.shape[0], hidden_states.shape[0], sp_active, qkv_input_is_sharded)
-            )
+            self.calls.append((positions.shape[0], hidden_states.shape[0], sp_active, qkv_input_is_sharded))
             return torch.zeros_like(hidden_states)
 
     attention = FusedAttention()
