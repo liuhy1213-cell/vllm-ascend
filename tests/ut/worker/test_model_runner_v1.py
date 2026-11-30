@@ -4289,6 +4289,7 @@ class TestC8MXFPVScaleCacheFill(unittest.TestCase):
 
     def _runner(self, layers):
         runner = NPUModelRunner.__new__(NPUModelRunner)
+        runner.ascend_config = SimpleNamespace()
         runner.kv_cache_config = SimpleNamespace(num_blocks=self.NUM_BLOCKS)
         runner.compilation_config = SimpleNamespace(static_forward_context=layers)
         runner.vllm_config = SimpleNamespace(
@@ -4316,7 +4317,8 @@ class TestC8MXFPVScaleCacheFill(unittest.TestCase):
     def test_every_c8_mxfp_layer_is_filled(self):
         layers = {f"layer.{i}": self._c8_layer() for i in range(3)}
         kv_caches = {name: self._c8_cache() for name in layers}
-        self._runner(layers)._fill_c8_mxfp_v_scale_caches(kv_caches)
+        runner = self._runner(layers)
+        runner._fill_c8_mxfp_v_scale_caches(kv_caches)
         for name, layer in layers.items():
             self.assertEqual(
                 kv_caches[name][3][0, :, :, 0, :, 0].reshape(-1).tolist(),
@@ -4406,7 +4408,7 @@ class TestC8MXFPVScaleCacheFill(unittest.TestCase):
         runner._kv_block_zeroer.zero_block_ids.assert_called_once_with([1])
 
     def test_v1_reshape_uses_flat_kernel_size_and_physical_page_padding(self):
-        runner = self._runner({})
+        runner = self._runner({"attn": self._c8_layer()})
         spec = mxfp_cache_spec(
             FullAttentionSpec(
                 block_size=1024,

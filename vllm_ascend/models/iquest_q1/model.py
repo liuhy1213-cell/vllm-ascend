@@ -82,6 +82,11 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.ops.linear_op import OProjMMAllReduceOp
+from vllm_ascend.ops.triton.iquest_qk_norm import strided_qk_norm
+
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, use_cann_megamoe
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -578,11 +583,8 @@ class IQuestQ1Attention(nn.Module):
             # next to the target's promoted SWA window. Allocation is full
             # either way; clearing the module attr only changes the spec view.
             self.attn.sliding_window = None
-            # All-layer C8 must not capture the draft: its checkpoint has no
-            # C8 V scale and its attention keeps the generic BF16 FIA path.
-            # Without --kv-cache-dtype-skip-layers the draft would inherit
-            # --kv-cache-dtype=mxfp8, so pin its cache to the model dtype
-            # before the KV-cache specs are built.
+        if is_mtp_layer:
+            # The draft keeps BF16 even when every target layer uses C8.
             self.attn.kv_cache_dtype = "auto"
             self.attn.kv_cache_torch_dtype = vllm_config.model_config.dtype
 
