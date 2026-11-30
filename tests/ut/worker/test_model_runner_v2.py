@@ -1627,6 +1627,7 @@ def test_copy_num_computed_tokens_to_cpu_records_event():
 
 def _c8_mxfp_runner(layers: dict, num_blocks: int = 2) -> NPUModelRunner:
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.ascend_config = SimpleNamespace()
     runner.kv_cache_config = SimpleNamespace(num_blocks=num_blocks)
     runner.compilation_config = SimpleNamespace(static_forward_context=layers)
     runner.vllm_config = SimpleNamespace(
@@ -1657,19 +1658,36 @@ def _c8_packet(ratio: int, k_dim: int = 64, v_dim: int = 64, num_pages: int = 2)
     return raw, views, layer, runner, pitch
 
 
-def test_fill_c8_mxfp_v_scale_caches_fills_and_registers():
+@pytest.mark.parametrize("output_scale", [False, True])
+def test_fill_c8_mxfp_v_scale_caches_fills_and_registers(output_scale):
     layer = _c8_mxfp_layer()
+    if output_scale:
+        layer._c8_v_cache_scale = torch.full_like(layer.v_cache_scale, 127)
+    expected_scale = getattr(layer, "_c8_v_cache_scale", layer.v_cache_scale)
     v_scale = torch.zeros(mxfp_v_scale_cache_shape(2, 128, 2, 64), dtype=torch.uint8)
     layer.kv_cache = (MagicMock(), MagicMock(), MagicMock(), v_scale)
     runner = _c8_mxfp_runner({"attn": layer})
 
     runner._fill_c8_mxfp_v_scale_caches()
 
-    assert runner._c8_mxfp_v_scale_caches == [(layer.v_cache_scale, v_scale, 1)]
-    assert torch.equal(v_scale[0, :, :, 0, :, 0].reshape(-1), layer.v_cache_scale)
+    assert runner._c8_mxfp_v_scale_caches == [(expected_scale, v_scale, 1)]
+    assert torch.equal(v_scale[0, :, :, 0, :, 0].reshape(-1), expected_scale)
     # Fill only prepares the entries; wrapper assembly happens later in
     # _init_kv_zero_meta.
     assert not hasattr(runner, "kv_block_zeroer")
+
+
+@pytest.mark.parametrize("same_scale", [False, True])
+def test_fill_c8_mxfp_v_scale_caches_deduplicates_equal_shared_views(same_scale):
+    first, second = _c8_mxfp_layer(), _c8_mxfp_layer()
+    if not same_scale:
+        second.v_cache_scale.add_(1)
+    cache = torch.zeros(mxfp_v_scale_cache_shape(2, 128, 2, 64), dtype=torch.uint8)
+    first.kv_cache = second.kv_cache = (MagicMock(), MagicMock(), MagicMock(), cache)
+    runner = _c8_mxfp_runner({"first": first, "second": second})
+    runner._fill_c8_mxfp_v_scale_caches()
+    assert len(runner._c8_mxfp_v_scale_caches) == (1 if same_scale else 2)
+    assert torch.equal(cache[0, :, :, 0, :, 0].reshape(-1), second.v_cache_scale)
 
 
 def test_fill_c8_mxfp_v_scale_caches_skips_non_c8_layers():

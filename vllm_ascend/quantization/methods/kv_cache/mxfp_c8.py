@@ -2,6 +2,8 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 
+from vllm_ascend.ascend_config import get_ascend_config
+
 from ..base import AscendAttentionScheme
 
 
@@ -69,13 +71,22 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
                 AscendC8MXFPAttentionBackendImpl,
             )
 
+            config = get_ascend_config()
+            rotation = getattr(config, "c8_qk_rotation", "none")
+            if rotation == "hadamard" and layer.head_size != 128:
+                raise ValueError("c8_qk_rotation=hadamard requires Q/K head dimension 128.")
             layer.attn_backend = AscendC8MXFPAttentionBackend
             layer.impl.__class__ = AscendC8MXFPAttentionBackendImpl
             # Changing __class__ does not invoke the new class's __init__, so
             # initialize the state the impl relies on here.
             layer.impl.enable_hamming_sparse = False
+            layer.impl.c8_qk_rotation = rotation
+            full_mx_scale_alg = getattr(config, "c8_full_mx_scale_alg", None)
+            layer.impl.full_mx_recipe = full_mx_scale_alg is not None and getattr(layer, "sliding_window", None) is None
+            layer.impl.mx_scale_alg = full_mx_scale_alg if layer.impl.full_mx_recipe else 0
+            if getattr(layer, "sliding_window", None) is not None:
+                layer.impl.mx_scale_alg = getattr(config, "c8_swa_mx_scale_alg", 0)
 
-        # The checkpoint supplies the static V-cache scale.
         hidden_size = layer.num_kv_heads * layer.head_size_v
         weight_param = torch.nn.Parameter(
             torch.full((hidden_size,), 127, dtype=torch.uint8),
@@ -86,6 +97,24 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
         weight_param.weight_loader = _quant_weight_loader
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(getattr(layer, "impl", None), "c8_qk_rotation", "none") == "hadamard":
+            import scipy.linalg  # type: ignore
+
+            sink_key = getattr(layer, "sink_key", None)
+            device = sink_key.device if sink_key is not None else layer.v_cache_scale.device
+            hadamard = torch.tensor(scipy.linalg.hadamard(128), dtype=torch.float32, device=device)
+            # Keep exact +/-1 in FP32 so summing 128 BF16 channels on Cube is
+            # rounding-free before multiplying by 0.08838834764831845, matching
+            # the Triton butterfly bit-for-bit while keeping a stable address.
+            if getattr(layer, "_c8_qk_hadamard", None) is None:
+                layer.register_buffer("_c8_qk_hadamard", hadamard, persistent=False)
+            layer.impl.qk_hadamard = layer._c8_qk_hadamard
+            if sink_key is not None:
+                # Keep the loaded parameter intact; derive its rotated basis
+                # once, after weight loading, before any graph capture.
+                layer.register_buffer(
+                    "_c8_rotated_sink_key", (sink_key.float() @ hadamard) * 0.08838834764831845, persistent=False
+                )
         vllm_config = get_current_vllm_config()
         target_dtype = vllm_config.model_config.dtype
         raw = layer.v_cache_scale.data
@@ -95,12 +124,27 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
         if bool((raw == 0).any()):
             raw[raw == 0] = 127
         exponent = raw.to(torch.float32) - 127
+        descale = torch.exp2(exponent)
         # Only the reciprocal is consumed (npu_quantize needs 1/scale); the
         # raw E8M0 bytes are broadcast into the V-scale cache as-is.
         layer.v_cache_scale_float_reciprocal = torch.nn.Parameter(
-            (1 / torch.exp2(exponent)).to(target_dtype),
+            (1 / descale).to(target_dtype),
             requires_grad=False,
         )
+        impl = getattr(layer, "impl", None)
+        if impl is not None and (
+            getattr(impl, "full_mx_recipe", False) or getattr(layer, "sliding_window", None) is not None
+        ):
+            # Restore static per-channel V scales at output and enable P448 so
+            # Full, SWA and BF16 draft pages keep neutral 127 scale bytes in
+            # the shared KV pool.
+            impl.qfa_v_output_scale = descale.reshape(layer.num_kv_heads, layer.head_size_v)
+            impl.qfa_p_scale = torch.tensor(
+                [torch.finfo(torch.float8_e4m3fn).max], dtype=torch.float32, device=raw.device
+            )
+            # Neutral scale bytes keep recycled packets compatible with
+            # shared Full/SWA/BF16-draft pages; retain the checkpoint parameter.
+            layer.register_buffer("_c8_v_cache_scale", torch.full_like(raw, 127), persistent=False)
 
     def apply(
         self,
