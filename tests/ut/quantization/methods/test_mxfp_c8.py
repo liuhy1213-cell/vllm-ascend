@@ -381,11 +381,87 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
         for kwargs, message in (
             ({"c8_swa_mx_scale_alg": 1}, "c8_swa_mx_scale_alg=1 requires"),
             ({"c8_full_mx_scale_alg": 1}, "c8_full_mx_scale_alg requires"),
+            ({"enable_c8_kv_center": True}, "enable_c8_kv_center requires"),
         ):
             with self.subTest(**kwargs):
                 config = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), **kwargs)
                 with self.assertRaisesRegex(ValueError, message):
                     config.derive_and_validate(SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto")))
+
+    def test_kv_center_loads_full_layer_slices_tp_and_skips_swa(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            center_dir = Path(tmpdir) / "kv_center"
+            center_dir.mkdir()
+            # Table layout: [2, total_kv_heads=2, head_dim=4], row 0 is mu.
+            mu_h0 = torch.tensor([1.0, 2.0, 3.0, 4.0])
+            mu_h1 = torch.tensor([5.0, 6.0, 7.0, 8.0])
+            table = torch.stack([torch.stack([mu_h0, mu_h1]), torch.zeros((2, 4))])
+            torch.save(table, center_dir / "3.pt")
+
+            cfg = SimpleNamespace(enable_c8_kv_center=True)
+            vllm_cfg = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16, model=tmpdir))
+
+            # SWA layer skips kv_center even when enabled.
+            swa_layer = self._make_layer(with_impl=True)
+            swa_layer.sliding_window = 4096
+            swa_method = AscendC8MXFPKVCacheAttentionMethod({}, "model.layers.2.self_attn.attn")
+            with (
+                patch("vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config", return_value=cfg),
+                patch(
+                    "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_current_vllm_config",
+                    return_value=vllm_cfg,
+                ),
+            ):
+                swa_method.create_weights(swa_layer)
+                self.assertFalse(swa_layer.impl.enable_c8_kv_center)
+                swa_method.process_weights_after_loading(swa_layer)
+                self.assertFalse(hasattr(swa_layer, "_c8_k_center"))
+
+            # Full layer (replicated GQA TP=4, rank 3 -> head 1) loads owner layer 3 table.
+            full_layer = self._make_layer(with_impl=True)
+            full_layer.num_kv_heads = 1
+            full_layer.sliding_window = None
+            full_layer.sink_key = torch.nn.Parameter(torch.full((1, 4), 10.0, dtype=torch.bfloat16))
+            full_method = AscendC8MXFPKVCacheAttentionMethod({}, "model.layers.7.self_attn.attn")
+            with (
+                patch("vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config", return_value=cfg),
+                patch(
+                    "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_current_vllm_config",
+                    return_value=vllm_cfg,
+                ),
+                patch(
+                    "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_tensor_model_parallel_rank", return_value=3
+                ),
+                patch(
+                    "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_tensor_model_parallel_world_size",
+                    return_value=4,
+                ),
+            ):
+                full_method.create_weights(full_layer)
+                full_layer.impl.kv_sharing_target_layer_name = "model.layers.3.self_attn.attn"
+                self.assertTrue(full_layer.impl.enable_c8_kv_center)
+                full_method.process_weights_after_loading(full_layer)
+
+            torch.testing.assert_close(full_layer._c8_k_center, mu_h1.unsqueeze(0).bfloat16())
+            torch.testing.assert_close(full_layer._c8_centered_sink_key, (10.0 - mu_h1).unsqueeze(0))
+
+            # Missing full-layer table raises RuntimeError.
+            missing_layer = self._make_layer(with_impl=True)
+            missing_layer.sliding_window = None
+            missing_method = AscendC8MXFPKVCacheAttentionMethod({}, "model.layers.9.self_attn.attn")
+            with (
+                patch("vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config", return_value=cfg),
+                patch(
+                    "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_current_vllm_config",
+                    return_value=vllm_cfg,
+                ),
+            ):
+                missing_method.create_weights(missing_layer)
+                with self.assertRaisesRegex(RuntimeError, r"\[kv_center\] layer 9"):
+                    missing_method.process_weights_after_loading(missing_layer)
 
 
 class TestQuantWeightLoader(TestBase):

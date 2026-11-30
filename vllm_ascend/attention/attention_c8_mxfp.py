@@ -518,12 +518,15 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     full_mx_recipe: bool = False
     qfa_p_scale: torch.Tensor | None = None
     c8_qk_rotation: str = "none"
+    enable_c8_kv_center: bool = False
     qk_hadamard: torch.Tensor | None = None
 
     def _qfa_sink_key(self, layer):
         sink_key = getattr(layer, "sink_key", None)
         if sink_key is not None and self.c8_qk_rotation == "hadamard":
             return layer._c8_rotated_sink_key
+        if sink_key is not None and self.enable_c8_kv_center:
+            return layer._c8_centered_sink_key
         return sink_key
 
     def _qfa_step_cache(self, attn_metadata: AscendMetadata) -> dict:
@@ -927,6 +930,13 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 "C8_MXFP attention requires a (k, v, k_scale, v_scale) KV cache "
                 f"tuple, got: {type(kv_cache)} with length "
                 f"{len(kv_cache) if kv_cache is not None else 0}."
+            )
+
+        if self.enable_c8_kv_center and key is not None and self.kv_sharing_target_layer_name is None:
+            num_actual_tokens = attn_metadata.num_actual_tokens
+            key = (
+                key[:num_actual_tokens].reshape(num_actual_tokens, self.num_kv_heads, self.head_size)
+                - layer._c8_k_center
             )
 
         if self.c8_qk_rotation == "hadamard":

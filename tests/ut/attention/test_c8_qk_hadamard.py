@@ -58,6 +58,11 @@ class ShapeTensor:
     def __mul__(self, scalar):
         return self
 
+    def __sub__(self, other):
+        if self._matmul_hook is not None:
+            return self._matmul_hook(self, other)
+        return ShapeTensor(self.shape, dtype=self.dtype)
+
     def to(self, dtype):
         self.dtype = dtype
         return self
@@ -183,6 +188,7 @@ class TestC8QKHadamard(unittest.TestCase):
                 cache_update = MagicMock()
                 impl = SimpleNamespace(
                     c8_qk_rotation=mode,
+                    enable_c8_kv_center=False,
                     qk_hadamard=hadamard,
                     mx_scale_alg=1,
                     num_heads=6,
@@ -284,8 +290,66 @@ class TestC8QKHadamard(unittest.TestCase):
         select = load_method(
             "vllm_ascend/attention/attention_c8_mxfp.py", "AscendC8MXFPAttentionBackendImpl", "_qfa_sink_key"
         )
-        self.assertIs(select(SimpleNamespace(c8_qk_rotation="none"), layer), original)
-        self.assertIs(select(SimpleNamespace(c8_qk_rotation="hadamard"), layer), layer._c8_rotated_sink_key)
+        self.assertIs(select(SimpleNamespace(c8_qk_rotation="none", enable_c8_kv_center=False), layer), original)
+        self.assertIs(
+            select(SimpleNamespace(c8_qk_rotation="hadamard", enable_c8_kv_center=False), layer),
+            layer._c8_rotated_sink_key,
+        )
+        centered = object()
+        layer._c8_centered_sink_key = centered
+        self.assertIs(select(SimpleNamespace(c8_qk_rotation="none", enable_c8_kv_center=True), layer), centered)
+
+    def test_kv_center_centers_owner_key_and_requires_mxfp8(self):
+        root = next(p for p in Path(__file__).resolve().parents if (p / "vllm_ascend").is_dir())
+        tree = ast.parse((root / "vllm_ascend/ascend_config.py").read_text(encoding="utf-8"))
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendConfig")
+        field = next(n for n in cls.body if isinstance(n, ast.AnnAssign) and n.target.id == "enable_c8_kv_center")
+        self.assertIs(ast.literal_eval(field.value), False)
+
+        mx_quant = MagicMock(side_effect=lambda x, **kwargs: (x, object()))
+        v_quant = MagicMock(side_effect=lambda x, *args: x)
+        forward = load_method(
+            "vllm_ascend/attention/attention_c8_mxfp.py",
+            "AscendC8MXFPAttentionBackendImpl",
+            "forward",
+            {
+                "os": SimpleNamespace(environ={}),
+                "record_attention_compute_start": lambda: None,
+                "torch": SimpleNamespace(float8_e4m3fn="fp8"),
+                "torch_npu": SimpleNamespace(npu_dynamic_mx_quant=mx_quant, npu_quantize=v_quant),
+            },
+        )
+        for sharing, expected_sub in ((None, 1), ("owner", 0)):
+            with self.subTest(sharing=sharing):
+                k_centered, output = ShapeTensor((7, 2, 128)), object()
+                sub_hook = MagicMock(return_value=k_centered)
+                query = ShapeTensor((10, 768))
+                key = ShapeTensor((10, 256), matmul_hook=sub_hook)
+                value = ShapeTensor((10, 2, 128))
+                k_center = object()
+                layer = SimpleNamespace(v_cache_scale_float_reciprocal=object(), _c8_k_center=k_center)
+                impl = SimpleNamespace(
+                    c8_qk_rotation="none",
+                    enable_c8_kv_center=True,
+                    qk_hadamard=None,
+                    mx_scale_alg=0,
+                    num_heads=6,
+                    num_kv_heads=2,
+                    head_size=128,
+                    kv_sharing_target_layer_name=sharing,
+                    vllm_config=SimpleNamespace(kv_transfer_config=None),
+                    _qfa_sink_key=lambda _layer: None,
+                    reshape_and_cache=MagicMock(),
+                    _forward_mxfp8_attention=MagicMock(return_value=output),
+                )
+                result = forward(
+                    impl, layer, query, key, value, (1, 2, 3, 4), SimpleNamespace(num_actual_tokens=7), output
+                )
+                self.assertIs(result, output)
+                self.assertEqual(sub_hook.call_count, expected_sub)
+                if expected_sub:
+                    self.assertEqual(sub_hook.call_args.args[0].shape, (7, 2, 128))
+                    self.assertIs(sub_hook.call_args.args[1], k_center)
 
 
 if __name__ == "__main__":
