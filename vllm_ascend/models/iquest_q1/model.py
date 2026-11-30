@@ -172,17 +172,13 @@ def get_layer_sliding_window_size(
         return None
 
     num_first_layers = len(first_layers_types)
-    num_hybrid_block_layers = (
-        len(hybrid_layers_types_block) * num_hybrid_layers_types_block
-    )
+    num_hybrid_block_layers = len(hybrid_layers_types_block) * num_hybrid_layers_types_block
 
     if layer_idx < num_first_layers:
         current_layer_type = first_layers_types[layer_idx]
     elif layer_idx < num_first_layers + num_hybrid_block_layers:
         effective_layer_idx = layer_idx - num_first_layers
-        current_layer_type = hybrid_layers_types_block[
-            effective_layer_idx % len(hybrid_layers_types_block)
-        ]
+        current_layer_type = hybrid_layers_types_block[effective_layer_idx % len(hybrid_layers_types_block)]
     else:
         effective_layer_idx = layer_idx - num_first_layers - num_hybrid_block_layers
         current_layer_type = last_layers_types[effective_layer_idx]
@@ -224,9 +220,7 @@ class IQuestQ1RMSNorm(nn.Module):
         # feed fp32/non-contiguous tensors at replay, which then trips the
         # aclnn dtype check. Both calls are no-ops when already satisfied.
         hidden_states = hidden_states.to(self.weight.dtype).contiguous()
-        return torch_npu.npu_rms_norm(
-            hidden_states, self.weight, self.variance_epsilon
-        )[0]
+        return torch_npu.npu_rms_norm(hidden_states, self.weight, self.variance_epsilon)[0]
 
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
@@ -285,9 +279,7 @@ class IQuestQ1MoEBlock(nn.Module):
         hidden_states = hidden_states.view(-1, hidden_dim)
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states, router_logits=router_logits
-        )
+        final_hidden_states = self.experts(hidden_states=hidden_states, router_logits=router_logits)
         return final_hidden_states.view(orig_shape)
 
 
@@ -318,9 +310,7 @@ class IQuestQ1DenseMLP(nn.Module):
             prefix=f"{prefix}.down_proj",
         )
         if hidden_act != "silu":
-            raise ValueError(
-                f"Unsupported activation: {hidden_act}. Only silu is supported."
-            )
+            raise ValueError(f"Unsupported activation: {hidden_act}. Only silu is supported.")
         self.act_fn = SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -353,9 +343,7 @@ def _can_use_split_qkv_rmsnorm_rope(
     if not getattr(rotary_emb, "is_neox_style", False):
         return False
     cache = getattr(rotary_emb, "cos_sin_cache", None)
-    if cache is None or cache.dim() != 2 or cache.shape[-1] != rotary_emb.rotary_dim:
-        return False
-    return True
+    return cache is not None and cache.dim() == 2 and cache.shape[-1] == rotary_emb.rotary_dim
 
 
 class IQuestQ1Attention(nn.Module):
@@ -463,9 +451,7 @@ class IQuestQ1Attention(nn.Module):
             if (reason := OProjMMAllReduceOp.unsupported_reason(self.o_proj)) is None:
                 self.o_proj.custom_op = OProjMMAllReduceOp(self.o_proj)
             else:
-                logger.warning(
-                    "iquest o_proj fused MM+AllReduce disabled for %s: %s", prefix, reason
-                )
+                logger.warning("iquest o_proj fused MM+AllReduce disabled for %s: %s", prefix, reason)
 
         self.rotary_dim = getattr(config, "rotary_dim", None)
         rope_parameters = dict(getattr(config, "rope_parameters", None) or {})
@@ -547,10 +533,10 @@ class IQuestQ1Attention(nn.Module):
         # QKV buffer instead of materializing contiguous head views for
         # npu_rms_norm. Needs a power-of-two head_dim for tl.arange; the
         # cross-KV path has no k_norm and stays on the reference route.
-        self.use_triton_qk_norm = bool(
-            get_ascend_config().enable_iquest_triton_qk_norm
-        ) and self.k_norm is not None and (
-            self.head_dim & (self.head_dim - 1) == 0 and self.head_dim >= 16
+        self.use_triton_qk_norm = (
+            bool(get_ascend_config().enable_iquest_triton_qk_norm)
+            and self.k_norm is not None
+            and (self.head_dim & (self.head_dim - 1) == 0 and self.head_dim >= 16)
         )
         # [L5 perf] Optional fused split+RMSNorm+RoPE (additional_config
         # "enable_iquest_split_qkv_rmsnorm_rope"): a single kernel replaces the
@@ -568,9 +554,7 @@ class IQuestQ1Attention(nn.Module):
         if self.enable_sink_attention:
             from .attention import IQuestQ1AscendAttention
 
-            self.sink_k = nn.Parameter(
-                torch.zeros(self.num_kv_heads, self.head_dim), requires_grad=False
-            )
+            self.sink_k = nn.Parameter(torch.zeros(self.num_kv_heads, self.head_dim), requires_grad=False)
             set_weight_attrs(self.sink_k, {"weight_loader": self.sinks_k_weight_loader})
             attn_cls = IQuestQ1AscendAttention
             sink_args["sink_key"] = self.sink_k
@@ -599,11 +583,8 @@ class IQuestQ1Attention(nn.Module):
             # next to the target's promoted SWA window. Allocation is full
             # either way; clearing the module attr only changes the spec view.
             self.attn.sliding_window = None
-            # All-layer C8 must not capture the draft: its checkpoint has no
-            # C8 V scale and its attention keeps the generic BF16 FIA path.
-            # Without --kv-cache-dtype-skip-layers the draft would inherit
-            # --kv-cache-dtype=mxfp8, so pin its cache to the model dtype
-            # before the KV-cache specs are built.
+        if is_mtp_layer:
+            # The draft keeps BF16 even when every target layer uses C8.
             self.attn.kv_cache_dtype = "auto"
             self.attn.kv_cache_torch_dtype = vllm_config.model_config.dtype
 
@@ -708,16 +689,10 @@ class IQuestQ1Attention(nn.Module):
             q_by_head = self.q_norm(q_by_head)
             q = q_by_head.view(q.shape)
 
-        if (
-            not self.cross_kv_cache
-            and not self.use_triton_qk_norm
-            and not self.use_split_qkv_rmsnorm_rope
-        ):
+        if not self.cross_kv_cache and not self.use_triton_qk_norm and not self.use_split_qkv_rmsnorm_rope:
             # Reference path: k is still the raw projection slice here.
             # Both fused paths above already returned a normalized k.
-            k_by_head = k.view(
-                *k.shape[:-1], k.shape[-1] // self.head_dim, self.head_dim
-            )
+            k_by_head = k.view(*k.shape[:-1], k.shape[-1] // self.head_dim, self.head_dim)
             assert self.k_norm is not None
             k_by_head = self.k_norm(k_by_head)
             k = k_by_head.view(k.shape)
@@ -943,19 +918,11 @@ class IQuestQ1DecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
             )
 
-        self.attention_norm = IQuestQ1RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
-        self.attn_out_norm = IQuestQ1RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
-        self.feed_forward_norm = IQuestQ1RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
+        self.attention_norm = IQuestQ1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.attn_out_norm = IQuestQ1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.feed_forward_norm = IQuestQ1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         if self.use_sandwich_norm:
-            self.ffn_out_norm = IQuestQ1RMSNorm(
-                config.hidden_size, eps=config.rms_norm_eps
-            )
+            self.ffn_out_norm = IQuestQ1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         if self.layer_idx == 0:
             self.attn_out_scale = getattr(config, "first_layer_attn_out_scale", 1.0)
@@ -1077,9 +1044,7 @@ class IQuestQ1Model(nn.Module):
 
         self.vocab_size = config.vocab_size
         self.config = config
-        if get_pp_group().is_first_rank or (
-            config.tie_word_embeddings and get_pp_group().is_last_rank
-        ):
+        if get_pp_group().is_first_rank or (config.tie_word_embeddings and get_pp_group().is_last_rank):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -1102,15 +1067,11 @@ class IQuestQ1Model(nn.Module):
 
         self.use_oe_embedding = getattr(config, "use_over_encoding", False)
         if self.use_oe_embedding:
-            raise NotImplementedError(
-                "IQuestQ1 over-encoding embeddings are not supported"
-            )
+            raise NotImplementedError("IQuestQ1 over-encoding embeddings are not supported")
         self.enable_sink_attention = getattr(config, "enable_sink_attention", False)
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
 
-    def embed_input_ids(
-        self, input_ids: torch.Tensor, oe_input_ids: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    def embed_input_ids(self, input_ids: torch.Tensor, oe_input_ids: torch.Tensor | None = None) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
     def forward(
@@ -1126,9 +1087,7 @@ class IQuestQ1Model(nn.Module):
                 hidden_states = inputs_embeds
             else:
                 assert input_ids is not None
-                hidden_states = self.embed_input_ids(
-                    input_ids, oe_input_ids=oe_input_ids
-                )
+                hidden_states = self.embed_input_ids(input_ids, oe_input_ids=oe_input_ids)
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
@@ -1263,23 +1222,16 @@ class IQuestQ1Model(nn.Module):
                     # (the fp8 weight plus its E8M0 group scale share the
                     # same [experts, ...] layout), while bf16 checkpoints
                     # store them as experts.fc / experts.proj.
-                    if (
-                        "experts.fc" in name
-                        or "experts.routed_experts.w13_weight" in name
-                    ):
+                    if "experts.fc" in name or "experts.routed_experts.w13_weight" in name:
                         # Shape: [experts, 2 * intermediate_size, hidden_size].
-                        name = name.replace(
-                            "experts.fc", "experts.routed_experts.w13_weight"
-                        )
+                        name = name.replace("experts.fc", "experts.routed_experts.w13_weight")
                         param = params_dict[name]
                         weight_loader = param.weight_loader
                         for expert_id in range(self.config.num_experts):
                             # w1 shard
                             weight_loader(
                                 param,
-                                loaded_weight[expert_id][
-                                    : self.config.intermediate_size
-                                ],
+                                loaded_weight[expert_id][: self.config.intermediate_size],
                                 name,
                                 shard_id="w1",
                                 expert_id=expert_id,
@@ -1287,9 +1239,7 @@ class IQuestQ1Model(nn.Module):
                             # w3 shard
                             weight_loader(
                                 param,
-                                loaded_weight[expert_id][
-                                    self.config.intermediate_size :
-                                ],
+                                loaded_weight[expert_id][self.config.intermediate_size :],
                                 name,
                                 shard_id="w3",
                                 expert_id=expert_id,
@@ -1301,14 +1251,9 @@ class IQuestQ1Model(nn.Module):
                         logger.warning_once("over encoding feature is disabled")
                         continue
 
-                    if (
-                        "experts.proj" in name
-                        or "experts.routed_experts.w2_weight" in name
-                    ):
+                    if "experts.proj" in name or "experts.routed_experts.w2_weight" in name:
                         # Shape: [experts, hidden_size, intermediate_size].
-                        name = name.replace(
-                            "experts.proj", "experts.routed_experts.w2_weight"
-                        )
+                        name = name.replace("experts.proj", "experts.routed_experts.w2_weight")
                         param = params_dict[name]
                         weight_loader = param.weight_loader
                         for expert_id in range(self.config.num_experts):
@@ -1330,9 +1275,7 @@ class IQuestQ1Model(nn.Module):
                         continue
                     # Remapping the name of FP8 kv-scale.
                     if name.endswith("kv_scale"):
-                        remapped_kv_scale_name = name.replace(
-                            ".kv_scale", ".attn.kv_scale"
-                        )
+                        remapped_kv_scale_name = name.replace(".kv_scale", ".attn.kv_scale")
                         if remapped_kv_scale_name not in params_dict:
                             logger.warning_once(
                                 "Found kv scale in the checkpoint (e.g. %s), but not found the expected name in the model (e.g. %s). kv-scale is not loaded.",  # noqa: E501
@@ -1365,15 +1308,13 @@ class IQuestQ1Model(nn.Module):
                         )
                     ):
                         logger.warning_once(
-                            "Skipping ModelSlim KV-recipe tensor %s: it has no "
-                            "consumer without KV cache quantization.", name
+                            "Skipping ModelSlim KV-recipe tensor %s: it has no consumer without KV cache quantization.",
+                            name,
                         )
                         continue
 
                     param = params_dict[name]
-                    weight_loader = getattr(
-                        param, "weight_loader", default_weight_loader
-                    )
+                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
                     weight_loader(param, loaded_weight)
             loaded_params.add(name)
         return loaded_params
@@ -1408,9 +1349,7 @@ class IQuestQ1ForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
         super().__init__()
         speculative_config = vllm_config.speculative_config
         if speculative_config is not None and speculative_config.method == "mtp":
-            raise ValueError(
-                "IQuestQ1 requires method='eagle' with a standalone recursive draft"
-            )
+            raise ValueError("IQuestQ1 requires method='eagle' with a standalone recursive draft")
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.config = config
@@ -1432,17 +1371,11 @@ class IQuestQ1ForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
                 )
         else:
             self.lm_head = PPMissingLayer()
-        self.logits_processor = LogitsProcessor(
-            config.vocab_size, scale=getattr(config, "logit_scale", 1.0)
-        )
+        self.logits_processor = LogitsProcessor(config.vocab_size, scale=getattr(config, "logit_scale", 1.0))
         self.logits_processor.head_dtype = (
-            torch.float32
-            if config.enable_lm_head_fp32
-            else vllm_config.model_config.dtype
+            torch.float32 if config.enable_lm_head_fp32 else vllm_config.model_config.dtype
         )
-        self.make_empty_intermediate_tensors = (
-            self.model.make_empty_intermediate_tensors
-        )
+        self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)

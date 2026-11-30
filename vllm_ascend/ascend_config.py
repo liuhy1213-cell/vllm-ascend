@@ -580,12 +580,22 @@ class AscendConfig:
     # FULL graphs wait on descriptor-specific external events at consumers.
     # Default to overlap on A5 only; explicit settings override this policy.
     multistream_engram_overlap: bool = dataclasses.field(
-        default_factory=lambda: get_current_hardware_profile().device_adaptor_family
-        == DeviceAdaptorFamily.FP8_OPTIMIZED
+        default_factory=lambda: (
+            get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
+        )
     )
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
+    # Select Full's group32 recipe with output-side V restoration and P448.
+    # None keeps legacy Full recipes.
+    c8_full_mx_scale_alg: Literal[0, 1] | None = None
+    # SWA Q/K MX scales, independent of Full's sink/P/V recipe.
+    c8_swa_mx_scale_alg: Literal[0, 1] = 0
+    # Fixed orthogonal post-RoPE rotation before C8 Q/K quantization; V is unchanged.
+    c8_qk_rotation: Literal["none", "hadamard"] = "none"
+    # Subtract calibrated <model>/kv_center/<layer>.pt offsets on Full C8 layers.
+    enable_c8_kv_center: bool = False
     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
     enable_dsa_cp: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
@@ -713,6 +723,18 @@ class AscendConfig:
     # the max_num_batched_tokens that sequence-parallel writeback corrected).
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         vc = vllm_config
+        if self.c8_qk_rotation == "hadamard":
+            # Keep torch lazy during platform discovery.
+            import torch
+
+            if vc.cache_config.cache_dtype != "mxfp8" or vc.model_config.dtype != torch.bfloat16:
+                raise ValueError("c8_qk_rotation=hadamard requires C8 mxfp8 and bfloat16.")
+        if self.c8_full_mx_scale_alg is not None and vc.cache_config.cache_dtype != "mxfp8":
+            raise ValueError("c8_full_mx_scale_alg requires mxfp8.")
+        if self.c8_swa_mx_scale_alg == 1 and vc.cache_config.cache_dtype != "mxfp8":
+            raise ValueError("c8_swa_mx_scale_alg=1 requires C8 mxfp8.")
+        if self.enable_c8_kv_center and vc.cache_config.cache_dtype != "mxfp8":
+            raise ValueError("enable_c8_kv_center requires C8 mxfp8.")
         engram_config = getattr(vc, "engram_config", None)
         if (
             engram_config is not None

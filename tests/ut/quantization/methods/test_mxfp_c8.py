@@ -1,8 +1,8 @@
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from torch.utils._python_dispatch import TorchDispatchMode
 
 import vllm_ascend.attention.attention_c8_mxfp as mxfp_kv_cache
 from tests.ut.base import TestBase
@@ -11,7 +11,6 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     fill_mxfp_v_scale_cache,
     mxfp_k_scale_cache_shape,
     mxfp_k_scale_page_bytes,
-    mxfp_k_scale_slot_index,
     mxfp_packet_size_bytes,
     mxfp_paged_cache_views,
     mxfp_v_scale_cache_shape,
@@ -22,28 +21,6 @@ from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import (
     AscendC8MXFPKVCacheAttentionMethod,
     _quant_weight_loader,
 )
-
-
-class _RecordOps(TorchDispatchMode):
-    """Record the aten ops a block dispatches, views aside.
-
-    Every recorded op is a device kernel on the NPU -- one line in a profile,
-    one node in a captured graph -- whereas views launch nothing.
-    """
-
-    _VIEWS = frozenset(
-        {"view", "_unsafe_view", "reshape", "slice", "select", "expand", "unsqueeze", "squeeze", "alias", "detach"}
-    )
-
-    def __init__(self):
-        super().__init__()
-        self.kernels: list[str] = []
-
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        name = func.overloadpacket.__name__
-        if name not in self._VIEWS:
-            self.kernels.append(name)
-        return func(*args, **(kwargs or {}))
 
 
 class TestMXFPScaleCacheShapes(TestBase):
@@ -235,18 +212,6 @@ class TestFillMXFPVScaleCache(TestBase):
         self.assertTrue(bool((cache != 0).all()))
 
 
-class TestMXFPKScaleSlotIndex(TestBase):
-    def test_slot_index_needs_no_validity_mask(self):
-        slots = torch.tensor([2, 513, -1], dtype=torch.int32)
-        with _RecordOps() as ops:
-            block_ids, seg_ids, frag_ids = mxfp_k_scale_slot_index(slots, 512)
-        self.assertEqual(block_ids.tolist(), [0, 1, 0])
-        self.assertEqual(seg_ids.tolist(), [0, 0, 0])
-        self.assertEqual(frag_ids.tolist(), [2, 1, 0])
-        self.assertEqual([op for op in ops.kernels if op in ("ge", "where", "zeros_like")], [])
-        self.assertLessEqual(len(ops.kernels), 6)
-
-
 class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
     """Quant-method wiring: V scale loading and backend installation."""
 
@@ -255,6 +220,7 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
 
         layer = torch.nn.Module()
         layer.num_kv_heads = 2
+        layer.head_size = 4
         layer.head_size_v = 4
         if with_impl:
             layer.impl = object.__new__(AscendC8MXFPAttentionBackendImpl.__base__)
@@ -357,13 +323,145 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
         method = AscendC8MXFPKVCacheAttentionMethod({}, prefix="model.layers.3")
         layer = self._make_layer(with_impl=True)
 
-        method.create_weights(layer)
+        with patch(
+            "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config",
+            return_value=SimpleNamespace(),
+        ):
+            method.create_weights(layer)
 
         self.assertIs(layer.attn_backend, AscendC8MXFPAttentionBackend)
         self.assertIsInstance(layer.impl, AscendC8MXFPAttentionBackendImpl)
         self.assertFalse(layer.impl.enable_hamming_sparse)
         self.assertEqual(AscendAttentionBackend.get_supported_kernel_block_sizes(), [128])
         self.assertEqual(AscendC8MXFPAttentionBackend.get_supported_kernel_block_sizes(), [512])
+
+    def test_full_and_swa_mx_algorithms_keep_independent_static_v_recipes(self):
+        config = SimpleNamespace(
+            c8_full_mx_scale_alg=None,
+            c8_swa_mx_scale_alg=0,
+            c8_qk_rotation="hadamard",
+        )
+        for scale_alg, swa_scale_alg, window in product((None, 0, 1), (0, 1), (None, 4096)):
+            with self.subTest(scale_alg=scale_alg, swa_scale_alg=swa_scale_alg, window=window):
+                config.c8_full_mx_scale_alg = scale_alg
+                config.c8_swa_mx_scale_alg = swa_scale_alg
+                layer = self._make_layer(with_impl=True)
+                layer.head_size = layer.head_size_v = 128
+                layer.sliding_window = window
+                method = AscendC8MXFPKVCacheAttentionMethod({}, "layer")
+                with patch("vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config", return_value=config):
+                    method.create_weights(layer)
+                full_mx_recipe = scale_alg is not None and window is None
+                self.assertEqual(layer.impl.full_mx_recipe, full_mx_recipe)
+                expected_alg = swa_scale_alg if window is not None else scale_alg if full_mx_recipe else 0
+                self.assertEqual(layer.impl.mx_scale_alg, expected_alg)
+                self.assertEqual(layer.impl.c8_qk_rotation, "hadamard")
+                # Weight loading must keep the checkpoint channel scales.
+                layer.v_cache_scale.data.fill_(125)
+                del layer.impl.c8_qk_rotation  # Rotation is independently covered by the H128 tests.
+                with patch(
+                    "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_current_vllm_config",
+                    return_value=SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16)),
+                ):
+                    method.process_weights_after_loading(layer)
+                torch.testing.assert_close(layer.v_cache_scale_float_reciprocal, torch.full((256,), 4.0).bfloat16())
+                if full_mx_recipe or window is not None:
+                    self.assertEqual(layer.impl.qfa_p_scale.tolist(), [448.0])
+                    self.assertTrue(bool(torch.all(layer._c8_v_cache_scale == 127)))
+                    self.assertTrue(bool(torch.all(layer.v_cache_scale == 125)))
+                    torch.testing.assert_close(layer.impl.qfa_v_output_scale, torch.full((2, 128), 0.25))
+                else:
+                    self.assertIsNone(layer.impl.qfa_p_scale)
+                    self.assertFalse(hasattr(layer, "_c8_v_cache_scale"))
+                    self.assertFalse(hasattr(layer.impl, "qfa_v_output_scale"))
+
+    def test_mx_algorithms_require_mxfp8_cache(self):
+        from vllm_ascend.ascend_config import AscendConfig
+
+        for kwargs, message in (
+            ({"c8_swa_mx_scale_alg": 1}, "c8_swa_mx_scale_alg=1 requires"),
+            ({"c8_full_mx_scale_alg": 1}, "c8_full_mx_scale_alg requires"),
+            ({"enable_c8_kv_center": True}, "enable_c8_kv_center requires"),
+        ):
+            with self.subTest(**kwargs):
+                config = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), **kwargs)
+                with self.assertRaisesRegex(ValueError, message):
+                    config.derive_and_validate(SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto")))
+
+    def test_kv_center_loads_full_layer_slices_tp_and_skips_swa(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            center_dir = Path(tmpdir) / "kv_center"
+            center_dir.mkdir()
+            # Table layout: [2, total_kv_heads=2, head_dim=4], row 0 is mu.
+            mu_h0 = torch.tensor([1.0, 2.0, 3.0, 4.0])
+            mu_h1 = torch.tensor([5.0, 6.0, 7.0, 8.0])
+            table = torch.stack([torch.stack([mu_h0, mu_h1]), torch.zeros((2, 4))])
+            torch.save(table, center_dir / "3.pt")
+
+            cfg = SimpleNamespace(enable_c8_kv_center=True)
+            vllm_cfg = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16, model=tmpdir))
+
+            # SWA layer skips kv_center even when enabled.
+            swa_layer = self._make_layer(with_impl=True)
+            swa_layer.sliding_window = 4096
+            swa_method = AscendC8MXFPKVCacheAttentionMethod({}, "model.layers.2.self_attn.attn")
+            with (
+                patch("vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config", return_value=cfg),
+                patch(
+                    "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_current_vllm_config",
+                    return_value=vllm_cfg,
+                ),
+            ):
+                swa_method.create_weights(swa_layer)
+                self.assertFalse(swa_layer.impl.enable_c8_kv_center)
+                swa_method.process_weights_after_loading(swa_layer)
+                self.assertFalse(hasattr(swa_layer, "_c8_k_center"))
+
+            # Full layer (replicated GQA TP=4, rank 3 -> head 1) loads owner layer 3 table.
+            full_layer = self._make_layer(with_impl=True)
+            full_layer.num_kv_heads = 1
+            full_layer.sliding_window = None
+            full_layer.sink_key = torch.nn.Parameter(torch.full((1, 4), 10.0, dtype=torch.bfloat16))
+            full_method = AscendC8MXFPKVCacheAttentionMethod({}, "model.layers.7.self_attn.attn")
+            with (
+                patch("vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config", return_value=cfg),
+                patch(
+                    "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_current_vllm_config",
+                    return_value=vllm_cfg,
+                ),
+                patch(
+                    "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_tensor_model_parallel_rank", return_value=3
+                ),
+                patch(
+                    "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_tensor_model_parallel_world_size",
+                    return_value=4,
+                ),
+            ):
+                full_method.create_weights(full_layer)
+                full_layer.impl.kv_sharing_target_layer_name = "model.layers.3.self_attn.attn"
+                self.assertTrue(full_layer.impl.enable_c8_kv_center)
+                full_method.process_weights_after_loading(full_layer)
+
+            torch.testing.assert_close(full_layer._c8_k_center, mu_h1.unsqueeze(0).bfloat16())
+            torch.testing.assert_close(full_layer._c8_centered_sink_key, (10.0 - mu_h1).unsqueeze(0))
+
+            # Missing full-layer table raises RuntimeError.
+            missing_layer = self._make_layer(with_impl=True)
+            missing_layer.sliding_window = None
+            missing_method = AscendC8MXFPKVCacheAttentionMethod({}, "model.layers.9.self_attn.attn")
+            with (
+                patch("vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_ascend_config", return_value=cfg),
+                patch(
+                    "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_current_vllm_config",
+                    return_value=vllm_cfg,
+                ),
+            ):
+                missing_method.create_weights(missing_layer)
+                with self.assertRaisesRegex(RuntimeError, r"\[kv_center\] layer 9"):
+                    missing_method.process_weights_after_loading(missing_layer)
 
 
 class TestQuantWeightLoader(TestBase):

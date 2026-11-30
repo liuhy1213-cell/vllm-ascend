@@ -60,6 +60,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
+    AscendC8MXFPAttentionBackendImpl,
     is_mxfp_cache_spec,
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
@@ -465,6 +466,7 @@ def build_attn_metadata(
         positions = torch.zeros(num_input_tokens, dtype=torch.int64, device=query_start_loc_gpu.device)
 
     attn_metadata: dict[str, Any] = {}
+    qfa_shared_metadata_cache: dict = {}
     # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[str, Any] = {}
@@ -541,6 +543,7 @@ def build_attn_metadata(
             req_topk_buffer_active=req_topk_buffer_active,
             copy_sfa_draft_index=copy_sfa_draft_index,
             copy_sfa_restore_tails=copy_sfa_restore_tails,
+            qfa_shared_metadata_cache=qfa_shared_metadata_cache,
             dcp_local_seq_lens=dcp_local_seq_lens,
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             **common_attn_metadata_extra_kwargs,
@@ -980,19 +983,25 @@ def _uses_single_raw_mla_cache(
 
 
 def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable[KVCacheSpec]) -> bool:
-    """Keep Gemma 4's budget and the V2 runner on the same dense layout.
+    """Keep full/sliding planner budgets and V2 physical allocation aligned.
 
     Equal physical pages let full and sliding-window groups overlay the same
     pool even when their head dimensions and tokens per block differ. Keep
-    specialized/quantized caches and distributed transfer on their existing
-    allocation paths. Limit this regression fix to Gemma 4 so other models
-    retain their existing allocation behavior.
+    Gemma 4 uses dense K/V planes. C8 QFA uses whole-page packets,
+    including the BF16 draft, so a physical block has the same byte range
+    in every group. MX cache scales must be neutral: the existing zeroer
+    restores them without a group ID. Full restores its static V channels
+    after QFA; its MX variant therefore also stores neutral scale bytes.
     """
     model_config = getattr(vllm_config, "model_config", None)
     text_config = getattr(model_config, "hf_text_config", None)
-    if getattr(text_config, "model_type", None) != "gemma4_text":
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    c8_packets = getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) == "mxfp8" and (
+        additional.get("c8_full_mx_scale_alg") in (0, 1)
+    )
+    if not c8_packets and getattr(text_config, "model_type", None) != "gemma4_text":
         return False
-    if vllm_config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
+    if not c8_packets and vllm_config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
         return False
     specs = tuple(specs)
     if {type(spec) for spec in specs} != {FullAttentionSpec, SlidingWindowSpec}:
@@ -1005,6 +1014,26 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     if not (layout.is_layer_compact and layout.is_block_compact):
         return False
+    if c8_packets:
+        if len({spec.page_size_bytes for spec in specs}) != 1 or not all(
+            spec.dtype in (torch.float8_e4m3fn, torch.bfloat16)
+            and spec.head_size == spec.head_size_v
+            and spec.tokens_per_state == 1
+            and spec.num_head_slots is None
+            and (is_mxfp_cache_spec(spec) or spec.state_content_bytes is None)
+            for spec in specs
+        ):
+            return False
+        context = vllm_config.compilation_config.static_forward_context
+        mx_layers = [
+            layer
+            for layer in context.values()
+            if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl)
+        ]
+        # Startup only, after checkpoint loading; never queried in a graph.
+        return bool(mx_layers) and all(
+            torch.all(getattr(layer, "_c8_v_cache_scale", layer.v_cache_scale) == 127).item() for layer in mx_layers
+        )
     return len({spec.page_size_bytes for spec in specs}) == 1 and all(
         spec.dtype in (torch.float16, torch.bfloat16)
         and spec.kv_quant_mode == KVQuantMode.NONE
@@ -1020,7 +1049,7 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
 def allocate_shared_attention_kv_cache(
     kv_cache_config: KVCacheConfig,
     allocate: Callable[[int], torch.Tensor],
-) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+) -> dict[str, torch.Tensor | tuple[torch.Tensor, torch.Tensor]]:
     """Materialize overlay descriptors as contiguous K/V views of one pool.
 
     Groups share block IDs from one scheduler pool, so the same ID cannot be
@@ -1055,6 +1084,11 @@ def allocate_shared_attention_kv_cache(
                 raise ValueError(f"Invalid shared attention KV cache descriptor for {name}.")
             regions[name] = (start, layer_size)
     backing = allocate(backing_size)
+    if any(is_mxfp_cache_spec(spec) for spec in specs.values()):
+        # All formats, including the BF16 draft, must stay inside the same
+        # physical page. Splitting the pool into global K/V halves would
+        # alias a QFA packet belonging to another live block ID.
+        return {name: backing[start : start + layer_size] for name, (start, layer_size) in regions.items()}
     return {
         name: (
             backing[start : start + layer_size // 2],
@@ -1380,6 +1414,11 @@ def _allocate_kv_cache(
             k_size = kv_cache_tensor_size
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(k_size, alignment, device)
+        elif is_mxfp_cache_spec(example_spec):
+            # Full and SWA QFA caches both store K/V and scales in one packet.
+            for layer_name in shared_names:
+                layer_size = kv_cache_config.num_blocks * layer_kv_cache_spec[layer_name].page_size_bytes
+                kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
         elif type(example_spec) is FullAttentionSpec and not enable_sfa(vllm_config):
             for layer_name in shared_names:
                 layer_spec = layer_kv_cache_spec[layer_name]
@@ -1590,7 +1629,11 @@ def _reshape_kv_cache_v2(
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("C8_MXFP requires one combined raw allocation per layer.")
-                kv_caches[layer_name] = mxfp_cache_views_for_spec(raw_cache, kv_cache_spec, kernel_block_size)
+                kv_caches[layer_name] = mxfp_cache_views_for_spec(
+                    raw_cache,
+                    kv_cache_spec,
+                    kernel_block_size,
+                )
                 continue
 
             if layer_name in layer_tuple_strides:

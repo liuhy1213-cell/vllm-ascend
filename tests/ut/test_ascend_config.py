@@ -115,6 +115,16 @@ class TestRlConfig(TestBase):
 
 
 class TestAscendConfig(TestBase):
+    def test_c8_qkv_quant_modes_are_not_configurable(self):
+        kwargs = {"sparse_kv_offload_config": SimpleNamespace(enabled=False)}
+        for key, value in (
+            ("c8_q_quant_mode", "per_token_group"),
+            ("c8_k_quant_mode", "per_token_group"),
+            ("c8_v_quant_mode", "per_channel"),
+        ):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                AscendConfig(**kwargs, **{key: value})
+
     @staticmethod
     def _clean_up_ascend_config(func):
         def wrapper(*args, **kwargs):
