@@ -594,6 +594,8 @@ class AscendConfig:
     c8_swa_mx_scale_alg: Literal[0, 1] = 0
     # Fixed orthogonal post-RoPE rotation before C8 Q/K quantization; V is unchanged.
     c8_qk_rotation: Literal["none", "hadamard"] = "none"
+    # Subtract calibrated <model>/kv_center/<layer>.pt offsets on Full C8 layers.
+    enable_kv_center: bool = False
     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
     enable_dsa_cp: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
@@ -731,6 +733,8 @@ class AscendConfig:
             raise ValueError("c8_full_mx_scale_alg requires mxfp8.")
         if self.c8_swa_mx_scale_alg == 1 and vc.cache_config.cache_dtype != "mxfp8":
             raise ValueError("c8_swa_mx_scale_alg=1 requires C8 mxfp8.")
+        if self.enable_kv_center and vc.cache_config.cache_dtype != "mxfp8":
+            raise ValueError("enable_kv_center requires C8 mxfp8.")
         engram_config = getattr(vc, "engram_config", None)
         if (
             engram_config is not None
