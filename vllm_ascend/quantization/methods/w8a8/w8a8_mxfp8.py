@@ -877,6 +877,7 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
 
 
 _AGMM_EAGER_CTX_DONE = False
+_AGMM_EAGER_WARNED = False
 
 
 def _maybe_eager_init_qkv_agmm_ctx(layer) -> None:
@@ -899,20 +900,30 @@ def _maybe_eager_init_qkv_agmm_ctx(layer) -> None:
     context behind, which every later call would silently reuse. The outcome
     is therefore exchanged across the TP group and, if any rank failed, the
     fused entry is disabled for the whole group so all ranks take the
-    gather+QMM path together.
+    gather+QMM path together. If the exchange itself fails, loading is
+    aborted: without it the per-rank entry state cannot be kept uniform.
     """
-    global _AGMM_EAGER_CTX_DONE
+    global _AGMM_EAGER_CTX_DONE, _AGMM_EAGER_WARNED
     if _AGMM_EAGER_CTX_DONE:
         return
-    _AGMM_EAGER_CTX_DONE = True
     try:
         from vllm.distributed.parallel_state import get_tp_group
 
         tp_group = get_tp_group()
         device_group = tp_group.device_group
     except Exception as exc:  # noqa: BLE001
-        logger.warning("iquest QKV AG+MM eager context init skipped: %s", exc)
+        # The process group is not up yet. Nothing has been built, so keep the
+        # one-shot for a later layer instead of losing the fix for the rest of
+        # the process. The TP group is process-global, so all ranks take this
+        # branch together.
+        if not _AGMM_EAGER_WARNED:
+            _AGMM_EAGER_WARNED = True
+            logger.warning("iquest QKV AG+MM eager context init deferred: %s", exc)
         return
+
+    # From here on the attempt is final: a failed build can leave a registered
+    # but uninitialized HCCL engine context, so retrying would risk reusing it.
+    _AGMM_EAGER_CTX_DONE = True
 
     ok = True
     try:
@@ -953,6 +964,9 @@ def _maybe_eager_init_qkv_agmm_ctx(layer) -> None:
                 IQUEST_QKV_AGMM_COMM_MODE,
             )
         else:
+            # No context was created, so ok stays True: the model's own entry
+            # selection falls back to torch_npu, and reporting a failure here
+            # would disable that fused entry as well.
             logger.warning(
                 "iquest QKV AG+MM eager context init skipped: all_gather_quant_matmul unavailable."
             )
@@ -976,4 +990,10 @@ def _maybe_eager_init_qkv_agmm_ctx(layer) -> None:
                 "init failed on at least one rank."
             )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("iquest QKV AG+MM eager init status exchange failed: %s", exc)
+        # Without the exchange the group cannot be kept uniform: some ranks
+        # could keep the fused entry while others disable it or reuse a
+        # partial context. Fail the load rather than start in an unknown state.
+        raise RuntimeError(
+            "iquest QKV AG+MM eager context init: TP-group status exchange "
+            "failed; refusing to start with an unknown per-rank entry state"
+        ) from exc
