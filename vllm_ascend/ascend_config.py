@@ -444,7 +444,7 @@ class AscendConfig:
             "ascend_log_path": "~/ascend/log/vllm_ascend",
             "enable_fused_mc2": 0,
             "enable_fused_o_proj_ar": 0,
-            "enable_iquest_qkv_agmm": 1,
+            "enable_iquest_qkv_agmm": 0,
             "iquest_qkv_agmm_comm_mode": "aiv_urma",
             "enable_iquest_triton_qk_norm": 0,
             "enable_iquest_split_qkv_rmsnorm_rope": 1,
@@ -632,7 +632,12 @@ class AscendConfig:
     # 1 = quantize each iquest_q1 SP token shard before communication and
     # fuse the quantized AllGather with the MXFP8 QKV matmul. Prefill-only;
     # decode, MTP, layer 0, and unsupported quantization keep the old path.
-    enable_iquest_qkv_agmm: int = 1
+    # Off by default: the fused op's one-time APACE context build can stall
+    # (~119 s HCCL channel timeout) against concurrent HCCL AIV channel setup
+    # on some CANN builds, so the feature is an explicit opt-in until the
+    # fused path has wider validation. See the weight-loading pre-create in
+    # quantization/methods/w8a8/w8a8_mxfp8.py for the workaround.
+    enable_iquest_qkv_agmm: int = 0
     # Which API the fused QKV AG+MM uses: "aiv_urma" ->
     # cann_ops_transformer.all_gather_quant_matmul (URMA comm resources,
     # needs the iquest ops package on the node); "ai_cpu" ->

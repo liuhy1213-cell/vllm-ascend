@@ -291,6 +291,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             else:
                 layer._mxfp8_agmm_weight_nd_buf.copy_(agmm_weight)
                 layer._mxfp8_agmm_scale_nd_buf.copy_(agmm_scale)
+            _maybe_eager_init_qkv_agmm_ctx(layer)
 
         target_scale = reshaped_scale.transpose(0, 1)
 
@@ -873,3 +874,106 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
             # dimension, which requires contiguous HCCL inputs.
             layer.weight.data = layer.weight.data.contiguous()
             layer.weight_scale.data = layer.weight_scale.data.contiguous()
+
+
+_AGMM_EAGER_CTX_DONE = False
+
+
+def _maybe_eager_init_qkv_agmm_ctx(layer) -> None:
+    """Pre-create the fused QKV AG+MM device context while weights load.
+
+    ``all_gather_quant_matmul`` builds its URMA data channels and UBMEM
+    barrier channels on the first call. When that build runs inside the model
+    forward it can overlap another thread's HCCL AIV channel operations; the
+    barrier acquire then waits out the HCCL channel timeout (~119 s), the
+    remote HCCL-buffer lookup fails, and the op returns without a context.
+    Since the per-rank entry fallback is chosen independently, ranks can then
+    split across communicators and the step hangs.
+
+    Building the context here -- single threaded, before any inference
+    collective exists -- removes that overlap. Every later forward finds the
+    context through ``HcclEngineCtxGet`` and keeps using the AIV/URMA fused
+    path, so the fast path is unchanged; only the one-time build moves.
+
+    A failed build can leave a registered but uninitialized HCCL engine
+    context behind, which every later call would silently reuse. The outcome
+    is therefore exchanged across the TP group and, if any rank failed, the
+    fused entry is disabled for the whole group so all ranks take the
+    gather+QMM path together.
+    """
+    global _AGMM_EAGER_CTX_DONE
+    if _AGMM_EAGER_CTX_DONE:
+        return
+    _AGMM_EAGER_CTX_DONE = True
+    try:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        tp_group = get_tp_group()
+        device_group = tp_group.device_group
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("iquest QKV AG+MM eager context init skipped: %s", exc)
+        return
+
+    ok = True
+    try:
+        import cann_ops_transformer
+
+        from vllm_ascend.models.iquest_q1.model import (
+            ACL_DTYPE_BF16,
+            ACL_DTYPE_FP8_E8M0,
+            IQUEST_MXFP8_GROUP_SIZES,
+            IQUEST_QKV_AGMM_COMM_MODE,
+        )
+
+        op = getattr(cann_ops_transformer, "all_gather_quant_matmul", None)
+        if callable(op):
+            weight = layer._mxfp8_agmm_weight_nd_buf
+            weight_scale = layer._mxfp8_agmm_scale_nd_buf
+            k = int(weight.shape[-1])
+            m = 32
+            x = torch.randn((m, k), dtype=torch.bfloat16, device=weight.device)
+            quantized_x, x_scale = torch_npu.npu_dynamic_mx_quant(
+                x, dst_type=torch.float8_e4m3fn
+            )
+            op(
+                quantized_x,
+                weight.t(),
+                device_group,
+                x1_scale=x_scale.contiguous(),
+                x2_scale=weight_scale,
+                group_sizes=list(IQUEST_MXFP8_GROUP_SIZES),
+                x1_scale_dtype=ACL_DTYPE_FP8_E8M0,
+                x2_scale_dtype=ACL_DTYPE_FP8_E8M0,
+                y_dtype=ACL_DTYPE_BF16,
+                comm_mode=IQUEST_QKV_AGMM_COMM_MODE,
+            )
+            torch.npu.synchronize()
+            logger.warning(
+                "iquest QKV AG+MM device context pre-created during weight loading (%s).",
+                IQUEST_QKV_AGMM_COMM_MODE,
+            )
+        else:
+            logger.warning(
+                "iquest QKV AG+MM eager context init skipped: all_gather_quant_matmul unavailable."
+            )
+    except Exception as exc:  # noqa: BLE001
+        ok = False
+        logger.warning("iquest QKV AG+MM eager context init failed: %s", exc)
+
+    # Keep the group uniform: a partial context left by a failed build must
+    # not be reused by some ranks while others fall back.
+    try:
+        flag = torch.tensor(
+            [1 if ok else 0], dtype=torch.int32, device=layer.weight.device
+        )
+        torch.distributed.all_reduce(flag, group=device_group)
+        if int(flag.item()) != int(tp_group.world_size):
+            from vllm_ascend.models.iquest_q1 import model as _iquest_q1_model
+
+            _iquest_q1_model._AGMM_ENTRY = "disabled"
+            logger.warning(
+                "iquest QKV AG+MM disabled for the whole TP group: eager context "
+                "init failed on at least one rank."
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("iquest QKV AG+MM eager init status exchange failed: %s", exc)
