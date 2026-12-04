@@ -622,6 +622,23 @@ class TestGetCacheScaleMapper(TestBase):
             for suffix in (".fa_k.scale", ".fa_q.scale", ".fa_k.offset", ".fa_q.offset"):
                 self.assertIn(suffix, config._ignore_unexpected_suffixes)
 
+    def test_mxfp_c8_ignores_v_cache_scale_when_skip_layers_configured(self):
+        config = AscendModelSlimConfig({"kv_cache_type": "K_DYNAMIC_V_STATIC_MXFP8_PER_CHANNEL"})
+
+        with self._mxfp8_dtype():
+            self.assertNotIn(".attn.v_cache_scale", config._ignore_unexpected_suffixes)
+
+        with patch(
+            "vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config_or_none",
+            return_value=SimpleNamespace(
+                cache_config=SimpleNamespace(
+                    cache_dtype="mxfp8",
+                    kv_cache_dtype_skip_layers=["sliding_window"],
+                )
+            ),
+        ):
+            self.assertIn(".attn.v_cache_scale", config._ignore_unexpected_suffixes)
+
     def test_fa_quant_returns_mapper(self):
         config = AscendModelSlimConfig(
             {
