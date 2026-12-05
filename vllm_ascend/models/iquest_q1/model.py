@@ -1266,9 +1266,12 @@ class IQuestQ1Model(nn.Module):
                     # ignore_unexpected_suffixes never sees this custom
                     # loader — drop them here instead. Serving with the
                     # recipe enabled (--kv-cache-dtype mxfp8) remaps them
-                    # upstream via get_cache_scale_mapper.
+                    # upstream via get_cache_scale_mapper, while layers
+                    # skipped via --kv-cache-dtype-skip-layers still have no
+                    # attn.v_cache_scale parameter and must also drop them.
                     if name not in params_dict and name.endswith(
                         (
+                            ".attn.v_cache_scale",
                             ".fa_v.scale",
                             ".fa_v.offset",
                             ".fa_q.scale",
@@ -1278,7 +1281,8 @@ class IQuestQ1Model(nn.Module):
                         )
                     ):
                         logger.warning_once(
-                            "Skipping ModelSlim KV-recipe tensor %s: it has no consumer without KV cache quantization.",
+                            "Skipping ModelSlim KV-recipe tensor %s: it has no consumer on this layer "
+                            "(KV cache quantization disabled or skipped via --kv-cache-dtype-skip-layers).",
                             name,
                         )
                         continue

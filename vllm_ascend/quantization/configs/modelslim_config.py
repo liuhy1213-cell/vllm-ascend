@@ -851,7 +851,13 @@ class AscendModelSlimConfig(QuantizationConfig):
             # FAKQuant parameters that MXFP8 has no home for: K and Q are
             # quantized dynamically at runtime, so their checkpoint scales
             # have no parameter to land on. Without these AutoWeightsLoader
-            # rejects the checkpoint outright.
+            # rejects the checkpoint outright. When --kv-cache-dtype-skip-layers
+            # skips some layers, their remapped .attn.v_cache_scale also has
+            # no parameter to land on.
+            vllm_config = get_current_vllm_config_or_none()
+            skip_layers = getattr(getattr(vllm_config, "cache_config", None), "kv_cache_dtype_skip_layers", None)
+            if skip_layers:
+                return (*base, ".attn.v_cache_scale", *_MXFP_C8_UNUSED_FA_SUFFIXES)
             return (*base, *_MXFP_C8_UNUSED_FA_SUFFIXES)
         if self._has_mxfp_c8_recipe and not self.enable_fa_quant:
             # The checkpoint carries the MXFP8 KV recipe but the serve does
