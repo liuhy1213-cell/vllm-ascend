@@ -18,11 +18,13 @@ class IQuestResidualBasis(nn.Module):
 
     @classmethod
     def from_checkpoint(cls, model_dir: str, hidden_size: int, layer_count: int, *, required: bool = False):
+        # Only a checkpoint whose projections were folded into R1 can use it.
+        # A stale auxiliary file must not rotate an ordinary checkpoint.
+        if not required:
+            return None
         path = Path(model_dir) / "iquest_rotation" / "r1.safetensors"
         if not path.is_file():
-            if required:
-                raise ValueError(f"IQuest checkpoint declares iquest_r1=true but the R1 sidecar is missing: {path}")
-            return None
+            raise ValueError(f"IQuest checkpoint declares iquest_r1=true but the R1 sidecar is missing: {path}")
         with safe_open(path, framework="pt", device="cpu") as file:
             keys = file.keys()
             if "rotation" not in keys:

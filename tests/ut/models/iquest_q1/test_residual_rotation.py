@@ -21,11 +21,12 @@ def test_sidecar_validation(tmp_path):
     with pytest.raises(ValueError, match="sidecar is missing"):
         IQuestResidualBasis.from_checkpoint(str(tmp_path), 8, 2, required=True)
     sidecar(tmp_path, torch.ones(8, 8))
+    assert IQuestResidualBasis.from_checkpoint(str(tmp_path), 8, 2, required=False) is None
     with pytest.raises(ValueError, match="orthogonal"):
-        IQuestResidualBasis.from_checkpoint(str(tmp_path), 8, 2)
+        IQuestResidualBasis.from_checkpoint(str(tmp_path), 8, 2, required=True)
     sidecar(tmp_path, torch.eye(8), **{"model.layers.1.feed_forward_norm.r1_output_scale": torch.zeros(8)})
     with pytest.raises(ValueError, match="multiplier"):
-        IQuestResidualBasis.from_checkpoint(str(tmp_path), 8, 2)
+        IQuestResidualBasis.from_checkpoint(str(tmp_path), 8, 2, required=True)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -35,7 +36,7 @@ def test_two_pp_stages_keep_target_and_draft_output_in_original_basis(dtype, mon
     rotation = torch.linalg.qr(torch.randn(width, width, generator=gen)).Q
     gains = torch.linspace(0.7, 1.6, width)
     sidecar(tmp_path, rotation, **{"model.layers.1.feed_forward_norm.r1_output_scale": gains})
-    basis = IQuestResidualBasis.from_checkpoint(str(tmp_path), width, 2)
+    basis = IQuestResidualBasis.from_checkpoint(str(tmp_path), width, 2, required=True)
     pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=False)
     monkeypatch.setattr(iquest, "get_pp_group", lambda: pp_group)
     norms = [torch.randn(width, generator=gen).to(dtype) for _ in range(8)]
