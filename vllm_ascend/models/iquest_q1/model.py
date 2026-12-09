@@ -94,6 +94,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm_ascend.models.iquest_q1.residual_rotation import IQuestResidualBasis, residual_norm
 from vllm_ascend.ops.fused_moe.routed_experts import moe_input_is_sharded
 from vllm_ascend.ops.linear_op import OProjMMAllReduceOp
 from vllm_ascend.ops.triton.iquest_qk_norm import strided_qk_norm
@@ -931,11 +932,12 @@ class IQuestQ1DecoderLayer(nn.Module):
         pre_normed: bool = False,
         next_norm_weight: torch.Tensor | None = None,
         sp_active: bool | None = None,
+        residual_basis: IQuestResidualBasis | None = None,
     ) -> torch.Tensor:
         sp = self.use_sequence_parallel if sp_active is None else sp_active
         # Self Attention
         if self.use_sandwich_norm:
-            norm_hidden_states = self.attention_norm(hidden_states)
+            norm_hidden_states = residual_norm(self.attention_norm, hidden_states, residual_basis)
             fused_qkv_agmm = sp and self.self_attn._fused_qkv_agmm_ready()
             attn_input = (
                 sp_all_gather(norm_hidden_states)[: positions.shape[0]]
@@ -948,12 +950,12 @@ class IQuestQ1DecoderLayer(nn.Module):
                 sp_active=sp,
                 qkv_input_is_sharded=fused_qkv_agmm,
             )
-            h = hidden_states + self.attn_out_norm(attn_output) * self.attn_out_scale
+            h = hidden_states + residual_norm(self.attn_out_norm, attn_output, residual_basis) * self.attn_out_scale
 
             # fully connected
-            _ffn_in = self.feed_forward_norm(h)
+            _ffn_in = residual_norm(self.feed_forward_norm, h, residual_basis, self.layer_idx)
             hidden_states = self._forward_ffn(_ffn_in, positions.shape[0], sp)
-            output = h + self.ffn_out_norm(hidden_states) * self.ffn_out_scale
+            output = h + residual_norm(self.ffn_out_norm, hidden_states, residual_basis) * self.ffn_out_scale
             return output
         # Eager norm-chain fusion: P runs --enforce-eager, so the Inductor
         # AddRMSNorm / norm+quant passes never fire there. Fold the residual
@@ -964,7 +966,7 @@ class IQuestQ1DecoderLayer(nn.Module):
         # difference is the one the graph-mode pass already introduces: the
         # add is accumulated in fp32 inside the kernel instead of being
         # rounded to bf16 before the norm.
-        x = hidden_states if pre_normed else self.attention_norm(hidden_states)
+        x = hidden_states if pre_normed else residual_norm(self.attention_norm, hidden_states, residual_basis)
         fused_qkv_agmm = sp and self.self_attn._fused_qkv_agmm_ready()
         attn_input = sp_all_gather(x)[: positions.shape[0]] if sp and not fused_qkv_agmm else x
         attn_output = self.self_attn(
@@ -973,16 +975,17 @@ class IQuestQ1DecoderLayer(nn.Module):
             sp_active=sp,
             qkv_input_is_sharded=fused_qkv_agmm,
         )
-        branch = self.attn_out_norm(attn_output)
+        branch = residual_norm(self.attn_out_norm, attn_output, residual_basis)
         if self.attn_out_scale != 1.0:
             branch = branch * self.attn_out_scale
         # h = x + branch and ffn_in = RMSNorm(h), one kernel.
-        ffn_in, _, h = torch_npu.npu_add_rms_norm(
-            x,
-            branch,
-            self.feed_forward_norm.weight,
-            self.feed_forward_norm.variance_epsilon,
-        )
+        if residual_basis is None:
+            ffn_in, _, h = torch_npu.npu_add_rms_norm(
+                x, branch, self.feed_forward_norm.weight, self.feed_forward_norm.variance_epsilon
+            )
+        else:
+            h = x + branch
+            ffn_in = residual_basis.norm(h, self.feed_forward_norm, self.layer_idx)
 
         # fully connected
         ffn_out = self._forward_ffn(ffn_in, positions.shape[0], sp)
@@ -1015,6 +1018,12 @@ class IQuestQ1Model(nn.Module):
 
         self.vocab_size = config.vocab_size
         self.config = config
+        self.residual_basis = IQuestResidualBasis.from_checkpoint(
+            vllm_config.model_config.model,
+            config.hidden_size,
+            config.num_hidden_layers,
+            required=getattr(config, "iquest_r1", False),
+        )
         if get_pp_group().is_first_rank or (config.tie_word_embeddings and get_pp_group().is_last_rank):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
@@ -1028,6 +1037,16 @@ class IQuestQ1Model(nn.Module):
             lambda prefix: layer_type(vllm_config=vllm_config, prefix=prefix),
             prefix=f"{prefix}.layers",
         )
+        if self.residual_basis is not None:
+            # Keep the checkpoint gamma at its original precision when the
+            # worker's default weight dtype is BF16. Only residual norms are
+            # conjugated; per-head and final norms retain their usual path.
+            for layer in islice(self.layers, self.start_layer, self.end_layer):
+                layer.attention_norm.float()
+                layer.attn_out_norm.float()
+                layer.feed_forward_norm.float()
+                if layer.use_sandwich_norm:
+                    layer.ffn_out_norm.float()
         if get_pp_group().is_last_rank:
             self.norm = IQuestQ1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
@@ -1059,6 +1078,8 @@ class IQuestQ1Model(nn.Module):
             else:
                 assert input_ids is not None
                 hidden_states = self.embed_input_ids(input_ids, oe_input_ids=oe_input_ids)
+            if self.residual_basis is not None:
+                hidden_states = self.residual_basis.apply_basis(hidden_states)
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
@@ -1074,7 +1095,14 @@ class IQuestQ1Model(nn.Module):
                 # full-token layout from the previous stage.
                 hidden_states = sp_shard(hidden_states)
             layer_sp_active = sp_active and layer.layer_idx != 0
-            if layer.use_sandwich_norm:
+            if self.residual_basis is not None:
+                # The ordinary fused residual/RMS kernel assumes diagonal gamma in
+                # the current basis. Each rotated layer consumes an unnormalized
+                # residual, including the first layer of non-initial PP stages.
+                hidden_states = layer(
+                    positions, hidden_states, sp_active=layer_sp_active, residual_basis=self.residual_basis
+                )
+            elif layer.use_sandwich_norm:
                 hidden_states = layer(
                     positions,
                     hidden_states,
@@ -1107,6 +1135,8 @@ class IQuestQ1Model(nn.Module):
 
         if sp_active:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+        if self.residual_basis is not None:
+            hidden_states = self.residual_basis.remove_basis(hidden_states)
         hidden_states = self.norm(hidden_states)
         return hidden_states
 
