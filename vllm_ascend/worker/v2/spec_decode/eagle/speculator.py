@@ -38,5 +38,12 @@ class AscendEagleSpeculator(AscendAutoRegressiveSpeculator, EagleSpeculator):
             prefill_context_parallel_size=1,
             enable_expert_parallel=False,
             enable_eplb=False,
+            # EPLB is off for the dense draft; the inherited redundant-expert
+            # count must be cleared too or ParallelConfig validation rejects it
+            # ("num_redundant_experts is set but EPLB is not enabled").
+            eplb_config=replace(
+                draft_vllm_config.parallel_config.eplb_config,
+                num_redundant_experts=0,
+            ),
         )
         return draft_vllm_config

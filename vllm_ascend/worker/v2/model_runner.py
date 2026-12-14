@@ -935,6 +935,10 @@ class NPUModelRunner(GPUModelRunner):
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
         self.eplb.set_batch_phase(batch_req_state.has_prefill)
+        # The Ascend v2 runner does not inherit upstream execute_model, so drive
+        # EPLB's per-batch preparation here: this is what enables load-window
+        # sampling (should_record_tensor) and the load_collection_phase gate.
+        self.eplb.prepare_forward(self.model_config, num_tokens)
 
         # Graph dispatch may classify a PD prompt-tail step as decode, but
         # its input still comes from all_token_ids rather than sampled tokens.
