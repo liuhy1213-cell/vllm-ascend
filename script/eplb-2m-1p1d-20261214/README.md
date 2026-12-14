@@ -127,7 +127,7 @@ npu-smi info -t proc-mem -i 0   # 每卡应显示 No process
 | `EPLB_WINDOW_SIZE` | 1000 | 负载窗口保留的步数 |
 | `EPLB_STEP_INTERVAL` | 3000 | 两次专家重排的间隔步数 |
 | `EPLB_NUM_REDUNDANT_EXPERTS` | 16 | 冗余物理专家数；需 `(256 + R) % 8 == 0` |
-| `EPLB_COMMUNICATOR` | `torch_gloo` | `hixl` 或 `torch_gloo`；见下方说明 |
+| `EPLB_COMMUNICATOR` | `hixl` | `hixl` 或 `torch_gloo`；见下方说明 |
 | `EPLB_LOG_BALANCEDNESS` | 0 | 置 1 打印均衡度（有额外通信开销，仅验证用） |
 | `DECODE_CPU_OFFLOAD_BYTES` | 17179869184 (16 GiB) | decode 每 rank 的 host pinned 内存 |
 
@@ -169,7 +169,7 @@ Initialized EPLB communicator: AscendGlooEplbCommunicator.
 
 | 症状 | 原因 | 处置 |
 |---|---|---|
-| `HIXL EPLB initialize failed with status 503900` | 本机 CANN HIXL 运行时不可用 | 用 `EPLB_COMMUNICATOR=torch_gloo`（默认）；恢复 `hixl` 需先排查 CANN/驱动 |
+| `HIXL EPLB initialize failed with status 503900` | 同机多个 rank 拿到同一个 `ip:port`（已修复：按 rank 偏移端口并重试）；若仍失败可能是 CANN HIXL 运行时不可用 | 确认已用带端口分配的版本；临时可用 `EPLB_COMMUNICATOR=torch_gloo`，但会走 CPU 暂存影响性能 |
 | `aclrtMallocHostWithCfg ... 207001` | 容器 memlock 限 64 MB | 容器加 `--ulimit memlock=-1`；或调小 `DECODE_CPU_OFFLOAD_BYTES` |
 | `Parameter mask_mode ... value 4 ... not supported` | 装的是旧 `iquest_transformer` 算子包 | 用 `install_ops.sh` 装 `iquestn2tgdpmax` 版本 |
 | `num_redundant_experts is set to N but EPLB is not enabled` | EAGLE draft 未清理冗余数 | 见 `vllm_ascend/worker/v2/spec_decode/eagle/speculator.py` |
