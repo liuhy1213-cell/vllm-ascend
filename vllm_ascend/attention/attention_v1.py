@@ -65,6 +65,26 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
 
 # default max value of sliding window size
 SWA_INT_MAX = 2147483647
+
+
+def fia_pre_tokens(sliding_window: int | None) -> int:
+    """Return FIA's ``pre_tokens`` for a model sliding window.
+
+    FIA counts the KV positions to the left of the query row, and the left
+    bound it computes (``q_idx + kv_len - q_len - pre_tokens``) is inclusive.
+    The model's window is inclusive of the query itself (HF:
+    ``kv_idx > q_idx - sliding_window``; FlashAttention stores
+    ``(sliding_window - 1, 0)``), so ``sliding_window`` tokens become
+    ``sliding_window - 1`` previous tokens. Passing ``sliding_window``
+    directly would let every query see one extra token.
+
+    ``None`` (and the degenerate ``0``) disable the window.
+    """
+    if not sliding_window:
+        return SWA_INT_MAX
+    return sliding_window - 1
+
+
 _FIA_WORKSPACE_KEY = "npu_fused_infer_attention_score.workspace"
 _FIA_V2_WORKSPACE_KEY = "npu_fused_infer_attention_score_v2.workspace"
 _PA_WORKSPACE_KEY = "npu_paged_attention.workspace"
@@ -108,6 +128,18 @@ class AscendAttentionBackend(AttentionBackend):
         # explicitly declare their own PCP support.
         return cls is AscendAttentionBackend
 
+    @classmethod
+    def uses_fia_v2(cls) -> bool:
+        """Whether this backend's updatable-graph FIA tasks call the v2 op.
+
+        The draft-model replay path merges per-layer dicts into the captured
+        task kwargs verbatim (SharedSource), so the key names must match the
+        op variant the backend registered: the v2 op takes TND-style
+        ``actual_seq_qlen``/``actual_seq_kvlen``, the v1 op takes
+        ``actual_seq_lengths``/``actual_seq_lengths_kv``.
+        """
+        return False
+
     @staticmethod
     def get_kv_cache_shape(
         num_blocks: int,
@@ -148,6 +180,17 @@ class AscendAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
+        # C8-MXFP layers (--kv-cache-dtype mxfp8) use 512-token pages. Without
+        # 512 in this list the hybrid KV manager cannot find a common kernel
+        # block between them and the bf16 sliding-window layers that
+        # --kv-cache-dtype-skip-layers keeps unquantized (ValueError: No
+        # common block size). Keep 128 for those layers.
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is not None:
+            from vllm_ascend.utils import is_c8_mxfp_kv_quant
+
+            if is_c8_mxfp_kv_quant(vllm_config):
+                return [512, 128]
         return [128]
 
 
@@ -671,7 +714,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # updates lengths/block tables), so capture-time parameters must stay
         # valid for every replay shape. The mask is only skipped on the eager
         # path, where the metadata describes the real batch.
-        pre_tokens = self.sliding_window or SWA_INT_MAX
+        pre_tokens = fia_pre_tokens(self.sliding_window)
         is_diffusion = isinstance(getattr(attn_metadata, "diffusion_causal", None), torch.Tensor)
         if self.sliding_window is not None and is_diffusion:
             pre_tokens = self.sliding_window - 1
@@ -828,7 +871,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 softmax_scale=self.scale,
                 num_query_heads=self.num_heads,
                 sparse_mode=4 if self.sliding_window is not None else 3,
-                pre_tokens=self.sliding_window if self.sliding_window is not None else SWA_INT_MAX,
+                pre_tokens=fia_pre_tokens(self.sliding_window),
                 next_tokens=0,
                 learnable_sink=self.sinks,
             ),
@@ -849,7 +892,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 "num_key_value_heads": self.num_kv_heads,
                 "num_query_heads": self.num_heads,
                 "sparse_mode": 4 if self.sliding_window is not None else 3,
-                "pre_tokens": self.sliding_window if self.sliding_window is not None else SWA_INT_MAX,
+                "pre_tokens": fia_pre_tokens(self.sliding_window),
                 "next_tokens": 0,
                 "softmax_scale": self.scale,
                 "learnable_sink": self.sinks,
@@ -1012,7 +1055,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 num_query_heads=self.num_heads,
                 num_key_value_heads=self.num_kv_heads,
                 input_layout="TND",
-                pre_tokens=self.sliding_window if self.sliding_window is not None else SWA_INT_MAX,
+                pre_tokens=fia_pre_tokens(self.sliding_window),
                 next_tokens=0,
                 atten_mask=attn_metadata.attn_mask,
                 sparse_mode=sparse_mode,

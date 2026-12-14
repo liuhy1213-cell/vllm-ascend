@@ -40,6 +40,11 @@ on:
   # lets the PR merge in the window before the real gate rewrites it (see
   # pr_refresh_ci_gate.yaml for the standalone review retrigger).
 
+# Read PR metadata for title validation and test selection; no write access is needed.
+permissions:
+  contents: read
+  pull-requests: read
+
 # Bash shells do not use ~/.profile or ~/.bashrc so these shells need to be explicitly
 # declared as "shell: bash -el {0}" on steps that need to be properly activated.
 # It's used to activate ascend-toolkit environment variables.

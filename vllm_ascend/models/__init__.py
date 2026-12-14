@@ -2,6 +2,49 @@ from vllm import ModelRegistry
 
 
 def register_model():
+    # IQuest-Q1 is not an upstream vLLM architecture, so its config has to be
+    # registered with transformers before ModelConfig can build an HF config.
+    from transformers import AutoConfig
+
+    from vllm_ascend.models.iquest_q1.configs import IQuestQ1Config, IQuestQ1MTPConfig
+
+    AutoConfig.register(IQuestQ1Config.model_type, IQuestQ1Config, exist_ok=True)
+    AutoConfig.register(IQuestQ1MTPConfig.model_type, IQuestQ1MTPConfig, exist_ok=True)
+    ModelRegistry.register_model(
+        "IQuestQ1ForCausalLM",
+        "vllm_ascend.models.iquest_q1.model:IQuestQ1ForCausalLM",
+    )
+    # The recursive MTP draft head is ported from the upstream plugin
+    # `IQuestLab/vllm-iquest-q1` as well; the checkpoint ships as the `mtp/`
+    # subdirectory of the target model and declares `IQuestQ1MTP`, so all
+    # plugin aliases map onto the same lazy class.
+    for architecture in (
+        "IQuestQ1MTP",
+        "EagleIQuestQ1MTP",
+        "IQuestQ1MtpRecursive",
+        "IQuestQ1MTPRecursive",
+        "EagleIQuestQ1MtpRecursive",
+        "EagleIQuestQ1MTPRecursive",
+    ):
+        ModelRegistry.register_model(
+            architecture,
+            "vllm_ascend.models.iquest_q1.mtp_recursive:IQuestQ1MTPRecursive",
+        )
+    # The `iquest_q1` reasoning / tool parsers are ported from the upstream
+    # plugin `IQuestLab/vllm-iquest-q1`; registered lazily like the model.
+    from vllm.reasoning import ReasoningParserManager
+    from vllm.tool_parsers import ToolParserManager
+
+    ReasoningParserManager.register_lazy_module(
+        "iquest_q1",
+        "vllm_ascend.models.iquest_q1.reasoning_parser",
+        "IQuestQ1ReasoningParser",
+    )
+    ToolParserManager.register_lazy_module(
+        "iquest_q1",
+        "vllm_ascend.models.iquest_q1.tool_parser",
+        "IQuestQ1ToolParser",
+    )
     ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",

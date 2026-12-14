@@ -36,6 +36,7 @@ from vllm.v1.attention.backend import (  # type: ignore
     AttentionCGSupport,
     AttentionLayer,
 )
+from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
@@ -51,10 +52,10 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     record_attention_compute_start,
 )
-from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connector
+from vllm_ascend.utils import uses_kv_pool_connector, uses_mooncake_connector
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import KVCacheSpec
 
 
 # KV cache MXFP8 scale layouts, PA_NZ flavor (QFA layout_kv="PA_NZ"; golden
@@ -182,7 +183,7 @@ def mxfp_packet_size_bytes(num_kv_heads: int, block_size: int, k_dim: int, v_dim
     return sum(mxfp_packet_section_sizes(num_kv_heads, block_size, k_dim, v_dim))
 
 
-def mxfp_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
+def mxfp_cache_spec(spec: "FullAttentionSpec | SlidingWindowSpec") -> "FullAttentionSpec | SlidingWindowSpec":
     """Budget scales through upstream state_content_bytes, preserving real D."""
     k_dim, v_dim = spec.head_size, spec.head_size_v
     if spec.tokens_per_state != 1 or spec.num_heads != spec.num_kv_heads:
@@ -194,6 +195,28 @@ def mxfp_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
     if result.page_size_padded is not None and result.page_size_padded < result.unpadded_page_size_bytes:
         raise ValueError("MXFP padded page is smaller than its K/V and scale payload.")
     return result
+
+
+def is_mxfp_cache_spec(spec: "KVCacheSpec") -> bool:
+    """Whether ``spec`` describes an MXFP8 packet-packed KV cache.
+
+    ``--kv-cache-dtype mxfp8`` is a global switch, but
+    ``--kv-cache-dtype-skip-layers`` keeps some layers (every sliding window
+    layer, plus a sliding-window draft model) on the model dtype. vLLM
+    promotes those ``SlidingWindowSpec`` entries to ``FullAttentionSpec``
+    whenever the layers share one block pool -- the hybrid KV cache manager
+    does it, and so does ``unify_hybrid_kv_cache_specs`` when it is disabled for
+    a hybrid model -- so ``type(spec) is FullAttentionSpec`` alone also matches
+    BF16 layers. ``mxfp_cache_spec`` is what marks a layer as MXFP8, and it
+    rewrites the dtype, so test the dtype instead of the global flag.
+
+    All-layer C8 mode (no ``--kv-cache-dtype-skip-layers``) also converts
+    sliding-window specs: ``get_kv_cache_spec`` upgrades them while they are
+    still ``SlidingWindowSpec`` (with the hybrid KV cache manager enabled they
+    stay that type; with it disabled vLLM promotes them to
+    ``FullAttentionSpec`` afterwards). Both forms must therefore be accepted.
+    """
+    return type(spec) in (FullAttentionSpec, SlidingWindowSpec) and spec.dtype == torch.float8_e4m3fn
 
 
 def mxfp_paged_cache_views(
@@ -451,9 +474,14 @@ class AscendC8MXFPMetadataBuilder(AscendAttentionMetadataBuilder):
         return AttentionCGSupport.ALWAYS
 
 
+# Standard A8C8 MXFP8 mode (FP32 softmax). Sliding-window layers use it too:
+# the mask-mode/quant-mode checker restriction is lifted by the patched
+# ops-transformer (cann/ops-transformer PR #16121), so no separate
+# FP16-softmax mode is required.
 QFA_QUANT_MODE_MXFP8 = 1
 QFA_MASK_MODE_NO_MASK = 0
 QFA_MASK_MODE_CAUSAL = 3
+QFA_MASK_MODE_SLIDING_WINDOW = 4
 QFA_LAYOUT_TND = "TND"
 QFA_LAYOUT_N2TGD = "N2TGD"
 QFA_LAYOUT_PA_NZ = "PA_NZ"
@@ -558,16 +586,21 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         seqused_kv: torch.Tensor,
         max_seqlen_q: int,
         mask_mode: int,
+        win_left: int,
+        win_right: int,
+        quant_mode: int,
         layout_q_descale: str,
     ):
         """Return the QFA metadata plan (AICPU op output), derived once a step.
 
         The plan's inputs are all non-layer-specific (head counts, lengths,
-        mask mode, layouts), so one plan serves every full-attention layer of
-        a step. Sharing is safe under graph capture for the same reason as
-        _qfa_step_lengths: the deriving call runs inside the captured region,
-        ahead of every QFA call that reads its output, and the main operator
-        treats ``metadata`` as a read-only input.
+        mask mode, window, layouts), so one plan serves every layer of a step
+        that shares the same mask/window configuration (all full-attention
+        layers; all sliding-window layers with the same window). Sharing is
+        safe under graph capture for the same reason as _qfa_step_lengths:
+        the deriving call runs inside the captured region, ahead of every QFA
+        call that reads its output, and the main operator treats ``metadata``
+        as a read-only input.
         """
         cache = self._qfa_step_cache(attn_metadata)
         plan_key = (
@@ -576,6 +609,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             self.head_size,
             max_seqlen_q,
             mask_mode,
+            win_left,
+            win_right,
+            quant_mode,
             layout_q_descale,
         )
         metadata = cache.get(plan_key)
@@ -589,7 +625,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 self.num_heads,
                 self.num_kv_heads,
                 self.head_size,
-                QFA_QUANT_MODE_MXFP8,
+                quant_mode,
                 cu_seqlens_q=cu_seqlens_q,
                 cu_seqlens_kv=None,
                 seqused_q=None,
@@ -597,8 +633,8 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 max_seqlen_q=max_seqlen_q,
                 max_seqlen_kv=-1,
                 mask_mode=mask_mode,
-                win_left=-1,
-                win_right=-1,
+                win_left=win_left,
+                win_right=win_right,
                 layout_q=QFA_LAYOUT_TND,
                 layout_q_descale=layout_q_descale,
                 layout_kv=QFA_LAYOUT_PA_NZ,
@@ -659,9 +695,14 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         qfa_metadata,
         max_seqlen_q: int,
         mask_mode: int,
+        win_left: int,
+        win_right: int,
+        quant_mode: int,
         layout_q_descale: str,
         num_tokens: int,
         output: torch.Tensor,
+        query_bf16: torch.Tensor | None = None,
+        sink_key: torch.Tensor | None = None,
     ) -> torch.Tensor:
         key, value, key_scale, value_scale = kv_cache
         # The K/V caches are already the packet-packed PA_NZ 5-D strided
@@ -686,7 +727,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             query_scale,
             key_scale,
             value_scale,
-            QFA_QUANT_MODE_MXFP8,
+            quant_mode,
             block_table=attn_metadata.block_tables,
             p_scale=None,
             cu_seqlens_q=cu_seqlens_q,
@@ -695,25 +736,45 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             seqused_kv=seqused_kv,
             sinks=None,
             # The doc forbids attn_mask under NO_MASK and requires it under
-            # CAUSAL, so the two travel together.
+            # CAUSAL/SLIDING_WINDOW, so the mask travels with the mask mode.
             attn_mask=(None if mask_mode == QFA_MASK_MODE_NO_MASK else self._qfa_int8_mask(attn_metadata)),
             metadata=qfa_metadata,
             softmax_scale=self.scale,
             mask_mode=mask_mode,
-            win_left=-1,
-            win_right=-1,
+            win_left=win_left,
+            win_right=win_right,
             max_seqlen_q=max_seqlen_q,
             max_seqlen_kv=-1,
             layout_q=QFA_LAYOUT_TND,
             layout_q_descale=layout_q_descale,
             layout_kv=QFA_LAYOUT_PA_NZ,
             layout_out=QFA_LAYOUT_TND,
-            return_softmax_lse=False,
+            return_softmax_lse=sink_key is not None,
         )
         # return_softmax_lse=False yields an empty LSE tensor in the
         # cann_ops flavor; tolerate both tuple and single-tensor returns.
         attn_output = result[0] if isinstance(result, tuple) else result
         attn_output = attn_output.view(num_tokens, self.num_heads, self.head_size)
+        if sink_key is not None:
+            # Learned-key sink correction, fused into one Triton kernel
+            # (it replaces ~10 torch kernels per layer: the q.sink dot, the
+            # LSE transpose, Sub/Neg/Sigmoid, the Cast/Mul pair). QFA's LSE
+            # is HEAD-major ([H, T]); the kernel indexes it directly.
+            from vllm_ascend.ops.triton.sink import sink_apply_triton
+
+            sink_apply_triton(
+                query_bf16,
+                attn_output,
+                result[1].reshape(-1),
+                sink_key,
+                self.scale,
+                num_tokens,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_size,
+                lse_head_major=True,
+                exact_fp32=True,
+            )
         output[:num_tokens] = attn_output
         return output
 
@@ -724,6 +785,8 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         kv_cache: tuple[torch.Tensor, ...],
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
+        query_bf16: torch.Tensor | None = None,
+        sink_key: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """One QFA call per step for the whole batch (decode + prefill alike).
 
@@ -738,8 +801,6 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         """
         if not attn_metadata.causal:
             raise NotImplementedError("C8_MXFP attention does not support non-causal attention yet.")
-        if self.sliding_window is not None:
-            raise NotImplementedError("C8_MXFP attention does not support sliding window attention yet.")
 
         # T as QFA sees it: the query rows actually fed to the operator
         # (forward slices query[:num_actual_tokens] before quantizing), so
@@ -765,12 +826,35 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # raises it, so an inflated value is never walked back.
         max_seqlen_q = attn_metadata.max_query_len or num_tokens
 
-        # Drop the mask entirely when every request contributes a single query
-        # row. hasAttenMask is one of the tiling-key axes, so NO_MASK selects
-        # a kernel template that never reads the mask; at Q_S == 1 that is
-        # exactly equivalent to CAUSAL (the KV range is bounded by seqused_kv).
-        # MTP verify steps (Q_S = 1 + num_spec) keep CAUSAL.
-        mask_mode = QFA_MASK_MODE_NO_MASK if max_seqlen_q == 1 else QFA_MASK_MODE_CAUSAL
+        # Sliding-window layers let QFA enforce the window itself. QFA's
+        # ``win_left`` counts the tokens left of the diagonal (self excluded),
+        # so ``win_left = sliding_window - 1`` yields ``sliding_window``
+        # tokens including the query itself -- the HF definition
+        # (transformers.masking_utils: ``kv_idx > q_idx - sliding_window``)
+        # and the one used by the official GPU implementation
+        # (vLLM FlashAttentionImpl stores ``(sliding_window - 1, 0)`` and
+        # FlashAttention's window_size is inclusive on both ends).
+        # The mask stays attached because QFA requires attn_mask for every
+        # non-NO_MASK mode.
+        if self.sliding_window is not None:
+            mask_mode = QFA_MASK_MODE_SLIDING_WINDOW
+            win_left = self.sliding_window - 1
+            win_right = 0
+        else:
+            # Drop the mask entirely when every request contributes a single
+            # query row. hasAttenMask is one of the tiling-key axes, so
+            # NO_MASK selects a kernel template that never reads the mask; at
+            # Q_S == 1 that is exactly equivalent to CAUSAL (the KV range is
+            # bounded by seqused_kv). MTP verify steps keep CAUSAL.
+            mask_mode = QFA_MASK_MODE_NO_MASK if max_seqlen_q == 1 else QFA_MASK_MODE_CAUSAL
+            win_left = -1
+            win_right = -1
+
+        # All C8 layers (full attention and sliding window) use the standard
+        # A8C8 MXFP8 mode with FP32 softmax. SLIDING_WINDOW for this mode
+        # requires the patched ops-transformer (cann/ops-transformer PR #16121:
+        # checker relaxation + BAND left-boundary mask fix).
+        quant_mode = QFA_QUANT_MODE_MXFP8
 
         # Both operators have to agree on the q scale layout: it is what
         # picks the kernel, and the metadata plan is computed for that kernel.
@@ -782,6 +866,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             seqused_kv=seqused_kv,
             max_seqlen_q=max_seqlen_q,
             mask_mode=mask_mode,
+            win_left=win_left,
+            win_right=win_right,
+            quant_mode=quant_mode,
             layout_q_descale=layout_q_descale,
         )
         return self._run_qfa(
@@ -794,12 +881,17 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             qfa_metadata=qfa_metadata,
             max_seqlen_q=max_seqlen_q,
             mask_mode=mask_mode,
+            win_left=win_left,
+            win_right=win_right,
+            quant_mode=quant_mode,
             layout_q_descale=layout_q_descale,
             num_tokens=num_tokens,
             output=output,
+            query_bf16=query_bf16,
+            sink_key=sink_key,
         )
 
-    # KV cache writes happen in reshape_and_cache(), invoked from forward()
+    # KV cache writes happen in _reshape_and_cache_mxfp(), invoked from forward()
     # when key/value are present. This hook is only reached when attention is
     # split from cache update (forward_includes_kv_cache_update=False);
     # AscendAttentionBackend keeps it True, so normal inference never calls
@@ -814,7 +906,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     ) -> None:
         raise NotImplementedError("C8_MXFP KV cache update is only supported via reshape_and_cache in forward().")
 
-    def reshape_and_cache(  # type: ignore[override]
+    def _reshape_and_cache_mxfp(  # type: ignore[override]
         self,
         quant_key: torch.Tensor,
         quant_value: torch.Tensor,
@@ -848,6 +940,71 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         )
         notify_kv_cache_written()
 
+    def _kv_center_table(self, layer_index: int):
+        """Read <model>/kv_center/<layer>.pt and slice it for this TP rank.
+
+        The table is the un-sliced [2, num_kv_heads, head_dim] tensor produced
+        by the quantization step (item 0 is mu, item 1 is the mean |k|). KV
+        heads are sharded contiguously by tensor parallelism, so this rank owns
+        rows [rank*per, (rank+1)*per).
+        """
+        from pathlib import Path
+
+        import torch.distributed as dist
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
+
+        model_path = getattr(self.vllm_config.model_config, "model", "") or ""
+        path = Path(model_path) / "kv_center" / f"{layer_index}.pt"
+        if not path.exists():
+            raise RuntimeError(
+                f"[kv_center] layer {layer_index}: {path} is missing. K centering is "
+                "mandatory for every C8-MXFP full-attention layer; re-run the "
+                "quantization step 3 or point --model at a package that ships it."
+            )
+        mu = torch.load(path, weights_only=True, map_location="cpu")[0]
+        mu = mu.reshape(-1, self.head_size)
+        tp_size = get_tensor_model_parallel_world_size() if dist.is_initialized() else 1
+        if tp_size > 1:
+            if mu.shape[0] % tp_size:
+                raise RuntimeError(
+                    f"[kv_center] layer {layer_index}: {mu.shape[0]} kv heads cannot be split across TP={tp_size}"
+                )
+            per = mu.shape[0] // tp_size
+            rank = get_tensor_model_parallel_rank()
+            mu = mu[rank * per : (rank + 1) * per]
+        return mu
+
+    def _apply_kv_center(self, layer, query, sink_key):
+        """Center K for full-attention C8 layers; windowed layers have no table.
+
+        Only the full-attention layers are calibrated: their K is where the
+        32-channel MX block scale gets hijacked by per-channel offsets. The
+        sliding-window layers keep their uncentered quantization, and BF16 KV
+        layers never reach this code at all.
+        """
+        if self.sliding_window is not None:
+            return None, sink_key
+        center = getattr(self, "_kv_center", None)
+        if center is None:
+            import regex as re
+
+            match = re.search(r"layers\.(\d+)\.", getattr(layer, "layer_name", "") or "")
+            if match is None:
+                raise RuntimeError(
+                    f"[kv_center] cannot parse a layer index from layer_name={getattr(layer, 'layer_name', None)!r}"
+                )
+            mu = self._kv_center_table(int(match.group(1)))
+            center = mu.to(device=query.device, dtype=query.dtype)
+            self._kv_center = center
+            if sink_key is not None:
+                self._centered_sink = sink_key.float() - center.reshape_as(sink_key).float()
+        if sink_key is not None:
+            sink_key = getattr(self, "_centered_sink", sink_key)
+        return center, sink_key
+
     def forward(
         self,
         layer: AttentionLayer,
@@ -870,23 +1027,41 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         if getattr(self, "enable_hamming_sparse", False):
             raise NotImplementedError("C8_MXFP attention does not support hamming sparse KV compression yet.")
         kv_transfer_config = self.vllm_config.kv_transfer_config
-        if kv_transfer_config is not None:
-            supports_c8_transfer = uses_mooncake_connector(kv_transfer_config) or uses_ascend_store_memcache(
-                kv_transfer_config
+        if kv_transfer_config is not None and not (
+            uses_mooncake_connector(kv_transfer_config) or uses_kv_pool_connector(kv_transfer_config)
+        ):
+            # Connectors that move only the K/V pair would silently drop the
+            # scale caches. The KV-pool store connector is allowed as well: it
+            # registers the whole (k, v, k_scale, v_scale) entry of every layer
+            # as block descriptors (pool_worker._as_cache_tuple).
+            raise NotImplementedError(
+                "C8_MXFP v1 PD disaggregation (kv_transfer) is only supported with "
+                "MooncakeConnectorV1 or a store-only AscendStoreConnector KV pool, "
+                "whose block-level transfer registers and moves every per-layer cache "
+                "tensor (FP8 K/V plus both E8M0 scale caches) as raw blocks."
             )
-            if not supports_c8_transfer:
-                # Unsupported connectors may move only K/V and drop the scale caches.
-                raise NotImplementedError(
-                    "C8_MXFP v1 PD disaggregation (kv_transfer) requires MooncakeConnectorV1 "
-                    "or AscendStoreConnector with Memcache backend to transfer every per-layer "
-                    "cache tensor (K/V and both scale caches)."
-                )
         if kv_cache is None or len(kv_cache) < 4:
             raise RuntimeError(
                 "C8_MXFP attention requires a (k, v, k_scale, v_scale) KV cache "
                 f"tuple, got: {type(kv_cache)} with length "
                 f"{len(kv_cache) if kv_cache is not None else 0}."
             )
+
+        # IQuest-Q1 learned-key sink: an always-visible KV entry with a zero
+        # value, so it only rescales the softmax denominator. QFA owns the
+        # cache read, so request its LSE and fold the correction in _run_qfa
+        # (same formula as the FIA path in vllm_ascend.models.iquest_q1.
+        # attention). sink_logit = scale * (q . sink_k[kv head]) on the raw
+        # bf16 query, computed before dynamic quantization.
+        sink_key = getattr(layer, "sink_key", None)
+        # K centering: only full-attention layers carry a calibration table.
+        # <q, k-mu> = <q,k> - <q,mu>, and the second term depends only on the
+        # query, so the softmax is unchanged. sink_key subtracts the same mu,
+        # otherwise the sink column keeps its old weight against the keys.
+        # vllm-ascend PR #13 moved the sink fold into _run_qfa (sink_key is
+        # passed to QFA); the old torch-side sink_logits block and the
+        # C8_DISABLE_SINK A/B switch are both superseded.
+        kv_center, sink_key = self._apply_kv_center(layer, query, sink_key)
 
         record_attention_compute_start()
 
@@ -899,8 +1074,11 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # their (dummy) K/V would corrupt the shared slots, so only the
         # owner layer quantizes and scatters K/V.
         if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
+            key_in = key
+            if kv_center is not None:
+                key_in = (key.reshape(-1, self.num_kv_heads, self.head_size) - kv_center).reshape_as(key)
             key_mxfp8, key_scale = torch_npu.npu_dynamic_mx_quant(
-                key[: attn_metadata.num_actual_tokens],
+                key_in[: attn_metadata.num_actual_tokens],
                 dst_type=torch.float8_e4m3fn,
             )
 
@@ -916,8 +1094,16 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             )
             value_mxfp8 = value_mxfp8.view((attn_metadata.num_actual_tokens, *original_value_shape[1:]))
 
-            self.reshape_and_cache(key_mxfp8, value_mxfp8, key_scale, kv_cache, attn_metadata)
+            self._reshape_and_cache_mxfp(key_mxfp8, value_mxfp8, key_scale, kv_cache, attn_metadata)
 
         # PA_NZ: QFA reads the packet-packed strided cache views directly
         # (built once at allocation) -- no transpose, no storage copy.
-        return self._forward_mxfp8_attention(query_mxfp8, query_scale, kv_cache, attn_metadata, output)
+        return self._forward_mxfp8_attention(
+            query_mxfp8,
+            query_scale,
+            kv_cache,
+            attn_metadata,
+            output,
+            query_bf16=query[: attn_metadata.num_actual_tokens],
+            sink_key=sink_key,
+        )

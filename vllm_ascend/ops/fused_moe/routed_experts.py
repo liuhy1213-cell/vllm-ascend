@@ -15,7 +15,10 @@
 # limitations under the License.
 #
 from collections.abc import Iterable
+from contextvars import ContextVar
+from copy import copy
 from functools import lru_cache
+from types import SimpleNamespace
 
 import torch
 import torch_npu
@@ -31,6 +34,7 @@ from vllm.model_executor.utils import replace_parameter
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     _EXTRA_CTX,
+    MoECommType,
     bind_draft_moe_layer,
     get_mrv2_draft_routing_config,
     use_cann_megamoe,
@@ -67,6 +71,9 @@ from vllm_ascend.utils import (
 def _latent_moe_routing_stream() -> torch.npu.Stream:
     """Keep TopK off the stream that waits for the TP gather."""
     return torch.npu.Stream()
+
+# The eager IQuest wrapper scopes the actual input layout to one MoE call.
+moe_input_is_sharded = ContextVar("moe_input_is_sharded", default=False)
 
 
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -681,6 +688,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             )
         ):
             prepare_quant_type = QuantType.NONE
+        input_is_sharded = moe_input_is_sharded.get()
+        if input_is_sharded and _EXTRA_CTX.moe_comm_type != MoECommType.FUSED_MC2:
+            raise RuntimeError("IQuest MoE shard requires the fused MC2 dispatcher")
         if self.router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
         owner_routing = topk_after is None and self._can_route_on_owner(moe_comm_method, enable_force_load_balance)
@@ -717,9 +727,16 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 hidden_states=hidden_states,
                 router_logits=router_logits,
                 # The SP model wrapper already shards and gathers the MoE sequence.
-                replace_allreduce=self.moe_config.is_sequence_parallel,
+                replace_allreduce=self.moe_config.is_sequence_parallel or input_is_sharded,
                 quant_type=prepare_quant_type,
             )
+            if input_is_sharded and not getattr(self, "_logged_sharded_input", False):
+                self._logged_sharded_input = True
+                logger.warning_once(
+                    "IQuest MegaMoe SP active: input=%d prepared=%d tokens per rank",
+                    hidden_states.shape[0],
+                    prepare_output.hidden_states.shape[0],
+                )
             hidden_states = prepare_output.hidden_states
             router_logits = prepare_output.router_logits
             mc2_mask = prepare_output.mc2_mask

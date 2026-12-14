@@ -964,7 +964,8 @@ class AscendModelSlimConfig(QuantizationConfig):
                 from ..methods.kv_cache.kv_c8 import AscendC8KVCacheAttentionMethod
 
                 scheme = AscendC8KVCacheAttentionMethod(self.quant_description, prefix)
-            elif self.enable_mxfp_c8_quant and self._is_full_attention_layer(layer):
+                logger.debug("Select AscendKVCacheMethod(C8) for %s (layer=%s)", prefix, "AttentionLayerBase[C8]")
+            elif self.enable_mxfp_c8_quant and self._is_c8_mxfp_attention_layer(layer, runtime_prefix):
                 if self._has_mxfp_c8_recipe is False:
                     logger.warning_once(
                         "[quantization] --kv-cache-dtype mxfp8 is set but the checkpoint "
@@ -1063,6 +1064,39 @@ class AscendModelSlimConfig(QuantizationConfig):
 
         return isinstance(layer, Attention)
 
+    @staticmethod
+    def _is_c8_mxfp_attention_layer(layer: torch.nn.Module, prefix: str) -> bool:
+        """C8-MXFP applies to standard ``Attention`` layers, including
+        per-layer sliding-window ones (all-layer C8 mode).
+
+        Other AttentionLayerBase subclasses (GDN/Mamba, encoder attention,
+        ...) must not get the MXFP KV-cache method: they have no
+        ``num_kv_heads``/``head_size_v`` and install the QFA backend on the
+        wrong layer type.
+
+        The Eagle draft layer (``*.mtp_model_layer.*``) is excluded: its
+        checkpoint carries no C8 V scale and its attention keeps the generic
+        BF16 FIA path.
+
+        Sliding-window layers are supported: ``mxfp_cache_spec`` converts
+        their spec (see ``is_mxfp_cache_spec``), so they receive the
+        (k, v, k_scale, v_scale) cache tuple, and the QFA backend enforces
+        the window through ``MaskMode.SLIDING_WINDOW``. These layers carry no
+        static V scale in the checkpoint; ``create_weights`` initializes it
+        to the neutral E8M0 value (127 -> 1.0), so the V cache stays
+        numerically valid without calibration.
+        """
+        from vllm.model_executor.layers.attention import Attention
+
+        if "mtp_model_layer" in prefix:
+            return False
+        # Only layers that actually resolved to the MXFP8 cache policy get the
+        # C8 method. With --kv-cache-dtype-skip-layers the skipped layers hold
+        # "auto" (BF16) and must keep their unquantized path.
+        if not str(getattr(layer, "kv_cache_dtype", "")).startswith("mxfp8"):
+            return False
+        return isinstance(layer, Attention)
+
     @property
     def enable_mxfp_c8_quant(self) -> bool:
         """C8-MXFP is enabled with ``--kv-cache-dtype mxfp8``.
@@ -1115,6 +1149,15 @@ class AscendModelSlimConfig(QuantizationConfig):
             # have no parameter to land on. Without these AutoWeightsLoader
             # rejects the checkpoint outright.
             return (*base, *_MXFP_C8_UNUSED_FA_SUFFIXES)
+        if self._has_mxfp_c8_recipe and not self.enable_fa_quant:
+            # The checkpoint carries the MXFP8 KV recipe but the serve does
+            # not enable it (no --kv-cache-dtype mxfp8): the static V-cache
+            # scale (fa_v.scale, FAKQuant's key reused by the MXFP recipe)
+            # has no parameter to land on with a float KV cache. Sink
+            # attention models must take this path for now — the C8-MXFP
+            # backend does not thread sink weights into quant_flash_attn, so
+            # enabling the recipe would silently drop sink semantics.
+            return (*base, ".fa_v.scale", ".fa_v.offset", *_MXFP_C8_UNUSED_FA_SUFFIXES)
         return base
 
     def get_kv_quant_dtype(self, layer_name, cache_dtype, model_config):
