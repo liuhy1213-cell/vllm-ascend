@@ -12,9 +12,9 @@ SCENARIO_NAME="1p1d-tp8ep8-eplb"
 SCENARIO_DESC="1P1D：P0/D0 各 TP8·EP8，MRv2 异步 EPLB（STAIR）"
 
 # ---------- 节点 / 端口 ----------
-P0_IP="10.222.44.14"
+P0_IP="10.222.39.109"
 P1_IP=""        # 1P1D：无 P1（保留空值，rs/proxy.sh 的 set -u 依赖它）
-D0_IP="10.222.45.240"
+D0_IP="10.222.46.189"
 D1_IP=""        # 1P1D：无 D1
 MOONCAKE_RPC_PORT="50090"
 MOONCAKE_METRICS_PORT=9004

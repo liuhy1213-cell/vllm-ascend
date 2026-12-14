@@ -2,7 +2,7 @@
     "metadata_server": "P2PHANDSHAKE",
     "protocol": "ascend",
     "device_name": "",
-    "master_server_address": "10.222.44.14:50090",
+    "master_server_address": "10.222.39.109:50090",
     "global_segment_size": "50GB",
     "preferred_segment": false,
     "prefer_alloc_in_same_node": true
