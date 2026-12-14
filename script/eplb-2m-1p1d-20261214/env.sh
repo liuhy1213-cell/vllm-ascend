@@ -50,9 +50,9 @@ VLLM=vllm
 EPLB_WINDOW_SIZE="${EPLB_WINDOW_SIZE:-1000}"
 EPLB_STEP_INTERVAL="${EPLB_STEP_INTERVAL:-3000}"
 EPLB_NUM_REDUNDANT_EXPERTS="${EPLB_NUM_REDUNDANT_EXPERTS:-16}"
-# 通信器：hixl（需 CANN HIXL 运行时）或 torch_gloo（CPU 暂存）。
-# 显式指定可跳过 HIXL 可用性探测；hixl 初始化失败时引擎会直接报错，不会静默回落。
-EPLB_COMMUNICATOR="${EPLB_COMMUNICATOR:-torch_gloo}"
+# 通信器：hixl（需 CANN HIXL 运行时，默认）或 torch_gloo（CPU 暂存，性能较差）。
+# hixl 初始化失败时引擎会直接报错，不会静默回落。
+EPLB_COMMUNICATOR="${EPLB_COMMUNICATOR:-hixl}"
 # 均衡度日志有额外通信开销，生产默认关闭；验证期可置 1。
 EPLB_LOG_BALANCEDNESS="${EPLB_LOG_BALANCEDNESS:-0}"
 EPLB_LOG_BALANCEDNESS_INTERVAL="${EPLB_LOG_BALANCEDNESS_INTERVAL:-10}"
