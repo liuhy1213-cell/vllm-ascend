@@ -39,6 +39,7 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.config.model import str_dtype_to_torch_dtype
 from vllm.distributed import (
+    get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -1054,6 +1055,51 @@ class IQuestQ1Model(nn.Module):
             raise NotImplementedError("IQuestQ1 over-encoding embeddings are not supported")
         self.enable_sink_attention = getattr(config, "enable_sink_attention", False)
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
+        parallel_config = vllm_config.parallel_config
+        self._num_redundant_experts = (
+            int(parallel_config.eplb_config.num_redundant_experts)
+            if parallel_config.enable_eplb
+            else 0
+        )
+        self._eplb_physical_to_logical_ids: list[int] | None = None
+
+    def _moe_ep_size(self) -> int:
+        for module in self.modules():
+            moe_config = getattr(module, "moe_config", None)
+            if moe_config is not None and hasattr(moe_config, "ep_size"):
+                return int(moe_config.ep_size)
+        return int(get_ep_group().world_size)
+
+    def _physical_expert_to_logical_ids(self) -> list[int]:
+        """Physical expert slot -> logical expert id used by EPLB weights.
+
+        The checkpoint stores one copy per logical expert, while the MoE
+        layers allocate ``num_experts + num_redundant_experts`` physical
+        slots. vLLM-Ascend spreads the redundant slots across EP ranks (see
+        ``patch_eplb._build_distributed_initial_expert_map``), and the EPLB
+        routing tables are derived from the same layout, so the loader must
+        replicate logical weights according to that layout instead of
+        assuming ``[logical experts..., redundant copies of 0..R-1]``.
+        """
+        if self._eplb_physical_to_logical_ids is not None:
+            return self._eplb_physical_to_logical_ids
+        num_logical = self.config.num_experts
+        if self._num_redundant_experts == 0:
+            mapping = list(range(num_logical))
+        else:
+            from vllm_ascend.patch.platform.patch_eplb import (
+                _build_distributed_initial_expert_map,
+            )
+
+            mapping = list(
+                _build_distributed_initial_expert_map(
+                    num_logical,
+                    self._num_redundant_experts,
+                    ep_size=self._moe_ep_size(),
+                )
+            )
+        self._eplb_physical_to_logical_ids = mapping
+        return mapping
 
     def embed_input_ids(self, input_ids: torch.Tensor, oe_input_ids: torch.Tensor | None = None) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -1132,6 +1178,7 @@ class IQuestQ1Model(nn.Module):
             ckpt_down_proj_name="down_proj",
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.num_experts,
+            num_redundant_experts=self._num_redundant_experts,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -1210,22 +1257,22 @@ class IQuestQ1Model(nn.Module):
                         name = name.replace("experts.fc", "experts.routed_experts.w13_weight")
                         param = params_dict[name]
                         weight_loader = param.weight_loader
-                        for expert_id in range(self.config.num_experts):
+                        for physical_id, logical_id in enumerate(self._physical_expert_to_logical_ids()):
                             # w1 shard
                             weight_loader(
                                 param,
-                                loaded_weight[expert_id][: self.config.intermediate_size],
+                                loaded_weight[logical_id][: self.config.intermediate_size],
                                 name,
                                 shard_id="w1",
-                                expert_id=expert_id,
+                                expert_id=physical_id,
                             )
                             # w3 shard
                             weight_loader(
                                 param,
-                                loaded_weight[expert_id][self.config.intermediate_size :],
+                                loaded_weight[logical_id][self.config.intermediate_size :],
                                 name,
                                 shard_id="w3",
-                                expert_id=expert_id,
+                                expert_id=physical_id,
                             )
                         loaded_params.add(name)
                         continue
@@ -1239,13 +1286,13 @@ class IQuestQ1Model(nn.Module):
                         name = name.replace("experts.proj", "experts.routed_experts.w2_weight")
                         param = params_dict[name]
                         weight_loader = param.weight_loader
-                        for expert_id in range(self.config.num_experts):
+                        for physical_id, logical_id in enumerate(self._physical_expert_to_logical_ids()):
                             weight_loader(
                                 param,
-                                loaded_weight[expert_id],
+                                loaded_weight[logical_id],
                                 name,
                                 shard_id="w2",
-                                expert_id=expert_id,
+                                expert_id=physical_id,
                             )
                         loaded_params.add(name)
                         continue
