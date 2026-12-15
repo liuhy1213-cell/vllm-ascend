@@ -1873,9 +1873,7 @@ class MooncakeConnectorWorker:
             for layer_name, kv_cache_tuple in kv_caches.items():
                 if isinstance(kv_cache_tuple, (list, tuple)) is False:
                     kv_cache_tuple = [kv_cache_tuple]
-                tensors = sorted(kv_cache_tuple, key=lambda t: t.data_ptr())
-                if len(tensors) == 1:
-                    single_kv_cache = tensors[0]
+                for single_kv_cache in kv_cache_tuple:
                     tensor_num_blocks = single_kv_cache.shape[0]
                     block_size_scale = tensor_num_blocks // self.num_blocks
                     block_shape = single_kv_cache.shape[1:]

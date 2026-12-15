@@ -94,6 +94,9 @@ def tiny_config(monkeypatch):
 
 
 def _rms_norm(x, module):
+    # IQuestQ1RMSNorm casts to the gamma dtype before the fused op (aclnn
+    # requires matching dtypes), so the reference must round the same way.
+    x = x.to(module.weight.dtype)
     return F.rms_norm(x.float(), (x.shape[-1],), module.weight.float(), module.variance_epsilon).to(x.dtype)
 
 

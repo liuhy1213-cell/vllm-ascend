@@ -64,7 +64,9 @@ class GraphFusionPassManager:
             self.passes.append(
                 AddRMSNormQuantFusionPass(
                     config,
-                    fuse_add_rms_norm_mx_quant=self.ascend_compilation_config.fuse_add_rms_norm_mx_quant,
+                    fuse_add_rms_norm_mx_quant=getattr(
+                        self.ascend_compilation_config, "fuse_add_rms_norm_mx_quant", True
+                    ),
                 )
             )
 
@@ -75,7 +77,7 @@ class GraphFusionPassManager:
 
         # Must run before muls_add: the dominant residual+norm shape is
         # x + branch * scale, and muls_add would fold the mul and add first.
-        if self.ascend_compilation_config.fuse_add_rms_norm:
+        if getattr(self.ascend_compilation_config, "fuse_add_rms_norm", False):
             from .passes.add_rms_norm_fusion_pass import AddRMSNormFusionPass
 
             self.passes.append(AddRMSNormFusionPass(config))

@@ -40,9 +40,12 @@ class TestC8TransferConnector(TestBase):
     def test_memcache_passes_forward_connector_check(self):
         impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
         output = torch.zeros(1)
+        # A store-only AscendStoreConnector KV pool is accepted regardless of
+        # its backend here (uses_kv_pool_connector covers the PD-Mixed
+        # topology), so both backends fall through to the KV-cache shape check.
         for backend, expected_error in (
             ("memcache", "requires a.*KV cache"),
-            ("mooncake", "requires MooncakeConnectorV1"),
+            ("mooncake", "requires a.*KV cache"),
         ):
             with self.subTest(backend=backend):
                 impl.vllm_config = SimpleNamespace(
@@ -51,7 +54,7 @@ class TestC8TransferConnector(TestBase):
                         kv_connector_extra_config={"backend": backend},
                     )
                 )
-                error_type = RuntimeError if backend == "memcache" else NotImplementedError
+                error_type = RuntimeError
                 with self.assertRaisesRegex(error_type, expected_error):
                     impl.forward(None, None, None, None, (), SimpleNamespace(), output=output)
 

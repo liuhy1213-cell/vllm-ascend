@@ -187,6 +187,27 @@ def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], m
             )
 
 
+def _should_use_mxfp_cache(spec: KVCacheSpec, vllm_config: VllmConfig) -> bool:
+    """Whether ``spec`` must be converted to the MXFP8 packet-packed layout.
+
+    ``--kv-cache-dtype mxfp8`` is a global switch, but
+    ``--kv-cache-dtype-skip-layers`` keeps some layers on the model dtype.
+    Those layers arrive here with a BF16 spec (vLLM promotes sliding-window
+    specs to ``FullAttentionSpec`` when the layers share a block pool), so the
+    global flag alone must not rewrite them: converting a BF16 layer made the
+    BF16 kernels write into an FP8 cache (Invalid_Argument_Tensor_Dtype in
+    ScatterPaKvCache). Without skip layers every attention layer stores MXFP8.
+    """
+    # Check the spec type first: partial configs in tests may not carry a
+    # cache_dtype, and only attention specs are MXFP candidates anyway.
+    if type(spec) not in (FullAttentionSpec, SlidingWindowSpec):
+        return False
+    if not is_c8_mxfp_kv_quant(vllm_config):
+        return False
+    skip_layers = getattr(getattr(vllm_config, "cache_config", None), "kv_cache_dtype_skip_layers", None)
+    return is_mxfp_cache_spec(spec) or not skip_layers
+
+
 def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
     """Build Ascend-specific KV cache specs for v2 worker patching."""
     kv_cache_spec: dict[str, KVCacheSpec] = {}
@@ -246,7 +267,7 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
         # --kv-cache-dtype-skip-layers layers are BF16 too; rewriting those to
         # the packet-packed FP8 layout made the BF16 kernels write into an FP8
         # cache (Invalid_Argument_Tensor_Dtype in ScatterPaKvCache).
-        if is_c8_mxfp_kv_quant(vllm_config) and is_mxfp_cache_spec(spec):
+        if _should_use_mxfp_cache(spec, vllm_config):
             spec = mxfp_cache_spec(spec)
         elif type(spec) is FullAttentionSpec and is_qfa_int8_kv_quant(vllm_config):
             spec = qfa_int8_cache_spec(spec)
@@ -1679,7 +1700,7 @@ def _reshape_kv_cache_v2(
 
             # Per-layer spec, not the global cache_dtype: skip-quantized
             # (BF16) layers reach here as promoted FullAttentionSpecs.
-            if is_mxfp_cache_spec(kv_cache_spec):
+            if _should_use_mxfp_cache(kv_cache_spec, vllm_config):
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("C8_MXFP requires one combined raw allocation per layer.")

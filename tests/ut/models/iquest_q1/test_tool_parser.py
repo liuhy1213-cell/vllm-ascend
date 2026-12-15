@@ -143,7 +143,9 @@ def test_disabled_tool_parsing_passes_xml_through(tokenizer, without_tools):
     if without_tools:
         request.tools = None
     parser = IQuestQ1ToolParser(tokenizer)
-    assert parser.adjust_request(request).skip_special_tokens
+    # vLLM 0.34 leaves skip_special_tokens at None unless a parser asks for a
+    # value; disabled parsing must not force it off (False).
+    assert parser.adjust_request(request).skip_special_tokens is not False
     text = _call(text="123")
     assert parser.extract_tool_calls(text, request).content == text
     assert "".join(result.content or "" for result in _stream(parser, list(text), request)) == text

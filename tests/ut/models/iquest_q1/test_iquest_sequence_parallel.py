@@ -62,10 +62,12 @@ def test_layer_zero_keeps_full_tokens_before_sharding(monkeypatch):
     class Layer:
         def __init__(self, layer_idx):
             self.layer_idx = layer_idx
+            self.use_sandwich_norm = False
+            self.attention_norm = SimpleNamespace(weight=torch.ones(2, 2))
             self.inputs = []
             self.sp_active = []
 
-        def __call__(self, positions, hidden_states, sp_active):
+        def __call__(self, positions, hidden_states, sp_active, **kwargs):
             self.inputs.append(hidden_states.clone())
             self.sp_active.append(sp_active)
             return hidden_states + 1
@@ -122,6 +124,16 @@ def test_decoder_skips_bf16_gather_when_qkv_agmm_is_ready(monkeypatch):
             self.calls.append((positions.shape[0], hidden_states.shape[0], sp_active, qkv_input_is_sharded))
             return torch.zeros_like(hidden_states)
 
+    class _Norm:
+        """Callable norm weights for the fused add+RMSNorm chain."""
+
+        def __init__(self, size=8):
+            self.weight = torch.ones(size)
+            self.variance_epsilon = 1e-5
+
+        def __call__(self, value):
+            return value
+
     attention = FusedAttention()
     layer = SimpleNamespace(
         use_sequence_parallel=True,
@@ -130,7 +142,7 @@ def test_decoder_skips_bf16_gather_when_qkv_agmm_is_ready(monkeypatch):
         self_attn=attention,
         attn_out_norm=lambda value: value,
         attn_out_scale=1.0,
-        feed_forward_norm=lambda value: value,
+        feed_forward_norm=_Norm(),
         _forward_ffn=lambda value, full_tokens, sp: torch.zeros_like(value),
         ffn_out_scale=1.0,
     )
@@ -173,8 +185,18 @@ def test_qkv_agmm_quantizes_local_shard_and_uses_nd_weight(monkeypatch):
     attention = SimpleNamespace(
         qkv_proj=qkv_proj,
         _qkv_agmm_op=agmm,
+        _qkv_agmm_api="cann",
         _fused_qkv_agmm_ready=lambda: True,
     )
+    # Bind the real methods to the stand-in namespace: an unbound function
+    # attribute would receive quantized_x as ``self``.
+    attention._qkv_agmm_call = lambda api, qx, xs: iquest_model.IQuestQ1Attention._qkv_agmm_call(
+        attention, api, qx, xs
+    )
+    attention._qkv_agmm_dispatch = lambda qx, xs: iquest_model.IQuestQ1Attention._qkv_agmm_dispatch(
+        attention, qx, xs
+    )
+    monkeypatch.setattr(iquest_model, "_AGMM_ENTRY", None)
     monkeypatch.setattr(
         iquest_model,
         "get_tp_group",

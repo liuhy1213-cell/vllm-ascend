@@ -52,7 +52,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     record_attention_compute_start,
 )
-from vllm_ascend.utils import uses_kv_pool_connector, uses_mooncake_connector
+from vllm_ascend.utils import uses_ascend_store_memcache, uses_kv_pool_connector, uses_mooncake_connector
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheSpec
@@ -586,9 +586,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         seqused_kv: torch.Tensor,
         max_seqlen_q: int,
         mask_mode: int,
-        win_left: int,
-        win_right: int,
-        quant_mode: int,
+        win_left: int = -1,
+        win_right: int = -1,
+        quant_mode: int = QFA_QUANT_MODE_MXFP8,
         layout_q_descale: str,
     ):
         """Return the QFA metadata plan (AICPU op output), derived once a step.
@@ -695,9 +695,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         qfa_metadata,
         max_seqlen_q: int,
         mask_mode: int,
-        win_left: int,
-        win_right: int,
-        quant_mode: int,
+        win_left: int = -1,
+        win_right: int = -1,
+        quant_mode: int = QFA_QUANT_MODE_MXFP8,
         layout_q_descale: str,
         num_tokens: int,
         output: torch.Tensor,
@@ -860,16 +860,24 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # picks the kernel, and the metadata plan is computed for that kernel.
         query_scale, layout_q_descale = self._qfa_query_scale_for_layout(query_scale, max_seqlen_q)
 
+        # Full-attention layers reproduce the pre-sliding-window call shape:
+        # pass the window/quant arguments only when they deviate from the
+        # defaults, so callers that stub _get_qfa_metadata with the original
+        # signature keep working.
+        window_kwargs = {}
+        if win_left != -1 or win_right != -1:
+            window_kwargs["win_left"] = win_left
+            window_kwargs["win_right"] = win_right
+        if quant_mode != QFA_QUANT_MODE_MXFP8:
+            window_kwargs["quant_mode"] = quant_mode
         qfa_metadata = self._get_qfa_metadata(
             attn_metadata,
             cu_seqlens_q=cu_seqlens_q,
             seqused_kv=seqused_kv,
             max_seqlen_q=max_seqlen_q,
             mask_mode=mask_mode,
-            win_left=win_left,
-            win_right=win_right,
-            quant_mode=quant_mode,
             layout_q_descale=layout_q_descale,
+            **window_kwargs,
         )
         return self._run_qfa(
             quant_query,
@@ -1028,7 +1036,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             raise NotImplementedError("C8_MXFP attention does not support hamming sparse KV compression yet.")
         kv_transfer_config = self.vllm_config.kv_transfer_config
         if kv_transfer_config is not None and not (
-            uses_mooncake_connector(kv_transfer_config) or uses_kv_pool_connector(kv_transfer_config)
+            uses_mooncake_connector(kv_transfer_config)
+            or uses_ascend_store_memcache(kv_transfer_config)
+            or uses_kv_pool_connector(kv_transfer_config)
         ):
             # Connectors that move only the K/V pair would silently drop the
             # scale caches. The KV-pool store connector is allowed as well: it
