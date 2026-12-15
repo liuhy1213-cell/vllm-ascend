@@ -94,6 +94,9 @@ def tiny_config(monkeypatch):
 
 
 def _rms_norm(x, module):
+    # IQuestQ1RMSNorm casts to the gamma dtype first (the fused op requires
+    # matching dtypes), so mirror that before the fp32 normalization.
+    x = x.to(module.weight.dtype)
     return F.rms_norm(x.float(), (x.shape[-1],), module.weight.float(), module.variance_epsilon).to(x.dtype)
 
 

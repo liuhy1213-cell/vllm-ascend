@@ -1,5 +1,5 @@
 import torch
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -72,15 +72,44 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
             )
 
             config = get_ascend_config()
+            # create_weights also runs in unit tests without a VllmConfig
+            # context; there it must keep the non-DCP class swap.
+            vllm_config = get_current_vllm_config_or_none()
+            parallel_config = None if vllm_config is None else vllm_config.parallel_config
+            dcp_enabled = bool(
+                parallel_config is not None and parallel_config.decode_context_parallel_size > 1
+            )
+            if dcp_enabled and parallel_config.cp_kv_cache_interleave_size != 1:
+                raise ValueError(
+                    "C8-MXFP8/QFA + DCP requires cp_kv_cache_interleave_size=1: the "
+                    "device-side shard lengths and the SWA shard window assume token "
+                    f"interleaving, got {parallel_config.cp_kv_cache_interleave_size}."
+                )
             rotation = getattr(config, "c8_qk_rotation", "none")
             if rotation == "hadamard" and layer.head_size != 128:
                 raise ValueError("c8_qk_rotation=hadamard requires Q/K head dimension 128.")
             layer.attn_backend = AscendC8MXFPAttentionBackend
-            layer.impl.__class__ = AscendC8MXFPAttentionBackendImpl
+            if dcp_enabled:
+                from vllm_ascend.attention.attention_c8_mxfp_dcp import AscendC8MXFPAttentionDCPImpl
+
+                layer.impl.__class__ = AscendC8MXFPAttentionDCPImpl
+            else:
+                layer.impl.__class__ = AscendC8MXFPAttentionBackendImpl
             # Changing __class__ does not invoke the new class's __init__, so
             # initialize the state the impl relies on here.
             layer.impl.enable_hamming_sparse = False
             layer.impl.c8_qk_rotation = rotation
+            # Replicated-cache PCP: the class swap skipped the impl __init__,
+            # so publish the CP flags the forward path reads (a derived impl
+            # such as IQuest's sink attention may already have set them).
+            layer.impl.pcp_enabled = bool(
+                parallel_config is not None and parallel_config.prefill_context_parallel_size > 1
+            )
+            layer.impl.is_pcp_decode_sharded = bool(
+                parallel_config is not None
+                and parallel_config.prefill_context_parallel_size > 1
+                and parallel_config.decode_context_parallel_size == 1
+            )
             layer.impl.enable_kv_center = (
                 bool(getattr(config, "enable_kv_center", False)) and getattr(layer, "sliding_window", None) is None
             )

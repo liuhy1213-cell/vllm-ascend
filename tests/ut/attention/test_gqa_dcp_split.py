@@ -460,6 +460,7 @@ def test_v1_draft_builder_owns_history_and_padding_without_manager_override(rank
         causal=True,
         is_prefilling=torch.ones(16, dtype=torch.bool),
         context_parallel_metadata=object(),
+        qfa_shared_metadata_cache={},
     )
     manager = object.__new__(DCPManager)
     manager.dcp_world_size, manager.dcp_world_rank = 2, rank

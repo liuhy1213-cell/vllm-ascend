@@ -2279,7 +2279,7 @@ class TestAscendMLAImpl(TestBase):
         self.impl.q_proj.weight_scale.data = torch.randn(128, 128)
         self.impl.fused_qkv_a_proj = MagicMock()
         self.impl.fused_qkv_a_proj.weight.data = torch.randn(128, 128, 64)
-        self.impl.fused_qkv_a_proj.weight_scale = torch.randn(64)
+        self.impl.fused_qkv_a_proj.weight_scale = torch.randn(64, 1)
 
         mock_layer = MagicMock()
         mock_layer.quant_kscale = torch.randn(128)
@@ -2302,7 +2302,7 @@ class TestAscendMLAImpl(TestBase):
         self.impl.q_proj.weight_scale.data = torch.randn(128, 128)
         self.impl.fused_qkv_a_proj = MagicMock()
         self.impl.fused_qkv_a_proj.weight.data = torch.randn(128, 128, 64)
-        self.impl.fused_qkv_a_proj.weight_scale = torch.randn(64)
+        self.impl.fused_qkv_a_proj.weight_scale = torch.randn(64, 1)
         self.impl.q_lora_rank = 32
         self.impl.vllm_config.scheduler_config.max_num_batched_tokens = 4096
         self.impl.vllm_config.kv_transfer_config = MagicMock()

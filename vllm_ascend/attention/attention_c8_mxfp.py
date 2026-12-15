@@ -37,6 +37,7 @@ from vllm.v1.attention.backend import (  # type: ignore
     AttentionCGSupport,
     AttentionLayer,
 )
+from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 
 from vllm_ascend.attention.attention_v1 import (
@@ -45,7 +46,8 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendMetadata,
 )
-from vllm_ascend.attention.utils import enable_dcp, enable_pcp, notify_kv_cache_written
+from vllm_ascend.attention.context_parallel.common_cp import get_pcp_num_replicated_tokens
+from vllm_ascend.attention.utils import enable_dcp, notify_kv_cache_written
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     record_attention_compute_start,
 )
@@ -391,15 +393,29 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type["AscendC8MXFPAttentionBackendImpl"]:
-        if enable_pcp() or enable_dcp():
-            raise NotImplementedError("C8_MXFP attention does not support PCP/DCP yet.")
+        if enable_dcp():
+            from vllm_ascend.attention.attention_c8_mxfp_dcp import AscendC8MXFPAttentionDCPImpl
+
+            return AscendC8MXFPAttentionDCPImpl
         return AscendC8MXFPAttentionBackendImpl
 
     @staticmethod
     def get_builder_cls() -> type["AscendC8MXFPMetadataBuilder"]:
-        if enable_pcp() or enable_dcp():
-            raise NotImplementedError("C8_MXFP attention does not support PCP/DCP yet.")
+        if enable_dcp():
+            from vllm_ascend.attention.attention_c8_mxfp_dcp import AscendC8MXFPDCPMetadataBuilder
+
+            return AscendC8MXFPDCPMetadataBuilder
         return AscendC8MXFPMetadataBuilder
+
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        # PCP keeps the cache replicated: forward gathers the rank-local float
+        # K/V with the PCP-expanded slot mapping, quantizes/scatters the
+        # gathered rows, and QFA then reads the complete cache for rank-local
+        # queries. This mirrors V4.1's replicated-cache PCP (the KV projection
+        # is per token, so gathering K/V is equivalent to gathering hidden
+        # states) and needs no cross-rank partial-output/LSE merge.
+        return True
 
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int]:
@@ -520,6 +536,10 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     c8_qk_rotation: str = "none"
     enable_kv_center: bool = False
     qk_hadamard: torch.Tensor | None = None
+    # PCP (replicated cache) opt-in, refreshed by the C8 quant method. Kept as
+    # class defaults because the class swap bypasses ``__init__``.
+    pcp_enabled: bool = False
+    is_pcp_decode_sharded: bool = False
 
     def _qfa_sink_key(self, layer):
         sink_key = getattr(layer, "sink_key", None)
@@ -866,9 +886,13 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         key_scale: torch.Tensor,
         kv_cache: tuple[torch.Tensor, ...],
         attn_metadata: AscendMetadata,
+        slot_mapping: torch.Tensor | None = None,
     ) -> None:
         num_actual_tokens = quant_key.shape[0]
-        slot_mapping = attn_metadata.slot_mapping[:num_actual_tokens]
+        # PCP passes the gathered (rank-major, global) slot mapping explicitly;
+        # its length is the post-gather token count, not the local one.
+        if slot_mapping is None:
+            slot_mapping = attn_metadata.slot_mapping[:num_actual_tokens]
         key_cache, value_cache = kv_cache[0], kv_cache[1]
         # Scatter the K/V payloads through the strided packet views; the
         # operator's tiling consumes the dim0 stride as the block stride.
@@ -889,6 +913,47 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             slot_mapping,
         )
         notify_kv_cache_written()
+
+    def _prepare_cache_inputs(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AscendMetadata,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Return the float K/V rows to quantize and the slots to write them to.
+
+        Without PCP this is the rank-local actual-token slice. With PCP the
+        cache is replicated (the V4.1 CP contract): every rank owns the
+        complete KV cache and rank-local queries read it. Gather the local
+        float K/V with the PCP-expanded slot mapping *before* quantizing, so
+        the rank-major padded rows line up with the scheduler-global slots.
+        PAD rows gather to PAD_SLOT_ID and are skipped by the K/V scatter; the
+        K-scale scatter clamps them to the null block, exactly like ordinary
+        dummy padding.
+        """
+        local_num_actual = attn_metadata.num_actual_tokens
+        cache_key, cache_value = key[:local_num_actual], value[:local_num_actual]
+        if not self.pcp_enabled:
+            return cache_key, cache_value, None
+
+        local_num_padded = attn_metadata.pcp_local_num_input_tokens
+        assert local_num_padded is not None, "PCP metadata must be finalized before execution."
+        pad = local_num_padded - local_num_actual
+        if pad > 0:
+            cache_key = torch.cat(
+                (cache_key, cache_key.new_zeros((pad, *cache_key.shape[1:]))),
+                dim=0,
+            )
+            cache_value = torch.cat(
+                (cache_value, cache_value.new_zeros((pad, *cache_value.shape[1:]))),
+                dim=0,
+            )
+        (cache_key, cache_value), cache_slot_mapping = _gather_prefill_cache_inputs(
+            (cache_key, cache_value),
+            attn_metadata.slot_mapping,
+            get_pcp_num_replicated_tokens(attn_metadata.num_decode_tokens, self.is_pcp_decode_sharded),
+        )
+        return cache_key, cache_value, cache_slot_mapping
 
     def forward(
         self,
@@ -995,25 +1060,34 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # their (dummy) K/V would corrupt the shared slots, so only the
         # owner layer quantizes and scatters K/V.
         if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
+            cache_key, cache_value, cache_slot_mapping = self._prepare_cache_inputs(key, value, attn_metadata)
+
             key_mxfp8, key_scale = torch_npu.npu_dynamic_mx_quant(
-                key[: attn_metadata.num_actual_tokens],
+                cache_key,
                 dst_type=torch.float8_e4m3fn,
                 scale_alg=self.mx_scale_alg,
             )
 
-            original_value_shape = value.shape
-            value = value.view(original_value_shape[0], -1)
+            original_value_shape = cache_value.shape
+            cache_value = cache_value.view(original_value_shape[0], -1)
             value_mxfp8 = torch_npu.npu_quantize(
-                value[: attn_metadata.num_actual_tokens],
+                cache_value,
                 layer.v_cache_scale_float_reciprocal,
                 None,
                 torch.float8_e4m3fn,
                 -1,
                 False,
             )
-            value_mxfp8 = value_mxfp8.view((attn_metadata.num_actual_tokens, *original_value_shape[1:]))
+            value_mxfp8 = value_mxfp8.view((original_value_shape[0], *original_value_shape[1:]))
 
-            self.reshape_and_cache(key_mxfp8, value_mxfp8, key_scale, kv_cache, attn_metadata)
+            self.reshape_and_cache(
+                key_mxfp8,
+                value_mxfp8,
+                key_scale,
+                kv_cache,
+                attn_metadata,
+                slot_mapping=cache_slot_mapping,
+            )
 
         # PA_NZ: QFA reads the packet-packed strided cache views directly
         # (built once at allocation) -- no transpose, no storage copy.

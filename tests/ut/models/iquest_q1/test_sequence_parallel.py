@@ -5,6 +5,26 @@ import torch
 from vllm_ascend.models.iquest_q1 import model as iquest_model
 
 
+def test_pcp_disables_custom_sequence_parallel():
+    """PCP already partitions tokens; FlashComm1 SP must not shard them again."""
+    parallel = SimpleNamespace(
+        tensor_parallel_size=8,
+        prefill_context_parallel_size=2,
+        use_sequence_parallel_moe=True,
+    )
+    assert iquest_model._use_sequence_parallel(SimpleNamespace(parallel_config=parallel)) is False
+
+
+def test_sequence_parallel_still_enabled_without_pcp(monkeypatch):
+    monkeypatch.setattr(iquest_model, "_flashcomm_enabled", lambda _config: True)
+    parallel = SimpleNamespace(
+        tensor_parallel_size=8,
+        prefill_context_parallel_size=1,
+        use_sequence_parallel_moe=True,
+    )
+    assert iquest_model._use_sequence_parallel(SimpleNamespace(parallel_config=parallel)) is True
+
+
 def test_o_proj_reduce_scatter_only_for_active_prefill(monkeypatch):
     calls = []
     monkeypatch.setattr(
@@ -60,6 +80,10 @@ def test_layer_zero_keeps_full_tokens_before_sharding(monkeypatch):
     )
 
     class Layer:
+        # The model's driver branches on sandwich norm; the fake exposes the
+        # simple sandwich path (one norm + residual inside the layer call).
+        use_sandwich_norm = True
+
         def __init__(self, layer_idx):
             self.layer_idx = layer_idx
             self.inputs = []
@@ -122,6 +146,15 @@ def test_decoder_skips_bf16_gather_when_qkv_agmm_is_ready(monkeypatch):
             self.calls.append((positions.shape[0], hidden_states.shape[0], sp_active, qkv_input_is_sharded))
             return torch.zeros_like(hidden_states)
 
+    class _Norm:
+        # npu_add_rms_norm reads the norm module's weight/eps; the call itself
+        # is identity so the test only pins the gather/shard decision.
+        weight = torch.ones(8)
+        variance_epsilon = 1e-6
+
+        def __call__(self, value):
+            return value
+
     attention = FusedAttention()
     layer = SimpleNamespace(
         use_sequence_parallel=True,
@@ -130,7 +163,7 @@ def test_decoder_skips_bf16_gather_when_qkv_agmm_is_ready(monkeypatch):
         self_attn=attention,
         attn_out_norm=lambda value: value,
         attn_out_scale=1.0,
-        feed_forward_norm=lambda value: value,
+        feed_forward_norm=_Norm(),
         _forward_ffn=lambda value, full_tokens, sp: torch.zeros_like(value),
         ffn_out_scale=1.0,
     )
@@ -173,8 +206,14 @@ def test_qkv_agmm_quantizes_local_shard_and_uses_nd_weight(monkeypatch):
     attention = SimpleNamespace(
         qkv_proj=qkv_proj,
         _qkv_agmm_op=agmm,
+        _qkv_agmm_api="cann",
         _fused_qkv_agmm_ready=lambda: True,
     )
+    # The dispatch entry is fixed once per process; pin it to the CANN probe
+    # for this test and bind the real helpers onto the fake module object.
+    monkeypatch.setattr(iquest_model, "_AGMM_ENTRY", None)
+    attention._qkv_agmm_dispatch = iquest_model.IQuestQ1Attention._qkv_agmm_dispatch.__get__(attention)
+    attention._qkv_agmm_call = iquest_model.IQuestQ1Attention._qkv_agmm_call.__get__(attention)
     monkeypatch.setattr(
         iquest_model,
         "get_tp_group",

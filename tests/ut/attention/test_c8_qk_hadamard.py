@@ -189,8 +189,16 @@ class TestC8QKHadamard(unittest.TestCase):
                     num_kv_heads=2,
                     head_size=128,
                     kv_sharing_target_layer_name=sharing,
+                    enable_kv_center=False,
                     vllm_config=SimpleNamespace(kv_transfer_config=None),
                     _qfa_sink_key=lambda _layer: None,
+                    # Production slices the actual-token rows before quantizing;
+                    # mirror it so the fake hooks observe the same slices.
+                    _prepare_cache_inputs=lambda key, value, md: (
+                        key[: md.num_actual_tokens],
+                        value[: md.num_actual_tokens],
+                        None,
+                    ),
                     reshape_and_cache=cache_update,
                     _forward_mxfp8_attention=downstream,
                 )
@@ -213,7 +221,9 @@ class TestC8QKHadamard(unittest.TestCase):
                 self.assertEqual(v_quant.call_count, 0 if sharing else 1)
                 self.assertEqual(cache_update.call_count, 0 if sharing else 1)
                 if not sharing:
-                    self.assertEqual(value.slices, [])
+                    # The cache hook slices V to the actual-token rows directly
+                    # (the old path sliced a flattened view instead).
+                    self.assertEqual(value.slices, [slice(None, 7)])
 
     def test_sink_uses_fp32_derived_buffer_without_mutating_parameter(self):
         class FakeTensor:
@@ -284,8 +294,8 @@ class TestC8QKHadamard(unittest.TestCase):
         select = load_method(
             "vllm_ascend/attention/attention_c8_mxfp.py", "AscendC8MXFPAttentionBackendImpl", "_qfa_sink_key"
         )
-        self.assertIs(select(SimpleNamespace(c8_qk_rotation="none"), layer), original)
-        self.assertIs(select(SimpleNamespace(c8_qk_rotation="hadamard"), layer), layer._c8_rotated_sink_key)
+        self.assertIs(select(SimpleNamespace(c8_qk_rotation="none", enable_kv_center=False), layer), original)
+        self.assertIs(select(SimpleNamespace(c8_qk_rotation="hadamard", enable_kv_center=False), layer), layer._c8_rotated_sink_key)
 
 
 if __name__ == "__main__":
