@@ -80,11 +80,10 @@ exec "$VLLM" serve "$MODEL_PATH" \
   --enable-prefix-caching \
   --enforce-eager \
   --api-server-count 4 \
-  --additional-config '{"enable_kv_center": true,"enable_iquest_qkv_agmm":1,"c8_full_mx_scale_alg":1,"c8_swa_mx_scale_alg":1,"c8_qk_rotation":"hadamard","enable_fused_mc2":2,"enable_iquest_triton_qk_norm":1,"enable_flashcomm1":true,"enable_cpu_binding":true,"eplb_config":{"load_collection_phase":"prefill"}}' \
+  --additional-config '{"enable_kv_center": true,"enable_iquest_qkv_agmm":1,"c8_full_mx_scale_alg":1,"c8_swa_mx_scale_alg":1,"c8_qk_rotation":"hadamard","enable_fused_mc2":2,"enable_iquest_triton_qk_norm":1,"enable_flashcomm1":true,"enable_cpu_binding":true,"eplb_config":{"load_collection_phase":"'"${EPLB_PREFILL_PHASE}"'"}}' \
   --profiler-config "{\"profiler\":\"torch\",\"torch_profiler_dir\":\"${PROFILE_DIR}/prefill\",\"torch_profiler_with_stack\":false}" \
   --enable-expert-parallel \
-  --enable-eplb \
-  --eplb-config "$EPLB_CONFIG" \
+  ${EPLB_CLI_ARGS[@]+"${EPLB_CLI_ARGS[@]}"} \
   --async-scheduling \
   --enable-prompt-tokens-details \
   --quantization ascend

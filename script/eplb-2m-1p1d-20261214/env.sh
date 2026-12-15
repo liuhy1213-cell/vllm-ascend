@@ -63,6 +63,17 @@ else
   _eplb_log=false
 fi
 EPLB_CONFIG="{\"window_size\": ${EPLB_WINDOW_SIZE}, \"step_interval\": ${EPLB_STEP_INTERVAL}, \"policy\": \"stair\", \"num_redundant_experts\": ${EPLB_NUM_REDUNDANT_EXPERTS}, \"communicator\": \"${EPLB_COMMUNICATOR}\", \"log_balancedness\": ${_eplb_log}, \"log_balancedness_interval\": ${EPLB_LOG_BALANCEDNESS_INTERVAL}}"
+# 总开关：1=启用 EPLB（默认），0=关闭用于对照
+EPLB_ENABLE="${EPLB_ENABLE:-1}"
+if [ "$EPLB_ENABLE" = "1" ]; then
+  EPLB_CLI_ARGS=(--enable-eplb --eplb-config "$EPLB_CONFIG")
+  EPLB_PREFILL_PHASE="prefill"
+  EPLB_DECODE_PHASE="decode"
+else
+  EPLB_CLI_ARGS=()
+  EPLB_PREFILL_PHASE="all"
+  EPLB_DECODE_PHASE="all"
+fi
 
 # ---------- Decode KV 卸载（host pinned 内存）----------
 # PreemptOffloadConnector 每 rank 申请的 pinned host 内存；容器需 --ulimit memlock=-1。

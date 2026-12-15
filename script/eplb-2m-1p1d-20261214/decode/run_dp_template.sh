@@ -105,9 +105,8 @@ exec "$VLLM" serve "$MODEL_PATH" \
   --speculative-config "{\"method\":\"eagle\",\"model\":\"${MTP_DIR}\",\"num_speculative_tokens\":5}" \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,80,96,112,128,192,240,288,336,384,576,672,720,768,864,960,1056,1152,1344,1536]}' \
   --async-scheduling \
-  --additional-config '{"enable_kv_center": true,"c8_full_mx_scale_alg":1, "c8_swa_mx_scale_alg":1,"c8_qk_rotation":"hadamard","ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"recompute_scheduler_enable":true,"enable_fused_mc2":1,"multistream_overlap_shared_expert":true,"enable_iquest_triton_qk_norm":1,"eplb_config":{"load_collection_phase":"decode"}}' \
+  --additional-config '{"enable_kv_center": true,"c8_full_mx_scale_alg":1, "c8_swa_mx_scale_alg":1,"c8_qk_rotation":"hadamard","ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"recompute_scheduler_enable":true,"enable_fused_mc2":1,"multistream_overlap_shared_expert":true,"enable_iquest_triton_qk_norm":1,"eplb_config":{"load_collection_phase":"'"${EPLB_DECODE_PHASE}"'"}}' \
   --profiler-config "{\"profiler\":\"torch\",\"torch_profiler_dir\":\"${PROFILE_DIR}/decode\",\"torch_profiler_with_stack\":false}" \
   --enable-expert-parallel \
-  --enable-eplb \
-  --eplb-config "$EPLB_CONFIG" \
+  ${EPLB_CLI_ARGS[@]+"${EPLB_CLI_ARGS[@]}"} \
   --quantization ascend
