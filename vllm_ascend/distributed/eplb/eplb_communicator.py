@@ -30,6 +30,19 @@ _HIXL_MEMORY_ALIGNMENT = 2 * 1024 * 1024
 _HIXL_MAX_REGISTERED_REGIONS = 4000
 _TRANSFER_TIMEOUT_SECONDS = 300
 _STATUS_POLL_SECONDS = 0.0005
+_HIXL_LOCAL_ENGINE_PORT_RETRIES = 16
+
+
+def _port_is_free(port: int) -> bool:
+    """Return True when *port* can be bound on all interfaces right now."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind(("", port))
+            return True
+        except OSError:
+            return False
 
 _ExpertMetadata = dict[tuple[int, int], tuple[tuple[int, ...], int]]
 
@@ -175,6 +188,37 @@ class _HixlSession:
         self._usable = False
         self._initializing = False
 
+    def _create_hixl_engine(self) -> tuple[Any, str]:
+        """Create a HIXL engine on a per-rank unique local address.
+
+        ``get_open_port()`` scans upward from ``VLLM_PORT``; when that variable
+        is set, every worker on the node resolves to the same first free port
+        and HIXL rejects the duplicate local addresses with FAILED (503900).
+        Offset the selection by rank and retry with fresh candidates when a
+        peer wins a race or the port is taken between the probe and HIXL's
+        own bind.
+        """
+        base_port = get_open_port()
+        last_status: int | None = None
+        last_address = ""
+        for attempt in range(_HIXL_LOCAL_ENGINE_PORT_RETRIES):
+            port = base_port + self._rank + attempt * self._world_size
+            if port > 65535:
+                break
+            if not _port_is_free(port):
+                continue
+            address = join_host_port(get_ip(), port)
+            engine = self._hixl.Hixl()
+            status = engine.initialize(address, {})
+            if status == self._hixl.SUCCESS:
+                logger.info("HIXL EPLB initialized local engine %s (rank %d)", address, self._rank)
+                return engine, address
+            last_status = status
+            last_address = address
+        raise RuntimeError(
+            f"HIXL EPLB initialize failed with status {last_status} for {last_address or 'no candidate port'}"
+        )
+
     def initialize(self, communicators: dict[str, "AscendHixlEplbCommunicator"]) -> None:
         local_engine = ""
         local_meta: dict[str, _ExpertMetadata] = {}
@@ -197,9 +241,7 @@ class _HixlSession:
             torch.npu.set_device(self._device)
             self._acl_context, status = acl.rt.get_context()
             self._check_status(status, "get ACL context")
-            self._engine = self._hixl.Hixl()
-            local_engine = join_host_port(get_ip(), get_open_port())
-            self._check_status(self._engine.initialize(local_engine, {}), "initialize")
+            self._engine, local_engine = self._create_hixl_engine()
 
         self._initializing = True
         for communicator in communicators.values():
