@@ -16,24 +16,11 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_ascend.distributed.kv_transfer import supports_mixed_attention_transfer
 from vllm_ascend.utils import enable_sfa, model_uses_kpool_indexer
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-
-
-def _supports_transfer(cfg: "VllmConfig") -> bool:
-    """The clipped-tail mapping requires matching peers and non-layerwise transfer."""
-    transfer = cfg.kv_transfer_config
-    if transfer is None:
-        return True
-    if getattr(transfer, "kv_connector", None) != "MooncakeConnectorV1":
-        return False
-    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
-    tp = cfg.parallel_config.tensor_parallel_size
-    return not extra.get("use_layerwise") and all(
-        (extra.get(role) or {}).get("tp_size") == tp for role in ("prefill", "decode")
-    )
 
 
 def can_share_mixed_attention(cfg: "VllmConfig", specs: Sequence[KVCacheSpec]) -> bool:
@@ -72,7 +59,7 @@ def can_share_mixed_attention(cfg: "VllmConfig", specs: Sequence[KVCacheSpec]) -
         or pc.decode_context_parallel_size != 1
         or pc.prefill_context_parallel_size != 1
         or cache.get_resolved_kv_cache_layout().name != "LBNHC"
-        or not _supports_transfer(cfg)
+        or not supports_mixed_attention_transfer(cfg)
     ):
         return False
     if any(
@@ -115,6 +102,28 @@ def group_mixed_attention(cfg: "VllmConfig", specs: Mapping[str, KVCacheSpec]) -
     return [KVCacheGroupSpec(list(full), mixed)] + [
         KVCacheGroupSpec(swa[i::count], specs[swa[0]]) for i in range(count)
     ]
+
+
+def has_mixed_attention_pool(config: KVCacheConfig) -> bool:
+    """Identify the overlay even after the scheduler flattens the full group's spec."""
+    groups = config.kv_cache_groups
+    tensors = config.kv_cache_tensors
+    if len(groups) < 2 or len(tensors) != len(groups) + 1:
+        return False
+    if not all(type(g.kv_cache_spec) is SlidingWindowSpec for g in groups[1:]):
+        return False
+    full, *windows, dense = tensors
+    return (
+        full.layers + dense.layers == groups[0].layer_names
+        and full.offset == 0
+        and dense.offset == len(full.layers) * full.layer_stride
+        and dense.offset + len(dense.layers) * dense.layer_stride == full.size
+        and all(t.size == full.size and t.layer_stride == config.num_blocks * t.block_stride for t in tensors)
+        and all(
+            t.offset == 0 and t.layer_stride == full.layer_stride and t.layers == g.layer_names
+            for t, g in zip(windows, groups[1:])
+        )
+    )
 
 
 def plan_mixed_attention(cfg: "VllmConfig", groups: Sequence[KVCacheGroupSpec], available: int) -> KVCacheConfig | None:

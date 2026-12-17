@@ -8,8 +8,19 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
 )
+from vllm.v1.kv_cache_interface import KVCacheConfig
+
+from vllm_ascend.core.mixed_kv_cache import has_mixed_attention_pool
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 INVALID_JOB_ID = -1
+
+
+def offload_cache_bytes(config: KVCacheConfig) -> int:
+    """Count the backing allocation once for all views of a mixed pool."""
+    if has_mixed_attention_pool(config):
+        return config.kv_cache_tensors[0].size
+    return sum(t.size for t in config.kv_cache_tensors if get_kv_cache_tensor_layers(t))
 
 
 @dataclass

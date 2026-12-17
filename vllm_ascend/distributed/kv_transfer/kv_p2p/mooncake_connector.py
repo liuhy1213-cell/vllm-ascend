@@ -58,7 +58,7 @@ from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
-from vllm_ascend.core.mixed_kv_cache import can_share_mixed_attention
+from vllm_ascend.core.mixed_kv_cache import can_share_mixed_attention, has_mixed_attention_pool
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     PD_QOS_DEFAULT,
@@ -1607,6 +1607,22 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
 
 
 class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
+    produces_kv_transfer_params = True
+
+    @staticmethod
+    def supports_mixed_attention(cfg: VllmConfig) -> bool:
+        """Clipped SWA tails require matching TP partitions on the two peers."""
+        extra = cfg.kv_transfer_config.kv_connector_extra_config
+        tp = cfg.parallel_config.tensor_parallel_size
+        return (
+            isinstance(extra, Mapping)
+            and not extra.get("use_layerwise")
+            and all(
+                isinstance(extra.get(role), Mapping) and extra[role].get("tp_size") == tp
+                for role in ("prefill", "decode")
+            )
+        )
+
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         return True
@@ -2181,8 +2197,12 @@ class MooncakeConnectorWorker:
             _is_fullattn_group
         )
         self._layer_specs = self._build_layer_specs_from_kv_cache_config(kv_cache_config)
-        self._mixed_attention_pool = self.use_hybrid and can_share_mixed_attention(
-            vllm_config, list(self._layer_specs.values())
+        # MultiConnector passes the child config here, even when a sibling
+        # prevented the parent planner from selecting the mixed layout.
+        self._mixed_attention_pool = (
+            self.use_hybrid
+            and can_share_mixed_attention(vllm_config, list(self._layer_specs.values()))
+            and has_mixed_attention_pool(kv_cache_config)
         )
 
         # Handshake base port

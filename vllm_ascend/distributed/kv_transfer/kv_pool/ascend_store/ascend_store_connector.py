@@ -97,6 +97,12 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 
 
 class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
+    @staticmethod
+    def supports_mixed_attention(cfg: VllmConfig) -> bool:
+        """Only the block path consumes the per-group page mapping."""
+        extra = cfg.kv_transfer_config.kv_connector_extra_config
+        return isinstance(extra, dict) and not extra.get("use_layerwise")
+
     @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
         """

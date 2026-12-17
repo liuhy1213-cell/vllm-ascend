@@ -42,6 +42,11 @@ class PreemptOffloadConnectorV1(KVConnectorBase_V1, SupportsHMA):
     """CPU KV cache preservation for recompute-preempted requests."""
 
     @staticmethod
+    def supports_mixed_attention(cfg: VllmConfig) -> bool:
+        # Offload copies unique tensor views and accounts for their backing once.
+        return True
+
+    @staticmethod
     def _resolve_offload_capacity(extra_config: dict[str, Any], world_size: int) -> tuple[int | None, float]:
         offload_host_memory_ratio = float(extra_config.get("offload_host_memory_ratio", 1))
         if not math.isfinite(offload_host_memory_ratio) or offload_host_memory_ratio <= 0:

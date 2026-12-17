@@ -4,6 +4,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 from vllm.v1.core.kv_cache_utils import (
     _pool_bytes_per_block,
     generate_scheduler_kv_cache_config,
@@ -13,6 +14,18 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_spec
 from vllm_ascend.core.mixed_kv_cache import group_mixed_attention, plan_mixed_attention
 from vllm_ascend.worker.v2.attn_utils import allocate_shared_attention_kv_cache
+
+
+@pytest.fixture(autouse=True)
+def connector_registry(monkeypatch):
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+
+    from vllm_ascend.distributed.kv_transfer import register_connector
+
+    monkeypatch.setattr(KVConnectorFactory, "_registry", {})
+    monkeypatch.setattr(OffloadingSpecFactory, "_registry", {})
+    register_connector()
 
 
 def fixture(tp=8):
@@ -126,16 +139,126 @@ def test_invalid_packet_or_group_cannot_overlap_dense_storage():
 def test_pd_connector_guards():
     cfg, specs, _ = fixture()
     extra = {"prefill": {"tp_size": 8}, "decode": {"tp_size": 8}}
-    cfg.kv_transfer_config = NS(kv_connector="MooncakeConnectorV1", kv_connector_extra_config=None)
+    cfg.kv_transfer_config = NS(
+        kv_connector_module_path=None,
+        engine_id="test",
+        kv_connector="MooncakeConnectorV1",
+        kv_connector_extra_config=None,
+    )
     assert group_mixed_attention(cfg, specs) is None
     cfg.kv_transfer_config.kv_connector_extra_config = dict(extra, use_layerwise=True)
     assert group_mixed_attention(cfg, specs) is None
-    cfg.kv_transfer_config = NS(kv_connector="MultiConnector", kv_connector_extra_config={})
+    cfg.kv_transfer_config = NS(
+        kv_connector_module_path=None, engine_id="test", kv_connector="MultiConnector", kv_connector_extra_config={}
+    )
     assert group_mixed_attention(cfg, specs) is None
-    cfg.kv_transfer_config = NS(kv_connector="MooncakeConnectorV1", kv_connector_extra_config=extra)
+    cfg.kv_transfer_config = NS(
+        kv_connector_module_path=None,
+        engine_id="test",
+        kv_connector="MooncakeConnectorV1",
+        kv_connector_extra_config=extra,
+    )
     assert group_mixed_attention(cfg, specs) is not None
     cfg.scheduler_config.disable_hybrid_kv_cache_manager = True
     assert group_mixed_attention(cfg, specs) is None
+
+
+def multi_transfer(dp, role):
+    def child(name, **extra):
+        return {"kv_connector": name, "kv_role": role, "kv_connector_extra_config": extra}
+
+    children = [
+        child("MooncakeConnectorV1", prefill={"tp_size": 8, "dp_size": 1}, decode={"tp_size": 8, "dp_size": dp}),
+        child("AscendStoreConnector", backend="mooncake", use_layerwise=False),
+    ]
+    if role == "kv_consumer":
+        children.append(
+            child(
+                "PreemptOffloadConnector", cpu_bytes_to_use_per_rank=16 * 1024**3, enable_offload_prefix_caching=False
+            )
+        )
+    return KVTransferConfig(
+        engine_id="test",
+        kv_connector="MultiConnector",
+        kv_role=role,
+        kv_connector_extra_config={"connectors": children},
+    )
+
+
+@pytest.mark.parametrize(
+    "dp,role,rank",
+    [(1, "kv_producer", 0), (1, "kv_consumer", 0), (2, "kv_producer", 0), (2, "kv_consumer", 0), (2, "kv_consumer", 1)],
+)
+def test_multi_connector_pd_layout(dp, role, rank):
+    cfg, specs, _ = fixture()
+    cfg.kv_transfer_config = multi_transfer(dp, role)
+    cfg.parallel_config.data_parallel_size = dp if role == "kv_consumer" else 1
+    cfg.parallel_config.data_parallel_rank = rank
+    cfg.speculative_config.num_speculative_tokens = 5
+    groups = group_mixed_attention(cfg, specs)
+    assert [len(g.layer_names) for g in groups] == [26, 21, 21, 21]
+    p2p = cfg.kv_transfer_config.kv_connector_extra_config["connectors"][0]
+    cfg.kv_transfer_config = KVTransferConfig(**p2p)
+    assert group_mixed_attention(cfg, specs) == groups
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda children: children.pop(0),
+        lambda children: children.append(children[0]),
+        lambda children: children.append(None),
+        lambda children: children.append({"kv_connector": "Unknown"}),
+        lambda children: children[0].update(kv_connector_extra_config=None),
+        lambda children: children[0]["kv_connector_extra_config"].update(decode={"tp_size": 4}),
+        lambda children: children[0]["kv_connector_extra_config"].update(prefill=None),
+        lambda children: children[0]["kv_connector_extra_config"].update(use_layerwise=True),
+        lambda children: children[1]["kv_connector_extra_config"].update(use_layerwise=True),
+    ],
+)
+def test_multi_connector_rejects_incompatible_children(change):
+    cfg, specs, _ = fixture()
+    cfg.kv_transfer_config = multi_transfer(2, "kv_consumer")
+    change(cfg.kv_transfer_config.kv_connector_extra_config["connectors"])
+    assert group_mixed_attention(cfg, specs) is None
+
+
+def test_multi_connector_uses_implementation_capabilities(monkeypatch):
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
+
+    cfg, specs, _ = fixture()
+    cfg.kv_transfer_config = multi_transfer(1, "kv_producer")
+    children = cfg.kv_transfer_config.kv_connector_extra_config["connectors"]
+    children[1]["kv_connector"] = "MooncakeConnectorStoreV1"
+    children[1]["kv_connector_extra_config"].pop("backend")
+    children.reverse()
+    assert group_mixed_attention(cfg, specs) is not None
+    monkeypatch.setitem(KVConnectorFactory._registry, "OtherStore", lambda: SupportsHMA)
+    children[0]["kv_connector"] = "OtherStore"
+    assert group_mixed_attention(cfg, specs) is None
+
+
+def test_preempt_offload_counts_shared_storage_once():
+    from vllm_ascend.core.mixed_kv_cache import has_mixed_attention_pool
+    from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.manager import PreemptOffloadScheduler
+    from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.metadata import offload_cache_bytes
+
+    cfg, specs, _ = fixture()
+    cfg.kv_transfer_config = multi_transfer(1, "kv_consumer")
+    groups = group_mixed_attention(cfg, specs)
+    stride = _pool_bytes_per_block(groups)
+    worker = plan_mixed_attention(cfg, groups, stride * 11)
+    scheduler = generate_scheduler_kv_cache_config([worker])
+    for config in (worker, scheduler):
+        assert offload_cache_bytes(config) == 11 * stride
+        cpu = PreemptOffloadScheduler._derive_cpu_config(config, 7 * stride + 1)
+        assert cpu.num_blocks == 7
+        assert has_mixed_attention_pool(cpu)
+        assert offload_cache_bytes(cpu) == 7 * stride
+        cpu.kv_cache_tensors[-1].offset = 0
+        assert not has_mixed_attention_pool(cpu)
+        assert offload_cache_bytes(cpu) == len(cpu.kv_cache_tensors) * 7 * stride
 
 
 @pytest.mark.parametrize("tp", [8, 4])
@@ -200,6 +323,7 @@ def test_native_transfer_groups(tp):
     cfg.model_config.get_total_num_kv_heads = lambda: 8
     cfg.speculative_config.draft_model_config = None
     cfg.kv_transfer_config = NS(
+        kv_connector_module_path=None,
         kv_connector="MooncakeConnectorV1",
         kv_connector_extra_config={"prefill": {"tp_size": tp}, "decode": {"tp_size": tp}},
     )
