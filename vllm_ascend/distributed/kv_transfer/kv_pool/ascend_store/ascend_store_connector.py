@@ -97,6 +97,12 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 
 
 class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        # A suffix load from the store restores the lagging sliding-window
+        # tail, so a deeper dense local hit can be completed externally.
+        return True
+
     @staticmethod
     def supports_mixed_attention(cfg: VllmConfig) -> bool:
         """Only the block path consumes the per-group page mapping."""
