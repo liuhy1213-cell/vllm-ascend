@@ -1,48 +1,53 @@
-# IQuest-Q1 hybrid KV cache with Mooncake
+# Mixed MXFP8 and BF16 hybrid KV cache
 
-IQuest-Q1 has 25 full-attention layers, 63 sliding-window layers and one
-BF16 EAGLE draft layer. The draft and full-attention layers share a logical
-block table. They keep separate BF16 and MXFP8 storage. The sliding layers
-form three groups of 21 that reuse only the MXFP8 part of the pool.
-This reduces active KV usage for long prompts without requantizing the draft.
-The engine can still reserve the same amount of device memory.
+The V2 planner can group attention layers by the history they retain while
+preserving each layer's storage format. It uses local cache specifications.
+The model name, TP degree and number of layers do not select this path.
 
-## Enable the layout
+## Layout
 
-Use the V2 runner, LBNHC layout, 512-token blocks, MXFP8 KV, a 4096-token
-sliding window and EAGLE. Set both `c8_full_mx_scale_alg` and
-`c8_swa_mx_scale_alg` to 1. The planner checks the layer types, page sizes,
-head counts and model configuration. It requires TP4 or TP8 with PP, PCP
-and DCP all set to 1.
+Full-attention layers use one logical block table. The MXFP8 layers and
+BF16 layers occupy disjoint storage. A sliding-window group can reuse the
+MXFP8 slots of a free block. All groups draw IDs from the same pool, so they
+cannot overwrite another group's live block.
 
-For a single engine, enable the hybrid KV cache manager. For disaggregated
-prefill and decode (PD), deploy the same code to both engines. Set
-`--no-disable-hybrid-kv-cache-manager` on both and merge these fields into
-each engine's existing `--additional-config` JSON object.
+With F full MXFP8 layers and S sliding-window layers, the planner creates
+`ceil(S / F)` sliding groups. It distributes layers round-robin, keeping
+each group within the F available slots. The bytes per block are the sum
+of the full layers' page sizes, including BF16 pages and MXFP8 scales.
 
-```json
-{
-  "iquest_hma_pd": true,
-  "c8_full_mx_scale_alg": 1,
-  "c8_swa_mx_scale_alg": 1
-}
-```
+For example, IQuest-Q1 has 25 full MXFP8 layers, one BF16 draft and 63
+sliding layers. Its group widths are 26, 21, 21 and 21. With five full
+MXFP8 layers, two BF16 layers and eleven sliding layers the same algorithm
+produces 7, 4, 4 and 3. These are layout examples, not model presets.
 
-The PD option defaults to false. Use one `MooncakeConnectorV1`, with
-`kv_producer` on prefill and `kv_consumer` on decode. In each connector's
-`kv_connector_extra_config`, set both `prefill.tp_size` and `decode.tp_size`
-to the local TP size. Use the same block size and TP size on both engines.
-The tested setup uses eager execution and one speculative token. Layerwise
-transfer is unsupported. Combined connectors and preemption have not been
-validated end to end.
+## Enable and verify
 
-## Verify and disable
+Use the V2 runner, LBNHC layout, `--kv-cache-dtype mxfp8` and
+`--no-disable-hybrid-kv-cache-manager`. Keep the existing
+`c8_full_mx_scale_alg` and `c8_swa_mx_scale_alg` settings at 1.
+No model-specific flag is required. The runtime checks for uniform full
+MXFP8, full BF16 and sliding MXFP8 specifications, compatible local heads,
+unpadded pages, equal block sizes and one sliding window length.
 
-Check for `Q1 HMA groups=[26, 21, 21, 21], retaining native BF16 MTP`
-on both engines. Send a prompt longer than the sliding window and verify
-that the decode engine logs a KV transfer for the request. Compare token
-IDs and log probabilities against a run with the manager disabled.
+For disaggregated prefill and decode (PD), deploy the same revision and
+model on both engines. Use a single non-layerwise `MooncakeConnectorV1`
+with `kv_producer` on prefill and `kv_consumer` on decode. Both peer TP
+sizes in `kv_connector_extra_config` must match the local TP size. Use
+the same block size on both engines. The hardware runs used TP4 on one
+node and TP8 across two nodes, with eager execution and one EAGLE token.
 
-To disable hybrid caching, restart both engines with
-`--disable-hybrid-kv-cache-manager`. Removing only `iquest_hma_pd` opts
-out of the Q1 PD layout but leaves the generic manager setting unchanged.
+Check for `Mixed attention HMA groups=` and the expected widths on both
+engines. Send a prompt longer than the sliding window and check for a KV
+transfer on decode. Compare the output with HMA disabled. To disable HMA,
+restart both engines with `--disable-hybrid-kv-cache-manager`.
+
+## Limits
+
+This planner defers to existing paths for unsupported cache specifications,
+KV layer sharding, pipeline or context parallelism, combined connectors,
+and dedicated sparse indexer or compressed caches. A sparse kernel that
+reads a subset of history may still retain all historical KV. Estimate its
+storage from the retained pages and any indexer state, not the number of
+tokens read per step. Validate the allocator and transfer metadata before
+using a new cache format.

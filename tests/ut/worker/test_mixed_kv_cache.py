@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+from dataclasses import replace
 from types import SimpleNamespace as NS
 
 import pytest
@@ -10,7 +11,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_spec
-from vllm_ascend.core.iquest_hma import group_q1, plan_q1
+from vllm_ascend.core.mixed_kv_cache import group_mixed_attention, plan_mixed_attention
 from vllm_ascend.worker.v2.attn_utils import allocate_shared_attention_kv_cache
 
 
@@ -46,57 +47,106 @@ def fixture(tp=8):
 @pytest.mark.parametrize(
     "section, key, value",
     [
-        ("model_config.hf_text_config", "model_type", "other"),
+        ("model_config.hf_text_config", "index_topk", 1024),
+        ("model_config.hf_text_config", "index_kpool", 8),
+        ("model_config.hf_text_config", "compress_ratios", [4, 128]),
         ("scheduler_config", "disable_hybrid_kv_cache_manager", True),
         ("parallel_config", "pipeline_parallel_size", 2),
         ("parallel_config", "prefill_context_parallel_size", 2),
         ("parallel_config", "decode_context_parallel_size", 2),
-        ("parallel_config", "tensor_parallel_size", 2),
         ("cache_config", "cache_dtype", "auto"),
-        ("speculative_config", "method", "ngram"),
+        ("cache_config", "get_resolved_kv_cache_layout", lambda: NS(name="other")),
     ],
 )
 def test_unsupported_layout_uses_default_planner(section, key, value):
     cfg, specs, _ = fixture()
-    groups = group_q1(cfg, specs)
+    groups = group_mixed_attention(cfg, specs)
     target = cfg
     for part in section.split("."):
         target = getattr(target, part)
     setattr(target, key, value)
-    assert group_q1(cfg, specs) is None
-    assert plan_q1(cfg, groups, 2**30) is None
+    assert group_mixed_attention(cfg, specs) is None
+    assert plan_mixed_attention(cfg, groups, 2**30) is None
+
+
+@pytest.mark.parametrize(
+    "tp, heads, dim, block, window, full, swa, dense, widths",
+    [
+        (2, 3, 64, 256, 2048, 4, 9, 1, [5, 3, 3, 3]),
+        (1, 4, 128, 128, 1024, 5, 11, 2, [7, 4, 4, 3]),
+        (16, 1, 256, 256, 8192, 6, 2, 1, [7, 2]),
+        (4, 2, 128, 512, 2048, 3, 12, 1, [4, 3, 3, 3, 3]),
+    ],
+)
+def test_layout_is_derived_from_local_specs(tp, heads, dim, block, window, full, swa, dense, widths):
+    cfg, _, _ = fixture()
+    cfg.model_config.hf_text_config.model_type = "future_architecture"
+    cfg.parallel_config.tensor_parallel_size = tp
+    cfg.speculative_config = None
+    params = dict(block_size=block, num_kv_heads=heads, head_size=dim, dtype=torch.bfloat16)
+    bf = FullAttentionSpec(**params)
+    mx = mxfp_cache_spec(bf)
+    sw = mxfp_cache_spec(SlidingWindowSpec(**params, sliding_window=window))
+    specs = {
+        **{f"bf{i}": bf for i in range(dense)},
+        **{f"sw{i}": sw for i in range(swa)},
+        **{f"mx{i}": mx for i in range(full)},
+    }
+    groups = group_mixed_attention(cfg, specs)
+    assert [len(g.layer_names) for g in groups] == widths
+    assert sorted(n for g in groups for n in g.layer_names) == sorted(specs)
+    page = full * mx.page_size_bytes + dense * bf.page_size_bytes
+    assert _pool_bytes_per_block(groups) == page
+    count = len(groups) + 1
+    cache = plan_mixed_attention(cfg, groups, count * page + 7)
+    assert cache.num_blocks == count
+    views = allocate_shared_attention_kv_cache(cache, lambda n: torch.zeros(n, dtype=torch.int8))
+    assert views["bf0"].data_ptr() - views["mx0"].data_ptr() == count * full * mx.page_size_bytes
+    for i, group in enumerate(groups):
+        for name in group.layer_names:
+            views[name].view(count, specs[name].page_size_bytes)[i].fill_(i + 1)
+    for i, group in enumerate(groups):
+        for name in group.layer_names:
+            assert torch.all(views[name].view(count, -1)[i] == i + 1)
+
+
+def test_invalid_packet_or_group_cannot_overlap_dense_storage():
+    cfg, specs, mx = fixture()
+    invalid = replace(mx, state_content_bytes=mx.state_content_bytes + 1)
+    assert group_mixed_attention(cfg, {n: invalid if s == mx else s for n, s in specs.items()}) is None
+    assert group_mixed_attention(cfg, dict(specs, extra=replace(specs["25"], sliding_window=2048))) is None
+    groups = group_mixed_attention(cfg, specs)
+    groups[1].layer_names.extend(groups[2].layer_names[:5])
+    del groups[2].layer_names[:5]
+    assert plan_mixed_attention(cfg, groups, 2**30) is None
+    cfg.additional_config["enable_kvpp"] = True
+    assert group_mixed_attention(cfg, specs) is None
 
 
 def test_pd_connector_guards():
     cfg, specs, _ = fixture()
-    cfg.additional_config["iquest_hma_pd"] = True
     extra = {"prefill": {"tp_size": 8}, "decode": {"tp_size": 8}}
     cfg.kv_transfer_config = NS(kv_connector="MooncakeConnectorV1", kv_connector_extra_config=None)
-    assert group_q1(cfg, specs) is None
+    assert group_mixed_attention(cfg, specs) is None
     cfg.kv_transfer_config.kv_connector_extra_config = dict(extra, use_layerwise=True)
-    assert group_q1(cfg, specs) is None
-    mooncake = {"kv_connector": "MooncakeConnectorV1", "kv_connector_extra_config": extra}
-    store = {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {}}
-    children = [mooncake, store]
-    cfg.kv_transfer_config = NS(kv_connector="MultiConnector", kv_connector_extra_config={"connectors": children})
-    assert group_q1(cfg, specs) is not None
-    store["kv_connector_extra_config"]["use_layerwise"] = True
-    assert group_q1(cfg, specs) is None
-    children[:] = [mooncake, mooncake]
-    assert group_q1(cfg, specs) is None
-    children[:] = [mooncake, {"kv_connector": "unknown"}]
-    assert group_q1(cfg, specs) is None
+    assert group_mixed_attention(cfg, specs) is None
+    cfg.kv_transfer_config = NS(kv_connector="MultiConnector", kv_connector_extra_config={})
+    assert group_mixed_attention(cfg, specs) is None
+    cfg.kv_transfer_config = NS(kv_connector="MooncakeConnectorV1", kv_connector_extra_config=extra)
+    assert group_mixed_attention(cfg, specs) is not None
+    cfg.scheduler_config.disable_hybrid_kv_cache_manager = True
+    assert group_mixed_attention(cfg, specs) is None
 
 
 @pytest.mark.parametrize("tp", [8, 4])
 def test_native_mtp_overlay(monkeypatch, tp):
     cfg, specs, mx = fixture(tp)
     heads = 8 // tp
-    groups = group_q1(cfg, specs)
+    groups = group_mixed_attention(cfg, specs)
     assert [len(g.layer_names) for g in groups] == [26, 21, 21, 21]
     size = (25 * 135168 + 262144) * heads
     assert _pool_bytes_per_block(groups) == size
-    cache = plan_q1(cfg, groups, size * 4 + 80)
+    cache = plan_mixed_attention(cfg, groups, size * 4 + 80)
     assert cache.num_blocks == 4
     views = allocate_shared_attention_kv_cache(cache, lambda n: torch.zeros(n, dtype=torch.int8))
     assert set(views) == set(specs)
@@ -111,7 +161,7 @@ def test_native_mtp_overlay(monkeypatch, tp):
             assert torch.all(views[name].view(4, -1)[b] == b + 1)
     sc = generate_scheduler_kv_cache_config([cache])
     assert sc.kv_cache_groups[0].kv_cache_spec == mx
-    assert group_q1(cfg, dict(specs, draft=mx)) is None
+    assert group_mixed_attention(cfg, dict(specs, draft=mx)) is None
     from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackendImpl
     from vllm_ascend.worker import worker as worker_module
 
@@ -130,7 +180,7 @@ def test_native_mtp_overlay(monkeypatch, tp):
     layer.v_cache_scale.fill_(125)
     assert worker._scale_kv_cache_memory_for_multi_group(available) == size
     cfg.kv_transfer_config = object()
-    assert group_q1(cfg, specs) is None
+    assert group_mixed_attention(cfg, specs) is None
 
 
 @pytest.mark.parametrize("tp", [8, 4])
@@ -154,18 +204,17 @@ def test_native_transfer_groups(tp):
         kv_connector_extra_config={"prefill": {"tp_size": tp}, "decode": {"tp_size": tp}},
     )
     specs = {("model.mtp.0.attn" if n == "draft" else f"model.layers.{n}.attn"): s for n, s in orig.items()}
-    assert group_q1(cfg, specs) is None
-    cfg.additional_config["iquest_hma_pd"] = True
-    groups = group_q1(cfg, specs)
+    groups = group_mixed_attention(cfg, specs)
+    assert groups is not None
     # P and D must agree on the TP size.
     cfg.kv_transfer_config.kv_connector_extra_config["decode"]["tp_size"] = 12 - tp
-    assert group_q1(cfg, specs) is None
+    assert group_mixed_attention(cfg, specs) is None
     cfg.kv_transfer_config.kv_connector_extra_config["decode"]["tp_size"] = tp
     page = (25 * 135168 + 262144) * heads
-    cache = plan_q1(cfg, groups, 8 * page)
+    cache = plan_mixed_attention(cfg, groups, 8 * page)
     w = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
     w.vllm_config, w.kv_cache_config, w.total_layers = cfg, cache, 88
-    w.block_size, w._q1_native = 512, True
+    w.block_size, w._mixed_attention_pool = 512, True
     w._layer_specs = specs
     idx = w._build_kv_group2layeridx()
     assert [s["kv_cache_group_id"] for s, _ in idx.values()] == [0, 0, 1, 2, 3]

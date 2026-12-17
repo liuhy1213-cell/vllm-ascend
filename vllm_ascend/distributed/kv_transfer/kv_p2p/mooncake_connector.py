@@ -57,8 +57,8 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.core.iquest_hma import is_q1_layout
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.core.mixed_kv_cache import can_share_mixed_attention
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     PD_QOS_DEFAULT,
@@ -2181,7 +2181,9 @@ class MooncakeConnectorWorker:
             _is_fullattn_group
         )
         self._layer_specs = self._build_layer_specs_from_kv_cache_config(kv_cache_config)
-        self._q1_native = self.use_hybrid and is_q1_layout(vllm_config, list(self._layer_specs.values()))
+        self._mixed_attention_pool = self.use_hybrid and can_share_mixed_attention(
+            vllm_config, list(self._layer_specs.values())
+        )
 
         # Handshake base port
         self.side_channel_port = (
@@ -2408,7 +2410,7 @@ class MooncakeConnectorWorker:
                 spec_key = self._get_kv_transfer_spec_key(kv_cache_spec, total_num_kv_heads)
                 # The BF16 draft can have a different number of kernel blocks
                 # per logical block even though it shares the full block table.
-                dtype_key = str(kv_cache_spec.dtype) if getattr(self, "_q1_native", False) else ""
+                dtype_key = str(kv_cache_spec.dtype) if getattr(self, "_mixed_attention_pool", False) else ""
                 spec_groups.setdefault((*spec_key, dtype_key), []).append(
                     (layer_name, layer_idx, kv_cache_spec, total_num_kv_heads)
                 )
@@ -2670,8 +2672,8 @@ class MooncakeConnectorWorker:
                 self.block_size_scale[layer_idx].append(block_size_scale)
                 self.kv_caches_base_addr[layer_idx].append(single_kv_cache.data_ptr())
 
-        if has_mamba_group or getattr(self, "_q1_native", False):
-            # All native Q1 descriptors refer to the same backing size.
+        if has_mamba_group or getattr(self, "_mixed_attention_pool", False):
+            # All mixed attention descriptors refer to the same backing size.
             # Recover the aligned base and deduplicate before registration.
             ptrs, lengths = self._get_registered_kv_tensor_buffers(kv_caches)
             register_regions = RegisterRegions(ptrs=ptrs, lengths=lengths)
@@ -2912,11 +2914,11 @@ class MooncakeConnectorWorker:
         )
 
         remote_scale = remote_block_size // kernel_size
-        if getattr(self, "_q1_native", False) and group_spec["kv_cache_spec_type"] == "SlidingWindowSpec":
+        if getattr(self, "_mixed_attention_pool", False) and group_spec["kv_cache_spec_type"] == "SlidingWindowSpec":
             # P sends a clipped tail. Prefix offsets are absolute prompt
             # positions, not indices within that compact tail.
             if remote_block_size != self.block_size:
-                raise ValueError("Native Q1 SWA transfer requires equal P/D block sizes.")
+                raise ValueError("Mixed attention SWA transfer requires equal P/D block sizes.")
             pending = set(meta.local_block_ids[kv_cache_group_id]) - {0}
             if not pending:
                 return [], []
@@ -2924,7 +2926,7 @@ class MooncakeConnectorWorker:
             remote_tail = meta.remote_block_ids[kv_cache_group_id]
             start = meta.num_prompt_blocks - len(remote_tail)
             if start < 0 or len(local_table) < meta.num_prompt_blocks:
-                raise ValueError("Invalid native Q1 sliding-window block table.")
+                raise ValueError("Invalid mixed attention sliding-window block table.")
             pairs = [
                 (local_table[i], block)
                 for i, block in enumerate(remote_tail, start)

@@ -596,8 +596,6 @@ class AscendConfig:
     c8_qk_rotation: Literal["none", "hadamard"] = "none"
     # Subtract calibrated <model>/kv_center/<layer>.pt offsets on Full C8 layers.
     enable_kv_center: bool = False
-    # IQuest-Q1: opt in to the native 4-group HMA layout under Mooncake PD.
-    iquest_hma_pd: bool = False
     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
     enable_dsa_cp: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
