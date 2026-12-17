@@ -78,6 +78,7 @@ from vllm_ascend.attention.utils import (
     requires_contiguous_pa_kv_cache,
     supports_strided_mla_cache,
 )
+from vllm_ascend.core.iquest_hma import is_q1_layout
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
@@ -1006,7 +1007,8 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     specs = tuple(specs)
     if {type(spec) for spec in specs} != {FullAttentionSpec, SlidingWindowSpec}:
         return False
-    if vllm_config.kv_transfer_config is not None:
+    q1_native = c8_packets and is_q1_layout(vllm_config, specs)
+    if vllm_config.kv_transfer_config is not None and not q1_native:
         return False
     parallel_config = vllm_config.parallel_config
     if parallel_config.decode_context_parallel_size != 1 or parallel_config.prefill_context_parallel_size != 1:
@@ -1015,7 +1017,9 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     if not (layout.is_layer_compact and layout.is_block_compact):
         return False
     if c8_packets:
-        if len({spec.page_size_bytes for spec in specs}) != 1 or not all(
+        if not q1_native and len({spec.page_size_bytes for spec in specs}) != 1:
+            return False
+        if not all(
             spec.dtype in (torch.float8_e4m3fn, torch.bfloat16)
             and spec.head_size == spec.head_size_v
             and spec.tokens_per_state == 1

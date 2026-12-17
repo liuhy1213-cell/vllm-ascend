@@ -700,11 +700,16 @@ class NPUWorker(WorkerBase):
         # preserve that contract for attention/Mamba and eligible full/sliding
         # attention models while exposing contiguous per-layer views. Do not
         # shrink the planner budget when the runner can consume that layout.
+        text_config = getattr(getattr(self.vllm_config, "model_config", None), "hf_text_config", None)
+        is_q1 = getattr(text_config, "model_type", None) == "iquest_q1"
         per_layer_specs = []
         for group in kv_cache_groups:
             group_spec = group.kv_cache_spec
             if isinstance(group_spec, UniformTypeKVCacheSpecs):
                 per_layer_specs.extend(group_spec.kv_cache_specs.values())
+            elif is_q1:
+                # The Q1 layout check counts all 63 sliding layers, not just their groups.
+                per_layer_specs.extend([group_spec] * len(group.layer_names))
             else:
                 per_layer_specs.append(group_spec)
         has_attention = any(isinstance(spec, AttentionSpec) for spec in per_layer_specs)

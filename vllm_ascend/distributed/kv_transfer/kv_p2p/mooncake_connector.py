@@ -57,6 +57,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
+from vllm_ascend.core.iquest_hma import is_q1_layout
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
@@ -2180,6 +2181,7 @@ class MooncakeConnectorWorker:
             _is_fullattn_group
         )
         self._layer_specs = self._build_layer_specs_from_kv_cache_config(kv_cache_config)
+        self._q1_native = self.use_hybrid and is_q1_layout(vllm_config, list(self._layer_specs.values()))
 
         # Handshake base port
         self.side_channel_port = (
@@ -2397,14 +2399,19 @@ class MooncakeConnectorWorker:
                 layer_entries.append((layer_name, layer_idx))
 
             spec_groups: OrderedDict[
-                tuple[str, int | None, int | None],
+                tuple[str, int | None, int | None, str],
                 list[tuple[str, int, Any, int | None]],
             ] = OrderedDict()
             for layer_name, layer_idx in layer_entries:
                 kv_cache_spec = self._get_layer_spec(layer_name)
                 total_num_kv_heads = self._get_spec_total_num_kv_heads(kv_cache_spec, layer_idx)
                 spec_key = self._get_kv_transfer_spec_key(kv_cache_spec, total_num_kv_heads)
-                spec_groups.setdefault(spec_key, []).append((layer_name, layer_idx, kv_cache_spec, total_num_kv_heads))
+                # The BF16 draft can have a different number of kernel blocks
+                # per logical block even though it shares the full block table.
+                dtype_key = str(kv_cache_spec.dtype) if getattr(self, "_q1_native", False) else ""
+                spec_groups.setdefault((*spec_key, dtype_key), []).append(
+                    (layer_name, layer_idx, kv_cache_spec, total_num_kv_heads)
+                )
 
             if len(spec_groups) > 1:
                 logger.info(
@@ -2663,7 +2670,9 @@ class MooncakeConnectorWorker:
                 self.block_size_scale[layer_idx].append(block_size_scale)
                 self.kv_caches_base_addr[layer_idx].append(single_kv_cache.data_ptr())
 
-        if has_mamba_group:
+        if has_mamba_group or getattr(self, "_q1_native", False):
+            # All native Q1 descriptors refer to the same backing size.
+            # Recover the aligned base and deduplicate before registration.
             ptrs, lengths = self._get_registered_kv_tensor_buffers(kv_caches)
             register_regions = RegisterRegions(ptrs=ptrs, lengths=lengths)
         elif self.use_hybrid:
@@ -2903,6 +2912,28 @@ class MooncakeConnectorWorker:
         )
 
         remote_scale = remote_block_size // kernel_size
+        if getattr(self, "_q1_native", False) and group_spec["kv_cache_spec_type"] == "SlidingWindowSpec":
+            # P sends a clipped tail. Prefix offsets are absolute prompt
+            # positions, not indices within that compact tail.
+            if remote_block_size != self.block_size:
+                raise ValueError("Native Q1 SWA transfer requires equal P/D block sizes.")
+            pending = set(meta.local_block_ids[kv_cache_group_id]) - {0}
+            if not pending:
+                return [], []
+            local_table = meta.local_full_block_ids[kv_cache_group_id]
+            remote_tail = meta.remote_block_ids[kv_cache_group_id]
+            start = meta.num_prompt_blocks - len(remote_tail)
+            if start < 0 or len(local_table) < meta.num_prompt_blocks:
+                raise ValueError("Invalid native Q1 sliding-window block table.")
+            pairs = [
+                (local_table[i], block)
+                for i, block in enumerate(remote_tail, start)
+                if local_table[i] in pending and block and (i + 1) * self.block_size > meta.num_computed_tokens
+            ]
+            return (
+                self._expand_block_ids([local for local, _ in pairs], local_scale),
+                self._expand_block_ids([remote for _, remote in pairs], remote_scale),
+            )
         kernel_local = self._expand_block_ids(list(meta.local_block_ids[kv_cache_group_id]), local_scale)
         kernel_remote = self._expand_block_ids(list(meta.remote_block_ids[kv_cache_group_id]), remote_scale)
         # Skip prefix-cached remote kernels (D-side already holds them). The token size of one

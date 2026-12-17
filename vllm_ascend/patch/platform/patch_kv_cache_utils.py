@@ -23,6 +23,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_cache_spec_kind,
 )
 
+from vllm_ascend.core.iquest_hma import group_q1, plan_q1
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.models.deepseek_v41.cache_config import (
     get_deepseek_v41_kv_cache_config,
@@ -389,7 +390,10 @@ def _ascend_get_packed_kv_cache_groups(
     kv_cache_spec: dict[str, KVCacheSpec],
 ) -> list[KVCacheGroupSpec] | None:
     """Preserve Ascend's DSV4 grouping on the live packed-group hook."""
-    if is_deepseek_v41_cache(kv_cache_spec):
+    groups = group_q1(vllm_config, kv_cache_spec)
+    if groups is not None:
+        logger.info("Q1 HMA groups=%s, retaining native BF16 MTP", [len(g.layer_names) for g in groups])
+    elif is_deepseek_v41_cache(kv_cache_spec):
         grouped_specs = group_cache_specs(kv_cache_spec)
         groups = make_cache_groups(grouped_specs)
     else:
@@ -611,7 +615,10 @@ def _ascend_get_kv_cache_config_from_groups(
     ``copy.deepcopy`` in ``generate_scheduler_kv_cache_config`` and is
     dropped by worker pickle IPC, which never reads it.
     """
-    if is_deepseek_v41_cache(kv_cache_groups):
+    kv_cache_config = plan_q1(vllm_config, kv_cache_groups, available_memory)
+    if kv_cache_config is not None:
+        logger.info("Q1 HMA pool: %d blocks", kv_cache_config.num_blocks)
+    elif is_deepseek_v41_cache(kv_cache_groups):
         kv_cache_config = get_deepseek_v41_kv_cache_config(vllm_config, kv_cache_groups, available_memory)
     elif _get_glm5_next_cache_layout(kv_cache_groups) is not None:
         kv_cache_config = get_glm5_next_kv_cache_config(vllm_config, kv_cache_groups, available_memory)

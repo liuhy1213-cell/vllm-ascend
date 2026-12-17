@@ -1,0 +1,281 @@
+# SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace as NS
+
+import pytest
+import torch
+from vllm.v1.core.kv_cache_utils import (
+    _pool_bytes_per_block,
+    generate_scheduler_kv_cache_config,
+)
+from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+
+from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_spec
+from vllm_ascend.core.iquest_hma import group_q1, plan_q1
+from vllm_ascend.worker.v2.attn_utils import allocate_shared_attention_kv_cache
+
+
+def fixture(tp=8):
+    cfg = NS(
+        model_config=NS(hf_text_config=NS(model_type="iquest_q1")),
+        use_v2_model_runner=True,
+        parallel_config=NS(
+            tensor_parallel_size=tp,
+            pipeline_parallel_size=1,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
+        scheduler_config=NS(disable_hybrid_kv_cache_manager=False),
+        cache_config=NS(
+            num_gpu_blocks_override=None,
+            prefix_cache_retention_interval=None,
+            cache_dtype="mxfp8",
+            get_resolved_kv_cache_layout=lambda: NS(name="LBNHC", is_layer_compact=True, is_block_compact=True),
+        ),
+        additional_config={"c8_full_mx_scale_alg": 1, "c8_swa_mx_scale_alg": 1},
+        speculative_config=NS(method="eagle"),
+        kv_transfer_config=None,
+    )
+    p = dict(block_size=512, num_kv_heads=8 // tp, head_size=128, dtype=torch.bfloat16)
+    draft = FullAttentionSpec(**p)
+    mx = mxfp_cache_spec(draft)
+    swa = mxfp_cache_spec(SlidingWindowSpec(**p, sliding_window=4096))
+    specs = {"draft": draft, **{str(i): mx if i < 25 else swa for i in range(88)}}
+    return cfg, specs, mx
+
+
+@pytest.mark.parametrize(
+    "section, key, value",
+    [
+        ("model_config.hf_text_config", "model_type", "other"),
+        ("scheduler_config", "disable_hybrid_kv_cache_manager", True),
+        ("parallel_config", "pipeline_parallel_size", 2),
+        ("parallel_config", "prefill_context_parallel_size", 2),
+        ("parallel_config", "decode_context_parallel_size", 2),
+        ("parallel_config", "tensor_parallel_size", 2),
+        ("cache_config", "cache_dtype", "auto"),
+        ("speculative_config", "method", "ngram"),
+    ],
+)
+def test_unsupported_layout_uses_default_planner(section, key, value):
+    cfg, specs, _ = fixture()
+    groups = group_q1(cfg, specs)
+    target = cfg
+    for part in section.split("."):
+        target = getattr(target, part)
+    setattr(target, key, value)
+    assert group_q1(cfg, specs) is None
+    assert plan_q1(cfg, groups, 2**30) is None
+
+
+def test_pd_connector_guards():
+    cfg, specs, _ = fixture()
+    cfg.additional_config["iquest_hma_pd"] = True
+    extra = {"prefill": {"tp_size": 8}, "decode": {"tp_size": 8}}
+    cfg.kv_transfer_config = NS(kv_connector="MooncakeConnectorV1", kv_connector_extra_config=None)
+    assert group_q1(cfg, specs) is None
+    cfg.kv_transfer_config.kv_connector_extra_config = dict(extra, use_layerwise=True)
+    assert group_q1(cfg, specs) is None
+    mooncake = {"kv_connector": "MooncakeConnectorV1", "kv_connector_extra_config": extra}
+    store = {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {}}
+    children = [mooncake, store]
+    cfg.kv_transfer_config = NS(kv_connector="MultiConnector", kv_connector_extra_config={"connectors": children})
+    assert group_q1(cfg, specs) is not None
+    store["kv_connector_extra_config"]["use_layerwise"] = True
+    assert group_q1(cfg, specs) is None
+    children[:] = [mooncake, mooncake]
+    assert group_q1(cfg, specs) is None
+    children[:] = [mooncake, {"kv_connector": "unknown"}]
+    assert group_q1(cfg, specs) is None
+
+
+@pytest.mark.parametrize("tp", [8, 4])
+def test_native_mtp_overlay(monkeypatch, tp):
+    cfg, specs, mx = fixture(tp)
+    heads = 8 // tp
+    groups = group_q1(cfg, specs)
+    assert [len(g.layer_names) for g in groups] == [26, 21, 21, 21]
+    size = (25 * 135168 + 262144) * heads
+    assert _pool_bytes_per_block(groups) == size
+    cache = plan_q1(cfg, groups, size * 4 + 80)
+    assert cache.num_blocks == 4
+    views = allocate_shared_attention_kv_cache(cache, lambda n: torch.zeros(n, dtype=torch.int8))
+    assert set(views) == set(specs)
+    assert views["draft"].numel() == 4 * 262144 * heads
+    assert views["draft"].data_ptr() == views["0"].data_ptr() + 25 * 4 * 135168 * heads
+    for b, g in enumerate(groups):
+        for name in g.layer_names:
+            width = specs[name].page_size_bytes
+            views[name].view(4, width)[b].fill_(b + 1)
+    for b, g in enumerate(groups):
+        for name in g.layer_names:
+            assert torch.all(views[name].view(4, -1)[b] == b + 1)
+    sc = generate_scheduler_kv_cache_config([cache])
+    assert sc.kv_cache_groups[0].kv_cache_spec == mx
+    assert group_q1(cfg, dict(specs, draft=mx)) is None
+    from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackendImpl
+    from vllm_ascend.worker import worker as worker_module
+
+    impl = AscendC8MXFPAttentionBackendImpl.__new__(AscendC8MXFPAttentionBackendImpl)
+    layer = NS(impl=impl, v_cache_scale=torch.tensor([127]))
+    cfg.compilation_config = NS(static_forward_context={"0": layer})
+    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+    worker.vllm_config = cfg
+    worker.model_config = cfg.model_config
+    worker.use_v2_model_runner = True
+    worker.model_runner = NS(supports_standardized_shared_kv_backing=True, use_sparse=False, use_compress=False)
+    worker.get_kv_cache_spec = lambda: specs
+    monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: groups)
+    available = 12156928 * heads
+    assert worker._scale_kv_cache_memory_for_multi_group(available) == available
+    layer.v_cache_scale.fill_(125)
+    assert worker._scale_kv_cache_memory_for_multi_group(available) == size
+    cfg.kv_transfer_config = object()
+    assert group_q1(cfg, specs) is None
+
+
+@pytest.mark.parametrize("tp", [8, 4])
+def test_native_transfer_groups(tp):
+    import threading
+
+    from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
+        GroupPull,
+        KVCacheRecvingThread,
+        MooncakeConnectorWorker,
+        transfer_groups_need_independent_block_ids,
+    )
+
+    cfg, orig, _ = fixture(tp)
+    heads = 8 // tp
+    cfg.model_config.get_total_num_kv_heads = lambda: 8
+    cfg.speculative_config.draft_model_config = None
+    cfg.kv_transfer_config = NS(
+        kv_connector="MooncakeConnectorV1",
+        kv_connector_extra_config={"prefill": {"tp_size": tp}, "decode": {"tp_size": tp}},
+    )
+    specs = {("model.mtp.0.attn" if n == "draft" else f"model.layers.{n}.attn"): s for n, s in orig.items()}
+    assert group_q1(cfg, specs) is None
+    cfg.additional_config["iquest_hma_pd"] = True
+    groups = group_q1(cfg, specs)
+    # P and D must agree on the TP size.
+    cfg.kv_transfer_config.kv_connector_extra_config["decode"]["tp_size"] = 12 - tp
+    assert group_q1(cfg, specs) is None
+    cfg.kv_transfer_config.kv_connector_extra_config["decode"]["tp_size"] = tp
+    page = (25 * 135168 + 262144) * heads
+    cache = plan_q1(cfg, groups, 8 * page)
+    w = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    w.vllm_config, w.kv_cache_config, w.total_layers = cfg, cache, 88
+    w.block_size, w._q1_native = 512, True
+    w._layer_specs = specs
+    idx = w._build_kv_group2layeridx()
+    assert [s["kv_cache_group_id"] for s, _ in idx.values()] == [0, 0, 1, 2, 3]
+    assert idx[1][1] == [88]
+
+    def alloc(size):
+        align = 2**21
+        raw = torch.zeros(size + align, dtype=torch.int8)
+        offset = (-raw.data_ptr()) % align
+        return raw[offset : offset + size]
+
+    def buffers():
+        raw = allocate_shared_attention_kv_cache(cache, alloc)
+        out = [None] * 89
+        for spec, layers in idx.values():
+            for name, i in zip(spec["layer_names"], layers):
+                if i == 88:
+                    out[i] = raw[name].view(32, 2, -1).unbind(1)
+                else:
+                    out[i] = mxfp_cache_views_for_spec(raw[name], specs[name], 512)
+        views = {n: out[i] for spec, layers in idx.values() for n, i in zip(spec["layer_names"], layers)}
+        assert w._get_registered_kv_tensor_buffers(views) == ([out[0][0].data_ptr()], [8 * page])
+        return out
+
+    local, remote = buffers(), buffers()
+
+    def attrs(views, fn):
+        return [[fn(t) for t in row] for row in views]
+
+    w.block_size_scale = attrs(local, lambda t: t.shape[0] // 8)
+    assert transfer_groups_need_independent_block_ids(idx, w.block_size_scale)
+
+    def kernel(meta):
+        return [w._get_kernel_block_ids(layers, meta, i, spec) for i, (spec, layers) in idx.items()]
+
+    tables = ([1], [2], [3], [4])
+    meta = NS(
+        local_block_ids=tables,
+        local_full_block_ids=tables,
+        num_prompt_blocks=1,
+        remote_block_ids=([4], [3], [2], [1]),
+        remote_block_size=512,
+        num_computed_tokens=0,
+    )
+    ids = kernel(meta)
+    assert ids[1] == ([4, 5, 6, 7], [16, 17, 18, 19])
+    r = KVCacheRecvingThread.__new__(KVCacheRecvingThread)
+    r.vllm_config, r.kv_group2layeridx, r.block_size_scale = cfg, idx, w.block_size_scale
+    r.remote_metadata_lock = threading.Lock()
+    r.local_engine_id, r.local_handshake_port, r.tp_rank = "d", 1, 0
+    r.pp_layer_indices, r._prefill_pp_size, r.num_draft_layers = [(0, 88)], 1, 1
+    r.remote_kv_group2layeridx, r.remote_te_port = {}, {"p": {2: 3}}
+    r.kv_caches_base_addr = {
+        "d": {1: attrs(local, torch.Tensor.data_ptr)},
+        "p": {2: attrs(remote, torch.Tensor.data_ptr)},
+    }
+    r.block_len_per_addr = attrs(local, lambda t: t[0].numel() * t.element_size())
+    r.block_stride_per_addr = attrs(local, lambda t: t.stride(0) * t.element_size())
+    r.remote_block_stride_per_addr = {"p": {2: r.block_stride_per_addr}}
+    expected = {}
+    for g, (_, layers) in idx.items():
+        for layer in layers:
+            for a, b in zip(local[layer], remote[layer]):
+                for x, y in zip(*ids[g]):
+                    b[y].view(torch.uint8).fill_(layer + 1)
+                    expected[a[x].data_ptr()] = (b[y].data_ptr(), a[x].numel() * a.element_size())
+
+    def copy(session, dst, src, lengths):
+        assert len(dst) == len(src) == len(lengths)
+        for a, b, n in zip(dst, src, lengths):
+            assert expected.pop(a) == (b, n)
+            offset_a = a - local[0][0].data_ptr()
+            offset_b = b - remote[0][0].data_ptr()
+            assert 0 <= offset_a <= page * 8 - n and 0 <= offset_b <= page * 8 - n
+
+            def row(t, offset, n=n):
+                return t.view(torch.uint8).as_strided((n,), (1,), t.storage_offset() + offset)
+
+            row(local[0][0], offset_a).copy_(row(remote[0][0], offset_b))
+        return 0
+
+    r.engine = NS(batch_transfer_sync_read=copy)
+    r._transfer_kv_cache_all_groups(
+        dict(
+            remote_request_id="r",
+            remote_engine_id="p",
+            remote_host="localhost",
+            remote_handshake_port=2,
+            group_pulls=[GroupPull(i, 0, 1) for i in idx],
+            local_block_ids=[x for x, y in ids],
+            remote_block_ids=[y for x, y in ids],
+        )
+    )
+    assert not expected
+    for g, (_, layers) in idx.items():
+        for layer in layers:
+            for t in local[layer]:
+                for x in ids[g][0]:
+                    assert (t[x].view(torch.uint8) == layer + 1).all()
+    meta.num_prompt_blocks, meta.num_computed_tokens = 128, 126 * 512
+    meta.remote_block_ids = (list(range(1, 129)),) + (list(range(301, 310)),) * 3
+    meta.local_full_block_ids = ([0] * 126 + [5, 6],) * 4
+    meta.local_block_ids = ([5, 6],) * 4
+    assert kernel(meta)[2] == ([5, 6], [308, 309])
+    meta.local_block_ids = ([0],) * 4
+    assert kernel(meta)[2] == ([], [])
+    meta.local_block_ids = ([5, 6],) * 4
+    meta.local_full_block_ids = ([5, 6],) * 4
+    with pytest.raises(ValueError, match="sliding-window block table"):
+        kernel(meta)
+    meta.remote_block_size = 1024
+    with pytest.raises(ValueError, match="equal P/D block sizes"):
+        kernel(meta)
