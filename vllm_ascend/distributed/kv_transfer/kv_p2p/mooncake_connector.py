@@ -438,8 +438,10 @@ class KVCacheRecvingThread(threading.Thread):
         prefill_pp_layer_partition: str | None = None,
         kv_group2layeridx: dict[int, tuple[dict[str, Any], list[int]]] | None = None,
         block_size_scale: list[list[int]] | None = None,
+        mixed_attention_pool: bool = False,
     ):
         super().__init__(daemon=True, name="KVCacheRecvingThread")
+        self._mixed_attention_pool = mixed_attention_pool
         self.tp_rank = tp_rank
         self.tp_size = tp_size
         self._prefill_pp_size = _prefill_pp_size
@@ -1112,6 +1114,7 @@ class KVCacheRecvingThread(threading.Thread):
         ]
 
         if self.is_hma_required:
+            mixed_pool = self._mixed_attention_pool
             for group_idx, grouped_local_block_ids, num_group_pulls, layer_indices in gqa_reformat_groups:
                 num_reformat_blocks = sum(len(block_ids) for block_ids in grouped_local_block_ids)
                 logger.debug(
@@ -1125,6 +1128,16 @@ class KVCacheRecvingThread(threading.Thread):
                     layer_indices,
                 )
                 group_kv_caches = self._get_group_kv_caches(group_idx, layer_indices)
+                if mixed_pool:
+                    # A mixed pool keeps MXFP8 layers as four head-major views
+                    # (K, V and their scales), so each pull already lands its
+                    # head slice at the right offset. Only the BF16 layers are
+                    # token-major and need the split-to-token transpose.
+                    group_kv_caches = {
+                        name: cache
+                        for name, cache in group_kv_caches.items()
+                        if MooncakeConnectorWorker._as_kv_cache_tuple(cache)[0].dtype == torch.bfloat16
+                    }
                 if not group_kv_caches:
                     continue
                 self.reformat_kv_cache_hybrid_linear_torch(grouped_local_block_ids, num_group_pulls, group_kv_caches)
@@ -1148,6 +1161,14 @@ class KVCacheRecvingThread(threading.Thread):
             if MooncakeConnectorWorker._group_skip_kv_reformat(group_spec):
                 continue
             group_kv_caches = self._get_group_kv_caches(group_idx, layer_indices)
+            # MXFP8 layers keep K, V and their scales as four head-major views,
+            # so each pull already lands its head slice at the right offset and
+            # there is no (K, V) pair to transpose.
+            group_kv_caches = {
+                name: cache
+                for name, cache in group_kv_caches.items()
+                if len(MooncakeConnectorWorker._as_kv_cache_tuple(cache)) == 2
+            }
             if not group_kv_caches:
                 continue
             if use_fused_op and enable_custom_op():
@@ -1611,17 +1632,31 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
 
     @staticmethod
     def supports_mixed_attention(cfg: VllmConfig) -> bool:
-        """Clipped SWA tails require matching TP partitions on the two peers."""
-        extra = cfg.kv_transfer_config.kv_connector_extra_config
+        """The prefill TP must be a whole multiple of the decode TP.
+
+        A decode rank that holds more KV heads than a prefill rank pulls each
+        block from several prefill ranks, and every pull is one contiguous head
+        slice of a kernel block. The local TP must match the size the peer
+        declares for this engine's own role.
+        """
+        transfer = cfg.kv_transfer_config
+        extra = transfer.kv_connector_extra_config
+        if not isinstance(extra, Mapping) or extra.get("use_layerwise"):
+            return False
+        prefill, decode = extra.get("prefill"), extra.get("decode")
+        if not isinstance(prefill, Mapping) or not isinstance(decode, Mapping):
+            return False
+        prefill_tp, decode_tp = prefill.get("tp_size"), decode.get("tp_size")
+        if not isinstance(prefill_tp, int) or not isinstance(decode_tp, int):
+            return False
+        if decode_tp <= 0 or prefill_tp % decode_tp:
+            return False
+        own_roles = {
+            "kv_producer": ("prefill",),
+            "kv_consumer": ("decode",),
+        }.get(getattr(transfer, "kv_role", None), ("prefill", "decode"))
         tp = cfg.parallel_config.tensor_parallel_size
-        return (
-            isinstance(extra, Mapping)
-            and not extra.get("use_layerwise")
-            and all(
-                isinstance(extra.get(role), Mapping) and extra[role].get("tp_size") == tp
-                for role in ("prefill", "decode")
-            )
-        )
+        return all(extra[role].get("tp_size") == tp for role in own_roles)
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
@@ -2772,6 +2807,7 @@ class MooncakeConnectorWorker:
                 self._prefill_pp_layer_partition,
                 self.kv_group2layeridx,
                 self.block_size_scale,
+                self._mixed_attention_pool,
             )
             self.kv_recv_thread.start()
         start_wait_time = time.time()
