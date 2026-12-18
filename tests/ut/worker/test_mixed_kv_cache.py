@@ -301,6 +301,14 @@ def test_native_mtp_overlay(monkeypatch, tp):
     available = 12156928 * heads
     assert worker._scale_kv_cache_memory_for_multi_group(available) == available
     layer.v_cache_scale.fill_(125)
+    worker.model_runner.get_kv_cache_spec = lambda: specs
+    with monkeypatch.context() as mp:
+        mp.setattr(cfg.cache_config, "get_resolved_kv_cache_layout", lambda: pytest.fail("layout unresolved"))
+        mp.setattr(worker_module.KVPPConfig, "from_vllm_config", lambda *_: NS(size=1))
+        mp.setattr(worker_module, "get_ascend_config", lambda: NS(sparse_kv_offload_config=NS(enabled=False)))
+        worker_module.NPUWorker.get_kv_cache_spec(worker)
+    with pytest.raises(ValueError, match="neutral MXFP8"):
+        worker.initialize_from_config(cache)
     assert worker._scale_kv_cache_memory_for_multi_group(available) == size
     cfg.kv_transfer_config = object()
     assert group_mixed_attention(cfg, specs) is None
@@ -330,7 +338,7 @@ def test_native_transfer_groups(tp):
     specs = {("model.mtp.0.attn" if n == "draft" else f"model.layers.{n}.attn"): s for n, s in orig.items()}
     groups = group_mixed_attention(cfg, specs)
     assert groups is not None
-    # P and D must agree on the TP size.
+    # Without an explicit role, both endpoint sizes must match this worker.
     cfg.kv_transfer_config.kv_connector_extra_config["decode"]["tp_size"] = 12 - tp
     assert group_mixed_attention(cfg, specs) is None
     cfg.kv_transfer_config.kv_connector_extra_config["decode"]["tp_size"] = tp
@@ -452,3 +460,179 @@ def test_native_transfer_groups(tp):
     meta.remote_block_size = 1024
     with pytest.raises(ValueError, match="equal P/D block sizes"):
         kernel(meta)
+
+
+@pytest.mark.parametrize("decode_tp", [1, 2, 4, 8])
+def test_mixed_peer_layout_and_admission(decode_tp):
+    from vllm_ascend.core.mixed_kv_cache import mixed_attention_layout
+
+    signatures = []
+    for role, tp in (("kv_producer", 8), ("kv_consumer", decode_tp)):
+        cfg, specs, _ = fixture(tp)
+        cfg.kv_transfer_config = multi_transfer(16, role)
+        children = cfg.kv_transfer_config.kv_connector_extra_config["connectors"]
+        peer = children[0]["kv_connector_extra_config"]
+        peer["decode"]["tp_size"] = decode_tp
+        groups = group_mixed_attention(cfg, specs)
+        cache = plan_mixed_attention(cfg, groups, 2**30)
+        assert _pool_bytes_per_block(groups) == 3556 * 1024 * (8 // tp)
+        signature = mixed_attention_layout(generate_scheduler_kv_cache_config([cache]), tp)
+        assert signature is not None
+        signatures.append(signature)
+        for key in ("pp_size", "pcp_size", "dcp_size"):
+            for endpoint in peer.values():
+                endpoint[key] = 2
+                assert group_mixed_attention(cfg, specs) is None
+                del endpoint[key]
+        for invalid in (0, -8, True):
+            peer["prefill"]["tp_size"] = invalid
+            assert group_mixed_attention(cfg, specs) is None
+    assert signatures[0] == signatures[1]
+
+
+@pytest.mark.parametrize("suffix", [65536, 32768, 6656, 8192, 4097, 4096, 4095, 655, 512, 1])
+@pytest.mark.parametrize("cached_window_blocks", [0, 3, 8])
+def test_swa_pending_blocks_are_independent_of_dense_hit(suffix, cached_window_blocks):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import MooncakeConnectorWorker
+
+    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    worker.block_size, worker._mixed_attention_pool = 512, True
+    worker.block_size_scale = [[1]]
+    spec = {"kv_cache_spec_type": "SlidingWindowSpec", "kv_cache_group_id": 1}
+    tail = list(range(120, 129))
+    local = [0] * 120 + list(range(1, 9))
+    pending = local[120 + cached_window_blocks :]
+    meta = NS(
+        num_prompt_blocks=128,
+        num_computed_tokens=65536 - suffix,
+        remote_block_size=512,
+        local_block_ids=([], pending + [99]),
+        local_full_block_ids=([], local + [99]),
+        remote_block_ids=([], tail),
+    )
+    assert worker._get_kernel_block_ids([0], meta, 1, spec) == (pending, tail[1 + cached_window_blocks :])
+    if pending:
+        for incomplete in ([], tail[2 + cached_window_blocks :], tail[:-1] + [0]):
+            meta.remote_block_ids = ([], incomplete)
+            with pytest.raises(ValueError, match="pending sliding-window"):
+                worker._get_kernel_block_ids([0], meta, 1, spec)
+
+
+@pytest.mark.parametrize("decode_tp", [1, 2, 4, 8])
+def test_mixed_tp8_head_gather(decode_tp):
+    """Use real strided MXFP views and copy the exact byte ranges requested by Mooncake."""
+    import threading
+    from collections import defaultdict
+
+    from vllm_ascend.attention.attention_c8_mxfp import mxfp_paged_cache_views
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
+        GroupPull,
+        KVCacheRecvingThread,
+        transfer_groups_need_independent_block_ids,
+    )
+
+    def buffers(heads):
+        packet = torch.zeros(2 * heads * 135168, dtype=torch.int8)
+        mx = mxfp_paged_cache_views(packet, 2, heads, 128, 128, 512)
+        draft = tuple(torch.zeros((2, 512, heads, 128), dtype=torch.bfloat16) for _ in range(2))
+        return [mx, draft]
+
+    def attrs(views, fn):
+        return [[fn(t) for t in row] for row in views]
+
+    heads = 8 // decode_tp
+    local = buffers(heads)
+    r = KVCacheRecvingThread.__new__(KVCacheRecvingThread)
+    r.vllm_config = NS(speculative_config=NS(), model_config=NS(hf_text_config=NS(model_type="iquest_q1")))
+    r.is_hma_required = r._mixed_attention_pool = True
+    r.kv_group2layeridx = {
+        i: ({"kv_cache_group_id": 0, "kv_cache_spec_type": "FullAttentionSpec"}, [i]) for i in range(2)
+    }
+    r.block_size_scale = [[1] * 4, [1] * 2]
+    assert not transfer_groups_need_independent_block_ids(r.kv_group2layeridx, r.block_size_scale)
+    r.kv_caches = {"model.layers.0.attn": local[0], "model.mtp.0.attn": local[1]}
+    r.remote_metadata_lock, r.pending_reformat_lock = threading.Lock(), threading.Lock()
+    r.pending_reformat = defaultdict(dict)
+    r.local_engine_id, r.local_handshake_port, r.tp_rank = "d", 1, 0
+    r.pp_layer_indices, r._prefill_pp_size, r.num_draft_layers, r.num_layers = [(0, 1)], 1, 1, 1
+    r.remote_kv_group2layeridx, r.remote_te_port = {}, {"p": {2: 3}}
+    r.block_len_per_addr = attrs(local, lambda t: t[0].numel() * t.element_size())
+    r.block_stride_per_addr = attrs(local, lambda t: t.stride(0) * t.element_size())
+    r.kv_caches_base_addr = {"d": {1: attrs(local, torch.Tensor.data_ptr)}, "p": {}}
+    expected = {}
+
+    def copy(session, dst, src, lengths):
+        assert len(dst) == len(src) == len(lengths) == 6
+        for target, source, n in zip(dst, src, lengths):
+            dest, origin = expected.pop((target, source))
+            assert n == origin.numel() == dest.numel()
+            dest.copy_(origin)
+        return 0
+
+    r.engine = NS(batch_transfer_sync_read=copy)
+    for rank in reversed(range(heads)):
+        remote = buffers(1)
+        r.kv_caches_base_addr["p"][2] = attrs(remote, torch.Tensor.data_ptr)
+        r.remote_block_stride_per_addr = {"p": {2: attrs(remote, lambda t: t.stride(0) * t.element_size())}}
+        for i, (a, b) in enumerate(zip(local, remote)):
+            for part, (x, y) in enumerate(zip(a, b)):
+                if i:
+                    y[1].copy_((torch.arange(512) % 16 + rank * 16 + part).view(512, 1, 1))
+                else:
+                    y[1].view(torch.uint8).fill_(10 * rank + part + 1)
+                source = y[1].view(torch.uint8).view(-1)
+                target = x[1].view(torch.uint8).view(heads, -1)[rank]
+                expected[target.data_ptr(), source.data_ptr()] = (target, source)
+        r._transfer_kv_cache_all_groups(
+            dict(
+                request_id="q",
+                remote_request_id="r",
+                remote_engine_id="p",
+                remote_host="localhost",
+                remote_handshake_port=2,
+                group_pulls=[GroupPull(i, rank, heads, is_group_transfer_end=rank == heads - 1) for i in range(2)],
+                local_block_ids=([1],),
+                remote_block_ids=([1],),
+            )
+        )
+        assert not expected
+    r._reformat_pending_kv_caches("q")
+    for part, x in enumerate(local[0]):
+        for rank in range(heads):
+            assert torch.all(x[1, rank].view(torch.uint8) == 10 * rank + part + 1)
+    for part, x in enumerate(local[1]):
+        for rank in range(heads):
+            expected_values = (torch.arange(512) % 16 + rank * 16 + part).view(512, 1)
+            assert torch.all(x[1, :, rank, :] == expected_values)
+    assert all(not torch.any(x[0].view(torch.uint8)) for row in local for x in row)
+
+
+def test_mixed_handoff_validation():
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import MooncakeConnectorScheduler
+
+    scheduler = MooncakeConnectorScheduler.__new__(MooncakeConnectorScheduler)
+    scheduler._mixed_layout = "layout"
+    scheduler.block_size = 512
+    scheduler.kv_cache_groups = [None] * 4
+    scheduler._state_prefill_token_count = lambda n: n
+    scheduler.vllm_config = NS(kv_transfer_config=NS(get_from_extra_config={"prefill": {"tp_size": 8}}.get))
+    params = dict(
+        do_remote_prefill=True,
+        mixed_attention_layout="layout",
+        remote_ptp_size=8,
+        remote_block_size=512,
+        remote_block_ids=[[1, 2]] * 4,
+    )
+    request = NS(prompt_token_ids=[0] * 1024, kv_transfer_params=params)
+    assert scheduler.get_num_new_matched_tokens(request, 512) == (512, True)
+    for key, bad in dict(
+        mixed_attention_layout=None,
+        remote_ptp_size=4,
+        remote_block_size=256,
+        remote_block_ids=[[1]],
+        remote_pcp_size=2,
+        remote_dcp_size=2,
+    ).items():
+        request.kv_transfer_params = {**params, key: bad}
+        with pytest.raises(ValueError, match="Incompatible mixed attention"):
+            scheduler.get_num_new_matched_tokens(request, 512)

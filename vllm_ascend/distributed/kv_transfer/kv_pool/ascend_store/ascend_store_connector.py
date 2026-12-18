@@ -99,9 +99,9 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
-        # A suffix load from the store restores the lagging sliding-window
-        # tail, so a deeper dense local hit can be completed externally.
-        return True
+        # Only a passive store can defer divergent hits to the PD transport.
+        # A partial store hit alone does not guarantee a complete window.
+        return self.kv_role == "kv_consumer" and not self.use_layerwise and not self.consumer_is_to_load
 
     @staticmethod
     def supports_mixed_attention(cfg: VllmConfig) -> bool:
@@ -124,6 +124,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self.use_layerwise = extra_config.get("use_layerwise", False)
         self.consumer_is_to_put = extra_config.get("consumer_is_to_put", False)
+        self.consumer_is_to_load = extra_config.get("consumer_is_to_load", False)
         self.memcache_dp_init_barrier = extra_config.get("memcache_dp_init_barrier", True)
         self.backend_name = extra_config.get("backend", "mooncake").lower()
         self.layerwise_protocol = get_layerwise_protocol(self.backend_name)

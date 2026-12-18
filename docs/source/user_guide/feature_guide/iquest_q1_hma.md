@@ -39,16 +39,25 @@ connector configuration, including any store and offload children.
 
 Use non-layerwise `MooncakeConnectorV1` directly or as a child of
 `MultiConnector`. Set `kv_producer` on prefill and `kv_consumer` on decode.
-The P2P connector reads its own `kv_connector_extra_config`. Both
-`prefill.tp_size` and `decode.tp_size` must match the local TP size.
-Different DP replica counts are allowed.
+The P2P connector reads its own `kv_connector_extra_config`. Each side
+must match its own TP setting. Prefill TP must be a positive
+multiple of decode TP. PP, PCP and DCP must each be one on both sides.
+The scheduler checks layer order, window sizes, global KV head count and
+per-head page sizes before accepting mixed KV. Upgrade both endpoints together.
+
+CPU tests simulate the data copies for TP8 to TP1/2/4/8. The TP1 decode
+test used two independent TP8 EP8 prefill replicas, 16 decode ranks with
+EP16, a maximum graph capture size of 384, a decode batch budget of 384
+tokens and 64 sequences per rank. Both variants used a decode context
+limit of 131072 tokens.
 
 | Example deployment | Prefill | Decode | Validation |
 | --- | --- | --- | --- |
 | Two nodes | TP8, DP1 | TP8, DP1 | Inference |
 | Four nodes | TP8, DP1 on each prefill node | TP8, DP2 | Configuration and planning for both decode ranks |
+| Four nodes | TP8, DP1 on each prefill node | TP1, DP16 | 64K prompts, serial token comparison and 128 concurrent requests |
 
-Both examples use the P2P connector and a non-layerwise
+These examples use the P2P connector and a non-layerwise
 `AscendStoreConnector` with Mooncake storage. Decode also uses
 `PreemptOffloadConnector`. Its CPU budget counts the shared allocation
 once, including the BF16 region. The two-node templates use eager prefill
@@ -68,6 +77,14 @@ Check for `Mixed attention HMA groups=` and the expected widths on both
 engines. Send a prompt longer than the sliding window and check for a KV
 transfer on decode. Compare the output with HMA disabled. To disable HMA,
 restart both engines with `--disable-hybrid-kv-cache-manager`.
+
+With a matching remote prefill, decode can reuse a longer local full
+attention prefix while fetching missing sliding pages from the producer.
+The receiver matches those pages by absolute prompt position, including
+pages before the dense hit. A missing source page fails the transfer.
+With an active store consumer, use the common hit boundary. The worker
+checks neutral scale values after layout resolution and before registering
+shared storage.
 
 ## Limits
 

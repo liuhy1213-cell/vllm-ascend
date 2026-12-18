@@ -1184,6 +1184,21 @@ class NPUWorker(WorkerBase):
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate NPU KV cache with the specified kv_cache_config."""
+        # EngineCore resolves the layout after get_kv_cache_spec. Check the
+        # actual plan before registering or allocating any shared storage.
+        from vllm_ascend.core.mixed_kv_cache import has_mixed_attention_pool
+
+        if has_mixed_attention_pool(kv_cache_config):
+            from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache
+
+            specs = list(self.get_kv_cache_spec().values())
+            if not getattr(
+                self.model_runner, "supports_standardized_shared_kv_backing", False
+            ) or not can_share_full_and_sliding_kv_cache(self.vllm_config, specs):
+                raise ValueError(
+                    "Mixed HMA requires shared KV backing and neutral MXFP8 v_cache_scale (127). "
+                    "Disable the hybrid KV cache manager on both endpoints."
+                )
         speculator = getattr(self.model_runner, "speculator", None)
         speculative = self.vllm_config.speculative_config
         if (

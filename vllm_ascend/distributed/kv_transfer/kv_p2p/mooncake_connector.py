@@ -58,7 +58,7 @@ from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
-from vllm_ascend.core.mixed_kv_cache import can_share_mixed_attention, has_mixed_attention_pool
+from vllm_ascend.core.mixed_kv_cache import can_share_mixed_attention, has_mixed_attention_pool, mixed_attention_layout
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     PD_QOS_DEFAULT,
@@ -1647,9 +1647,11 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         if not isinstance(prefill, Mapping) or not isinstance(decode, Mapping):
             return False
         prefill_tp, decode_tp = prefill.get("tp_size"), decode.get("tp_size")
-        if not isinstance(prefill_tp, int) or not isinstance(decode_tp, int):
+        if type(prefill_tp) is not int or type(decode_tp) is not int:
             return False
-        if decode_tp <= 0 or prefill_tp % decode_tp:
+        if prefill_tp <= 0 or decode_tp <= 0 or prefill_tp % decode_tp:
+            return False
+        if any(peer.get(key, 1) != 1 for peer in (prefill, decode) for key in ("pp_size", "pcp_size", "dcp_size")):
             return False
         own_roles = {
             "kv_producer": ("prefill",),
@@ -1829,6 +1831,7 @@ class MooncakeConnectorScheduler:
         self.multi_nodes_meta_mapping: dict[str, dict[str, Any]] = {}
         self.kv_cache_groups = kv_cache_config.kv_cache_groups
         self.use_compress = self._model_uses_compress()
+        self._mixed_layout = mixed_attention_layout(kv_cache_config, self.tp_size)
         self.group_transfer_info = [self._get_group_transfer_info(group) for group in kv_cache_config.kv_cache_groups]
         self.need_truncate = self.use_compress or any(info.is_state_group for info in self.group_transfer_info)
 
@@ -1987,6 +1990,19 @@ class MooncakeConnectorScheduler:
         )
 
         if params is not None and params.get("do_remote_prefill"):
+            layout = getattr(self, "_mixed_layout", None)
+            if layout != params.get("mixed_attention_layout"):
+                raise ValueError("Incompatible mixed attention KV layouts on prefill and decode.")
+            if layout is not None:
+                prefill = self.vllm_config.kv_transfer_config.get_from_extra_config("prefill", {})
+                if (
+                    params.get("remote_ptp_size") != prefill.get("tp_size")
+                    or params.get("remote_block_size") != self.block_size
+                    or params.get("remote_pcp_size", 1) != 1
+                    or params.get("remote_dcp_size", 1) != 1
+                    or len(params.get("remote_block_ids") or ()) != len(self.kv_cache_groups)
+                ):
+                    raise ValueError("Incompatible mixed attention PD metadata.")
             # Remote prefill: get all prompt blocks from remote.
             token_ids = request.prompt_token_ids or []
             actual = self._state_prefill_token_count(len(token_ids))
@@ -2114,6 +2130,7 @@ class MooncakeConnectorScheduler:
             remote_pcp_size=self.pcp_size,
             remote_dcp_size=self.dcp_size,
             remote_ptp_size=self.tp_size,
+            **({"mixed_attention_layout": self._mixed_layout} if getattr(self, "_mixed_layout", None) else {}),
             last_token_id=request.output_token_ids[-1],
             remote_multi_nodes_meta_mapping=self.multi_nodes_meta_mapping,
             num_prompt_blocks=num_prompt_blocks,
@@ -2971,7 +2988,8 @@ class MooncakeConnectorWorker:
 
         remote_scale = remote_block_size // kernel_size
         if getattr(self, "_mixed_attention_pool", False) and group_spec["kv_cache_spec_type"] == "SlidingWindowSpec":
-            # P sends a clipped tail. Prefix offsets are absolute prompt
+            # P sends a clipped tail. SWA can need pages before the dense hit.
+            # Prefix offsets are absolute prompt
             # positions, not indices within that compact tail.
             if remote_block_size != self.block_size:
                 raise ValueError("Mixed attention SWA transfer requires equal P/D block sizes.")
@@ -2983,11 +3001,16 @@ class MooncakeConnectorWorker:
             start = meta.num_prompt_blocks - len(remote_tail)
             if start < 0 or len(local_table) < meta.num_prompt_blocks:
                 raise ValueError("Invalid mixed attention sliding-window block table.")
+            # Exclude lookahead slots after the prompt. A missing source for
+            # any pending prompt page would leave uninitialized window KV.
+            required = pending.difference(local_table[meta.num_prompt_blocks :])
             pairs = [
                 (local_table[i], block)
                 for i, block in enumerate(remote_tail, start)
-                if local_table[i] in pending and block and (i + 1) * self.block_size > meta.num_computed_tokens
+                if local_table[i] in required and block
             ]
+            if {local for local, _ in pairs} != required:
+                raise ValueError("Remote tail does not cover all pending sliding-window prompt blocks.")
             return (
                 self._expand_block_ids([local for local, _ in pairs], local_scale),
                 self._expand_block_ids([remote for _, remote in pairs], remote_scale),

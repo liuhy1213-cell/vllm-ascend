@@ -8,13 +8,14 @@ under PD the reconciled hit is 0 whenever the decoder never received the
 sliding-window pages at the shared-prefix boundary, which discards the dense
 group's local hit and makes every request pull the whole prompt again.
 
-The connector supplies the whole suffix, so the decoder resumes at the prompt
-end and never reads the sliding-window pages at the hit boundary. Report the
+Mooncake supplies the missing window independently of the dense suffix,
+including window pages before the dense hit on short suffixes. Report the
 dense group's hit as the local prefix and flag the lagging groups, as upstream
 does for Mamba. The scheduler only calls this entry point when the connector
 declares ``supports_divergent_local_hybrid_hits``, and it falls back to the
 reconciled hit when no external tokens back the deeper hit.
 """
+
 import vllm.v1.core.kv_cache_manager as vllm_kv_cache_manager
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 
@@ -23,8 +24,12 @@ _orig_get_computed_blocks_for_connector = vllm_kv_cache_manager.KVCacheManager.g
 
 def _get_computed_blocks_for_connector(self, request):
     coordinator = self.coordinator
+    params = getattr(request, "kv_transfer_params", None) or {}
     if (
         self.kv_cache_config.has_mamba_layers
+        or not params.get("do_remote_prefill")
+        or not params.get("mixed_attention_layout")
+        or not params.get("remote_block_ids")
         or not isinstance(coordinator, HybridKVCacheCoordinator)
         or coordinator.full_attention_group_id is None
     ):

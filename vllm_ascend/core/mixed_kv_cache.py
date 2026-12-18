@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Plan mixed MXFP8/BF16 attention pools from per-rank cache specifications."""
 
+import hashlib
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
@@ -43,6 +44,7 @@ def can_share_mixed_attention(cfg: "VllmConfig", specs: Sequence[KVCacheSpec]) -
     if window.dtype != mx.dtype or (window.sliding_window or 0) <= 0:
         return False
     extra = getattr(cfg, "additional_config", None) or {}
+    # Only the neutral-scale packet layout is supported for cross-group reuse.
     if extra.get("c8_full_mx_scale_alg") != 1 or extra.get("c8_swa_mx_scale_alg") != 1:
         return False
     # V2 routes indexer caches and KV layer sharding to separate allocators.
@@ -107,7 +109,9 @@ def group_mixed_attention(cfg: "VllmConfig", specs: Mapping[str, KVCacheSpec]) -
 def has_mixed_attention_pool(config: KVCacheConfig) -> bool:
     """Identify the overlay even after the scheduler flattens the full group's spec."""
     groups = config.kv_cache_groups
-    tensors = config.kv_cache_tensors
+    tensors = getattr(config, "kv_cache_tensors", None)
+    if not tensors:
+        return False
     if len(groups) < 2 or len(tensors) != len(groups) + 1:
         return False
     if not all(type(g.kv_cache_spec) is SlidingWindowSpec for g in groups[1:]):
@@ -124,6 +128,17 @@ def has_mixed_attention_pool(config: KVCacheConfig) -> bool:
             for t, g in zip(windows, groups[1:])
         )
     )
+
+
+def mixed_attention_layout(config: KVCacheConfig, tp_size: int) -> str | None:
+    """Fingerprint logical groups, including draft placement, independently of TP and pool capacity."""
+    if not has_mixed_attention_pool(config):
+        return None
+    window = config.kv_cache_groups[1].kv_cache_spec
+    groups = [(g.layer_names, getattr(g.kv_cache_spec, "sliding_window", None)) for g in config.kv_cache_groups]
+    pages = [(t.layers, t.block_stride // window.num_kv_heads) for t in config.kv_cache_tensors]
+    key = (window.block_size, window.head_size, window.num_kv_heads * tp_size, groups, pages)
+    return hashlib.sha256(repr(key).encode()).hexdigest()
 
 
 def plan_mixed_attention(cfg: "VllmConfig", groups: Sequence[KVCacheGroupSpec], available: int) -> KVCacheConfig | None:
