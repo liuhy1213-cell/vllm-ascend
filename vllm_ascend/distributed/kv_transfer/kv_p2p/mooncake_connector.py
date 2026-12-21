@@ -58,6 +58,7 @@ from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.core.mixed_kv_cache import can_share_mixed_attention, has_mixed_attention_pool, mixed_attention_layout
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     PD_QOS_DEFAULT,
@@ -437,8 +438,10 @@ class KVCacheRecvingThread(threading.Thread):
         prefill_pp_layer_partition: str | None = None,
         kv_group2layeridx: dict[int, tuple[dict[str, Any], list[int]]] | None = None,
         block_size_scale: list[list[int]] | None = None,
+        mixed_attention_pool: bool = False,
     ):
         super().__init__(daemon=True, name="KVCacheRecvingThread")
+        self._mixed_attention_pool = mixed_attention_pool
         self.tp_rank = tp_rank
         self.tp_size = tp_size
         self._prefill_pp_size = _prefill_pp_size
@@ -1111,6 +1114,7 @@ class KVCacheRecvingThread(threading.Thread):
         ]
 
         if self.is_hma_required:
+            mixed_pool = self._mixed_attention_pool
             for group_idx, grouped_local_block_ids, num_group_pulls, layer_indices in gqa_reformat_groups:
                 num_reformat_blocks = sum(len(block_ids) for block_ids in grouped_local_block_ids)
                 logger.debug(
@@ -1124,6 +1128,16 @@ class KVCacheRecvingThread(threading.Thread):
                     layer_indices,
                 )
                 group_kv_caches = self._get_group_kv_caches(group_idx, layer_indices)
+                if mixed_pool:
+                    # A mixed pool keeps MXFP8 layers as four head-major views
+                    # (K, V and their scales), so each pull already lands its
+                    # head slice at the right offset. Only the BF16 layers are
+                    # token-major and need the split-to-token transpose.
+                    group_kv_caches = {
+                        name: cache
+                        for name, cache in group_kv_caches.items()
+                        if MooncakeConnectorWorker._as_kv_cache_tuple(cache)[0].dtype == torch.bfloat16
+                    }
                 if not group_kv_caches:
                     continue
                 self.reformat_kv_cache_hybrid_linear_torch(grouped_local_block_ids, num_group_pulls, group_kv_caches)
@@ -1147,6 +1161,14 @@ class KVCacheRecvingThread(threading.Thread):
             if MooncakeConnectorWorker._group_skip_kv_reformat(group_spec):
                 continue
             group_kv_caches = self._get_group_kv_caches(group_idx, layer_indices)
+            # MXFP8 layers keep K, V and their scales as four head-major views,
+            # so each pull already lands its head slice at the right offset and
+            # there is no (K, V) pair to transpose.
+            group_kv_caches = {
+                name: cache
+                for name, cache in group_kv_caches.items()
+                if len(MooncakeConnectorWorker._as_kv_cache_tuple(cache)) == 2
+            }
             if not group_kv_caches:
                 continue
             if use_fused_op and enable_custom_op():
@@ -1606,6 +1628,38 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
 
 
 class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
+    produces_kv_transfer_params = True
+
+    @staticmethod
+    def supports_mixed_attention(cfg: VllmConfig) -> bool:
+        """The prefill TP must be a whole multiple of the decode TP.
+
+        A decode rank that holds more KV heads than a prefill rank pulls each
+        block from several prefill ranks, and every pull is one contiguous head
+        slice of a kernel block. The local TP must match the size the peer
+        declares for this engine's own role.
+        """
+        transfer = cfg.kv_transfer_config
+        extra = transfer.kv_connector_extra_config
+        if not isinstance(extra, Mapping) or extra.get("use_layerwise"):
+            return False
+        prefill, decode = extra.get("prefill"), extra.get("decode")
+        if not isinstance(prefill, Mapping) or not isinstance(decode, Mapping):
+            return False
+        prefill_tp, decode_tp = prefill.get("tp_size"), decode.get("tp_size")
+        if type(prefill_tp) is not int or type(decode_tp) is not int:
+            return False
+        if prefill_tp <= 0 or decode_tp <= 0 or prefill_tp % decode_tp:
+            return False
+        if any(peer.get(key, 1) != 1 for peer in (prefill, decode) for key in ("pp_size", "pcp_size", "dcp_size")):
+            return False
+        own_roles = {
+            "kv_producer": ("prefill",),
+            "kv_consumer": ("decode",),
+        }.get(getattr(transfer, "kv_role", None), ("prefill", "decode"))
+        tp = cfg.parallel_config.tensor_parallel_size
+        return all(extra[role].get("tp_size") == tp for role in own_roles)
+
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         return True
@@ -1777,6 +1831,7 @@ class MooncakeConnectorScheduler:
         self.multi_nodes_meta_mapping: dict[str, dict[str, Any]] = {}
         self.kv_cache_groups = kv_cache_config.kv_cache_groups
         self.use_compress = self._model_uses_compress()
+        self._mixed_layout = mixed_attention_layout(kv_cache_config, self.tp_size)
         self.group_transfer_info = [self._get_group_transfer_info(group) for group in kv_cache_config.kv_cache_groups]
         self.need_truncate = self.use_compress or any(info.is_state_group for info in self.group_transfer_info)
 
@@ -1935,6 +1990,19 @@ class MooncakeConnectorScheduler:
         )
 
         if params is not None and params.get("do_remote_prefill"):
+            layout = getattr(self, "_mixed_layout", None)
+            if layout != params.get("mixed_attention_layout"):
+                raise ValueError("Incompatible mixed attention KV layouts on prefill and decode.")
+            if layout is not None:
+                prefill = self.vllm_config.kv_transfer_config.get_from_extra_config("prefill", {})
+                if (
+                    params.get("remote_ptp_size") != prefill.get("tp_size")
+                    or params.get("remote_block_size") != self.block_size
+                    or params.get("remote_pcp_size", 1) != 1
+                    or params.get("remote_dcp_size", 1) != 1
+                    or len(params.get("remote_block_ids") or ()) != len(self.kv_cache_groups)
+                ):
+                    raise ValueError("Incompatible mixed attention PD metadata.")
             # Remote prefill: get all prompt blocks from remote.
             token_ids = request.prompt_token_ids or []
             actual = self._state_prefill_token_count(len(token_ids))
@@ -2062,6 +2130,7 @@ class MooncakeConnectorScheduler:
             remote_pcp_size=self.pcp_size,
             remote_dcp_size=self.dcp_size,
             remote_ptp_size=self.tp_size,
+            **({"mixed_attention_layout": self._mixed_layout} if getattr(self, "_mixed_layout", None) else {}),
             last_token_id=request.output_token_ids[-1],
             remote_multi_nodes_meta_mapping=self.multi_nodes_meta_mapping,
             num_prompt_blocks=num_prompt_blocks,
@@ -2180,6 +2249,13 @@ class MooncakeConnectorWorker:
             _is_fullattn_group
         )
         self._layer_specs = self._build_layer_specs_from_kv_cache_config(kv_cache_config)
+        # MultiConnector passes the child config here, even when a sibling
+        # prevented the parent planner from selecting the mixed layout.
+        self._mixed_attention_pool = (
+            self.use_hybrid
+            and can_share_mixed_attention(vllm_config, list(self._layer_specs.values()))
+            and has_mixed_attention_pool(kv_cache_config)
+        )
 
         # Handshake base port
         self.side_channel_port = (
@@ -2397,14 +2473,19 @@ class MooncakeConnectorWorker:
                 layer_entries.append((layer_name, layer_idx))
 
             spec_groups: OrderedDict[
-                tuple[str, int | None, int | None],
+                tuple[str, int | None, int | None, str],
                 list[tuple[str, int, Any, int | None]],
             ] = OrderedDict()
             for layer_name, layer_idx in layer_entries:
                 kv_cache_spec = self._get_layer_spec(layer_name)
                 total_num_kv_heads = self._get_spec_total_num_kv_heads(kv_cache_spec, layer_idx)
                 spec_key = self._get_kv_transfer_spec_key(kv_cache_spec, total_num_kv_heads)
-                spec_groups.setdefault(spec_key, []).append((layer_name, layer_idx, kv_cache_spec, total_num_kv_heads))
+                # The BF16 draft can have a different number of kernel blocks
+                # per logical block even though it shares the full block table.
+                dtype_key = str(kv_cache_spec.dtype) if getattr(self, "_mixed_attention_pool", False) else ""
+                spec_groups.setdefault((*spec_key, dtype_key), []).append(
+                    (layer_name, layer_idx, kv_cache_spec, total_num_kv_heads)
+                )
 
             if len(spec_groups) > 1:
                 logger.info(
@@ -2663,7 +2744,9 @@ class MooncakeConnectorWorker:
                 self.block_size_scale[layer_idx].append(block_size_scale)
                 self.kv_caches_base_addr[layer_idx].append(single_kv_cache.data_ptr())
 
-        if has_mamba_group:
+        if has_mamba_group or getattr(self, "_mixed_attention_pool", False):
+            # All mixed attention descriptors refer to the same backing size.
+            # Recover the aligned base and deduplicate before registration.
             ptrs, lengths = self._get_registered_kv_tensor_buffers(kv_caches)
             register_regions = RegisterRegions(ptrs=ptrs, lengths=lengths)
         elif self.use_hybrid:
@@ -2741,6 +2824,7 @@ class MooncakeConnectorWorker:
                 self._prefill_pp_layer_partition,
                 self.kv_group2layeridx,
                 self.block_size_scale,
+                self._mixed_attention_pool,
             )
             self.kv_recv_thread.start()
         start_wait_time = time.time()
@@ -2903,6 +2987,34 @@ class MooncakeConnectorWorker:
         )
 
         remote_scale = remote_block_size // kernel_size
+        if getattr(self, "_mixed_attention_pool", False) and group_spec["kv_cache_spec_type"] == "SlidingWindowSpec":
+            # P sends a clipped tail. SWA can need pages before the dense hit.
+            # Prefix offsets are absolute prompt
+            # positions, not indices within that compact tail.
+            if remote_block_size != self.block_size:
+                raise ValueError("Mixed attention SWA transfer requires equal P/D block sizes.")
+            pending = set(meta.local_block_ids[kv_cache_group_id]) - {0}
+            if not pending:
+                return [], []
+            local_table = meta.local_full_block_ids[kv_cache_group_id]
+            remote_tail = meta.remote_block_ids[kv_cache_group_id]
+            start = meta.num_prompt_blocks - len(remote_tail)
+            if start < 0 or len(local_table) < meta.num_prompt_blocks:
+                raise ValueError("Invalid mixed attention sliding-window block table.")
+            # Exclude lookahead slots after the prompt. A missing source for
+            # any pending prompt page would leave uninitialized window KV.
+            required = pending.difference(local_table[meta.num_prompt_blocks :])
+            pairs = [
+                (local_table[i], block)
+                for i, block in enumerate(remote_tail, start)
+                if local_table[i] in required and block
+            ]
+            if {local for local, _ in pairs} != required:
+                raise ValueError("Remote tail does not cover all pending sliding-window prompt blocks.")
+            return (
+                self._expand_block_ids([local for local, _ in pairs], local_scale),
+                self._expand_block_ids([remote for _, remote in pairs], remote_scale),
+            )
         kernel_local = self._expand_block_ids(list(meta.local_block_ids[kv_cache_group_id]), local_scale)
         kernel_remote = self._expand_block_ids(list(meta.remote_block_ids[kv_cache_group_id]), remote_scale)
         # Skip prefix-cached remote kernels (D-side already holds them). The token size of one
