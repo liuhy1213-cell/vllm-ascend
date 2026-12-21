@@ -1273,6 +1273,13 @@ class IQuestQ1Model(nn.Module):
                             ".fa_q.offset",
                             ".fa_k.scale",
                             ".fa_k.offset",
+                            # --kv-cache-dtype-skip-layers keeps these layers on
+                            # the model dtype: their attention method never
+                            # creates the C8 cache-scale parameters, so the
+                            # checkpoint tensors mapped onto them have no
+                            # consumer either.
+                            ".attn.k_cache_scale",
+                            ".attn.v_cache_scale",
                         )
                     ):
                         logger.warning_once(
