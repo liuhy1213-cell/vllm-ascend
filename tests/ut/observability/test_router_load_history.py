@@ -102,7 +102,7 @@ def test_restore_load_failure_recompute_and_completion(monkeypatch):
     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
     request.num_computed_tokens = 96
     request.prefill_stats.set(128, 32, 64)
-    engine.scheduler.skipped_waiting = [request]
+    engine.scheduler.async_kv_waiting = [request]
     history_for(engine.scheduler).observe(sample(queries=100, hits=99), 99)
     row = collect_load(engine)
     assert row["router_load"]["p_bootstrap_uncached_tok"] == 32
@@ -111,7 +111,7 @@ def test_restore_load_failure_recompute_and_completion(monkeypatch):
     # The scheduler invalidates unavailable blocks and falls back to recompute.
     request.status = RequestStatus.RUNNING
     request.num_computed_tokens = 32
-    engine.scheduler.skipped_waiting = []
+    engine.scheduler.async_kv_waiting = []
     engine.scheduler.running = [request]
     assert collect_load(engine)["router_load"]["p_pending_uncached_tok"] == 96
     request.num_computed_tokens = 0

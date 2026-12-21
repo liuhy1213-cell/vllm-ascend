@@ -27,7 +27,7 @@ def make_engine(role=None, rank=0, groups=1):
     config = KVCacheConfig(1024, [], [KVCacheGroupSpec([f"layer{i}"], spec) for i in range(groups)])
     manager = KVCacheManager(config, 4096, scheduler_block_size=16, hash_block_size=16, enable_kv_cache_events=True)
     return NS(
-        scheduler=NS(kv_cache_manager=manager, waiting=[], skipped_waiting=[], running=[]),
+        scheduler=NS(kv_cache_manager=manager, waiting=[], deferred_waiting=set(), running=[]),
         vllm_config=NS(
             parallel_config=NS(data_parallel_rank=rank),
             kv_transfer_config=NS(kv_role=role) if role is not None else None,
@@ -107,7 +107,7 @@ def test_chunked_prefill_retraction_remote_preallocation_and_release():
     transfer = req("transfer", 64)
     manager.allocate_slots(transfer, 64)
     transfer.status = RequestStatus.WAITING_FOR_REMOTE_KVS
-    scheduler.skipped_waiting = [transfer]
+    scheduler.async_kv_waiting = [transfer]
     retracted = req("retracted", 32)
     retracted.status = RequestStatus.PREEMPTED
     scheduler.waiting = [retracted]
@@ -117,7 +117,8 @@ def test_chunked_prefill_retraction_remote_preallocation_and_release():
     assert load["transfer_reqs"] == load["retracted_reqs"] == 1
     assert load["p_pending_uncached_tok"] == load["p_bootstrap_uncached_tok"] == 0
     manager.free(transfer)
-    scheduler.skipped_waiting.clear()
+    scheduler.async_kv_waiting.clear()
+    scheduler.deferred_waiting.clear()
     assert collect_load(engine)["router_load"]["d_used_kv_tok"] == 0
 
     engine = make_engine()
@@ -149,7 +150,7 @@ def test_null_holes_and_shared_pages_in_hybrid_groups():
         NS(block_size=16, req_to_blocks={"a": [block(1), block(2)], "b": [block(1), block(3)]}),
         NS(block_size=32, req_to_blocks={"a": [block(0, True), block(4)]}),
     ]
-    engine.scheduler.skipped_waiting = [req("a", 64)]
+    engine.scheduler.deferred_waiting = {req("a", 64)}
     load = collect_load(engine)["router_load"]
     assert load["page_size"] == 32
     assert load["d_used_kv_tok"] == 48  # max(3*16, 1*32); ignore null and duplicate page
@@ -373,3 +374,24 @@ def test_default_registration_without_plugin_configuration(monkeypatch, allowlis
                 assert response.json()["loads"][0]["router_load"]["waiting_reqs"] == 0
 
     asyncio.run(check())
+
+
+def test_v034_split_waiting_queues_and_missing_skipped_waiting():
+    """v0.34 has no ``skipped_waiting``; waiting spans several queues."""
+    engine = make_engine("kv_producer")
+    scheduler = engine.scheduler
+    assert not hasattr(scheduler, "skipped_waiting")
+
+    deferred = req("deferred", 40)
+    scheduler.deferred_waiting = {deferred}
+    held = req("held", 24)
+    scheduler.kv_holding_waiting = [held]
+    load = collect_load(engine)["router_load"]
+    assert load["waiting_reqs"] == 2
+    assert load["p_pending_uncached_tok"] == 64
+
+    # A request present in both queues is counted once.
+    scheduler.waiting = [held]
+    load = collect_load(engine)["router_load"]
+    assert load["waiting_reqs"] == 2
+    assert load["p_pending_uncached_tok"] == 64

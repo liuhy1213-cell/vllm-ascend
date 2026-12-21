@@ -127,8 +127,14 @@ def collect_load(engine):
         used_by_group.append(len(active_blocks) * group.block_size)
     used_tokens = max(used_by_group)
 
-    waiting = {req.request_id: req for req in scheduler.waiting}
-    waiting.update((req.request_id, req) for req in scheduler.skipped_waiting)
+    waiting = {}
+    # v0.34 splits waiting requests across several queues (and keeps skipped
+    # ones in ``deferred_waiting``); older releases exposed them via
+    # ``skipped_waiting``. Union whatever the scheduler has, dedup by id.
+    for attr in ("waiting", "kv_holding_waiting", "async_kv_waiting", "deferred_waiting", "skipped_waiting"):
+        queue = getattr(scheduler, attr, None)
+        if queue:
+            waiting.update((req.request_id, req) for req in queue)
     running = {req.request_id: req for req in scheduler.running}
     requests = waiting | running
     p_pending = p_bootstrap = d_pending = 0
