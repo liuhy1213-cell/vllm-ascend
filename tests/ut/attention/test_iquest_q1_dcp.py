@@ -116,3 +116,41 @@ def test_swa_dcp_accepts_exact_window():
     # Full-attention layers are exempt from the window checks.
     impl = _with_interleave(_dcp_impl(sliding_window=None, dcp_size=2), interleave=512)
     impl._validate_swa_dcp()
+
+
+def test_swa_dcp_rejects_split_verify(monkeypatch):
+    """Multi-token verification needs a per-query window; a constant pre_tokens
+    cannot express it, so the sink+DCP path must reject it explicitly."""
+    from vllm_ascend.models.iquest_q1 import attention_dcp as mod
+
+    import torch
+
+    impl = _dcp_impl(sliding_window=4096, dcp_size=2)
+    impl.key_cache = torch.zeros(2, 128, 8, 64)
+    impl.value_cache = torch.zeros(2, 128, 8, 64)
+    impl._dcp_all_gather_fragments = lambda query, dim: (query,)
+    impl.vllm_config = SimpleNamespace(speculative_config=None)
+    monkeypatch.setattr(mod, "use_history_current_split_decode", lambda *a, **k: True)
+    monkeypatch.setattr(mod, "_EXTRA_CTX", SimpleNamespace(is_draft_model=False, is_draft_model_prefill=False))
+
+    metadata = SimpleNamespace(decode=SimpleNamespace())
+    with pytest.raises(NotImplementedError, match="speculative"):
+        impl._forward_decode_dcp(torch.zeros(2, 8, 64), metadata)
+
+
+def test_swa_dcp_rejects_sharded_prefill_history():
+    """A continuing chunked prefill reads a DCP-sharded history whose per-query
+    window is not a constant, so the path must reject it explicitly."""
+    from vllm_ascend.attention.context_parallel.attention_cp import AscendAttentionDCPMetadata
+    from vllm_ascend.models.iquest_q1.attention_dcp import IQuestQ1AscendAttentionDCPImpl
+
+    impl = _dcp_impl(sliding_window=4096, dcp_size=2)
+    metadata = AscendAttentionDCPMetadata(
+        num_decodes=0,
+        num_prefills=1,
+        num_decode_tokens=0,
+        num_actual_tokens=4,
+        prefill=SimpleNamespace(actual_seq_lengths_q=[4], chunked_context=object()),
+    )
+    with pytest.raises(NotImplementedError, match="sharded"):
+        IQuestQ1AscendAttentionDCPImpl.forward_impl(impl, object(), object(), object(), (), metadata, object())
