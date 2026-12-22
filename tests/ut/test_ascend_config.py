@@ -200,7 +200,9 @@ class TestQuantizedAllReduceConfig(TestBase):
                 config._validate_preconditions(vllm_config)
 
     def test_rejects_tp_above_common_limit(self):
-        config = QuantizedAllReduceConfig(enable=True, quant_dtype="int8")
+        # Explicit min_numel keeps this hardware-independent (A5 requires one
+        # for int8); the TP bound is what this test checks.
+        config = QuantizedAllReduceConfig(enable=True, quant_dtype="int8", min_numel=1)
         vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=16))
         with self.assertRaisesRegex(ValueError, "tensor_parallel_size <= 8"):
             config._validate_preconditions(vllm_config)
@@ -579,7 +581,9 @@ class TestAscendConfig(TestBase):
         # an EP/MC2 group of DP x PCP x TP ranks must never gate the feature.
         test_vllm_config = VllmConfig()
         test_vllm_config.parallel_config.tensor_parallel_size = 16
-        test_vllm_config.additional_config = {"quantized_all_reduce_config": {"enable": True}}
+        test_vllm_config.additional_config = {
+            "quantized_all_reduce_config": {"enable": True, "quant_dtype": "int8", "min_numel": 1}
+        }
         with self.assertRaisesRegex(ValueError, "tensor_parallel_size <= 8"):
             init_ascend_config(test_vllm_config)
 
@@ -1198,7 +1202,8 @@ class TestSparseKVOffloadConfig(TestBase):
         self.assertFalse(config.enabled)
         mock_is_950.assert_not_called()
 
-    def test_preempt_offload_is_mutually_exclusive(self):
+    @patch("vllm_ascend.ascend_config.is_950", return_value=False)
+    def test_preempt_offload_is_mutually_exclusive(self, mock_is_950):
         for multi_connector in (False, True):
             transfer_config = KVTransferConfig(
                 kv_connector="MultiConnector" if multi_connector else "PreemptOffloadConnector",
@@ -1260,7 +1265,8 @@ class TestSparseKVOffloadConfig(TestBase):
 
         self.assertFalse(config.enabled)
 
-    def test_enabled_fields_are_typed_before_consumption(self):
+    @patch("vllm_ascend.ascend_config.is_950", return_value=False)
+    def test_enabled_fields_are_typed_before_consumption(self, mock_is_950):
         vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=128)),
             parallel_config=SimpleNamespace(
@@ -1288,7 +1294,8 @@ class TestSparseKVOffloadConfig(TestBase):
         self.assertFalse(config.keep_device_kv_cache)
         self.assertTrue(config.use_fused_overlap)
 
-    def test_v2_decode_offload_allows_p_side_pp(self):
+    @patch("vllm_ascend.ascend_config.is_950", return_value=False)
+    def test_v2_decode_offload_allows_p_side_pp(self, mock_is_950):
         vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=128)),
             parallel_config=SimpleNamespace(
@@ -1309,7 +1316,8 @@ class TestSparseKVOffloadConfig(TestBase):
         with self.assertRaisesRegex(ValueError, "Sparse KV offload don't support pipeline parallel"):
             SparseKVOffloadConfig.from_additional_config(vllm_config, {"enabled": True})
 
-    def test_v2_offload_accepts_v1_fused_and_mtp_combinations(self):
+    @patch("vllm_ascend.ascend_config.is_950", return_value=False)
+    def test_v2_offload_accepts_v1_fused_and_mtp_combinations(self, mock_is_950):
         vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
             parallel_config=SimpleNamespace(
@@ -1336,7 +1344,8 @@ class TestSparseKVOffloadConfig(TestBase):
         )
         self.assertTrue(fused_mtp2.use_fused_copy_sfa)
 
-    def test_remote_dspark_does_not_restrict_fused_copy(self):
+    @patch("vllm_ascend.ascend_config.is_950", return_value=False)
+    def test_remote_dspark_does_not_restrict_fused_copy(self, mock_is_950):
         vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
             parallel_config=SimpleNamespace(

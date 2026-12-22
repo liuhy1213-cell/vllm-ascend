@@ -23,9 +23,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch_npu  # noqa: F401
 
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+# CPU-only sessions mock torch_npu without registering torch.ops.npu kernels.
+requires_npu_ops = pytest.mark.skipif(
+    not hasattr(torch.ops.npu, "npu_dynamic_mx_quant"), reason="requires real torch_npu ops"
+)
 
 MX_PATTERN_NAMES = {
     "AddResidualRMSNormDynamicMXQuantPattern",
@@ -134,6 +140,7 @@ def test_add_contract_requires_same_shape_activation_tensors(pass_module):
     assert not pass_module._add_matches_fused_contract(_add_node((4, 8), (4, 8), dtype=torch.float32))
 
 
+@requires_npu_ops
 def test_extra_check_rejects_partial_chain(pass_module):
     """A match without the RMSNorm/quant nodes must not be fused."""
     match = SimpleNamespace(nodes=[_add_node((4, 8), (4, 8))])

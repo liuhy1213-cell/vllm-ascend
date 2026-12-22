@@ -184,8 +184,8 @@ def test_capture_uses_kv_cache_view_for_decode(recorded_task):
     recorded, *_, fake_register_task, fake_get_capture_resource = recorded_task
     impl = _make_impl()
     metadata = _make_metadata()
-    query = torch.randn(NUM_TOKENS, NUM_HEADS, HEAD_SIZE)
-    output = torch.zeros(NUM_TOKENS, NUM_HEADS, HEAD_SIZE)
+    query = torch.randn(NUM_TOKENS, NUM_HEADS, HEAD_SIZE, device=DEVICE)
+    output = torch.zeros(NUM_TOKENS, NUM_HEADS, HEAD_SIZE, device=DEVICE)
 
     with (
         patch(f"{ATTENTION_MODULE}.torch_npu") as _,
