@@ -38,14 +38,10 @@ in place.
 Numerics: bf16 products are exact in the fp32 accumulator, so versus the
 torch path the only differences are (a) fp32 summation order inside the
 dot product and (b) one ULP-level sigmoid difference - both far below the
-bf16 output quantum. By default (``EXACT_FP32=False``, the BF16 FIA path)
-the kernel reproduces the torch path's intermediate bf16 roundings (sink
-cast, bmm output, factor cast) so the outputs stay bit-identical for the
-vast majority of elements (microbench on 950DT: 100% bitwise over
-production-like and adversarial shapes). The C8-QFA caller sets
-``EXACT_FP32=True`` and ``LSE_HEAD_MAJOR=True``: it deliberately skips
-those roundings (the old C8 torch path accumulated in fp32) and indexes
-QFA's head-major ``[H, T]`` LSE directly.
+bf16 output quantum. The kernel hard-codes the torch path's intermediate
+bf16 roundings (sink cast, bmm output, factor cast) so the outputs stay
+bit-identical for the vast majority of elements (microbench on 950DT:
+100% bitwise over production-like and adversarial shapes).
 """
 
 import torch
@@ -65,17 +61,14 @@ def _triton_sink_apply(
     q_ptr,  # [T*H, D] bf16 (kv-major head layout, contiguous rows)
     out_ptr,  # [T*H, D] bf16, updated in place
     sink_ptr,  # [KV, D] fp32 master weights
-    lse_ptr,  # [T*H] fp32 token-major (TND flattened), or [H, T] head-major
+    lse_ptr,  # [T*H] fp32 (TND LSE flattened)
     scale,
     num_rows,
-    num_tokens,
     NUM_HEADS: tl.constexpr,  # H (per rank)
     GROUP: tl.constexpr,  # query heads per kv head
     HEAD_DIM: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     SINK_1D: tl.constexpr,  # single kv head: load the sink row once
-    LSE_HEAD_MAJOR: tl.constexpr,  # lse is [H, T] (QFA) instead of [T*H]
-    EXACT_FP32: tl.constexpr,  # C8-QFA path: no intermediate bf16 roundings
 ):
     # One program per BLOCK_ROWS tile, no row loop: each tile has a serial
     # load -> dot -> sigmoid -> store dependency chain, so per-program
@@ -91,10 +84,7 @@ def _triton_sink_apply(
         # tile shares one sink vector, so load it once as a flat 1-D load and
         # broadcast. The generic 2-D gather below has non-affine addresses
         # and defeats vectorized loads (~25x slower on prefill).
-        sink_row = tl.load(sink_ptr + d_offs)
-        if not EXACT_FP32:
-            sink_row = sink_row.to(tl.bfloat16)
-        sink_row = sink_row.to(tl.float32)
+        sink_row = tl.load(sink_ptr + d_offs).to(tl.bfloat16).to(tl.float32)
         sink = tl.broadcast_to(sink_row[None, :], (BLOCK_ROWS, HEAD_DIM))
     else:
         # head h belongs to kv head h // group (kv-major head layout)
@@ -104,28 +94,20 @@ def _triton_sink_apply(
             mask=mask[:, None],
             other=0,
         )
-        if not EXACT_FP32:
-            sink = sink.to(tl.bfloat16)
-        sink = sink.to(tl.float32)
+        sink = sink.to(tl.bfloat16).to(tl.float32)
     q_tile = tl.load(
         q_ptr + rows[:, None] * HEAD_DIM + d_offs[None, :],
         mask=mask[:, None],
         other=0,
     ).to(tl.float32)
     logit = tl.sum(q_tile * sink, axis=1)
-    if not EXACT_FP32:
-        # replicate the FIA path's bf16 bmm output rounding
-        logit = logit.to(tl.bfloat16).to(tl.float32)
-    if LSE_HEAD_MAJOR:
-        lse_off = (rows % NUM_HEADS) * num_tokens + rows // NUM_HEADS
-    else:
-        lse_off = rows
-    lse_val = tl.load(lse_ptr + lse_off, mask=mask, other=0).to(tl.float32)
+    # replicate the torch path's bf16 bmm output rounding
+    logit = logit.to(tl.bfloat16).to(tl.float32)
+    lse_val = tl.load(lse_ptr + rows, mask=mask, other=0).to(tl.float32)
     factor = tl.sigmoid(lse_val - logit * scale)
-    if not EXACT_FP32:
-        # replicate factor.to(attn_output.dtype): >=0.998 rounds to exactly
-        # 1.0 in bf16, keeping the common case bit-exact.
-        factor = factor.to(tl.bfloat16).to(tl.float32)
+    # replicate factor.to(attn_output.dtype): >=0.998 rounds to exactly
+    # 1.0 in bf16, keeping the common case bit-exact.
+    factor = factor.to(tl.bfloat16).to(tl.float32)
     out_tile = tl.load(
         out_ptr + rows[:, None] * HEAD_DIM + d_offs[None, :],
         mask=mask[:, None],
@@ -149,35 +131,26 @@ def sink_apply_triton(
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
-    lse_head_major: bool = False,
-    exact_fp32: bool = False,
 ) -> None:
     """Fold the learned sink into ``attn_output[:num_tokens]`` in place.
 
-    ``query`` and ``attn_output`` are the attention operand/output slices with
-    the kv-major head layout ``(num_tokens, num_heads, head_dim)`` (a flat
-    ``(num_tokens, num_heads * head_dim)`` view works too). ``lse`` is the
-    softmax LSE: token-major ``(num_tokens, num_heads[, 1])`` by default
-    (FIA), or head-major ``(num_heads, num_tokens)`` when ``lse_head_major``
-    is set (QFA). ``attn_output`` must be contiguous (the attention output
-    buffer is) since the update is in place.
+    ``query`` and ``attn_output`` are the FIA operand/output slices with the
+    kv-major head layout ``(num_tokens, num_heads, head_dim)`` (a flat
+    ``(num_tokens, num_heads * head_dim)`` view works too); ``lse`` is the
+    TND softmax LSE, ``(num_tokens, num_heads[, 1])``. ``attn_output`` must
+    be contiguous (the FIA output buffer is) since the update is in place.
     """
     if not query.is_contiguous():
         query = query.contiguous()
     assert attn_output.is_contiguous(), "in-place sink update needs a contiguous output"
     q2d = query.reshape(num_tokens * num_heads, head_dim)
     out2d = attn_output.reshape(num_tokens * num_heads, head_dim)
-    # Flatten the LSE to one fp32 value per (token, head) pair. Token-major
-    # (T, H, 1)/(T, H) input is reshaped (and copied if it is not
-    # contiguous); QFA's head-major [H, T] input is already flat and
-    # contiguous, and the kernel indexes it directly with no transpose copy.
-    if lse_head_major:
-        lse2d = lse.reshape(-1)
-        assert lse2d.is_contiguous(), "head-major LSE must be contiguous"
-    else:
-        lse2d = lse.reshape(num_tokens, num_heads)
-        if not lse2d.is_contiguous():
-            lse2d = lse2d.contiguous()
+    # LSE arrives as (T, H, 1) or (T, H); both flatten to one fp32 value per
+    # (token, head) pair. Reshape first (free for contiguous input), then
+    # materialize if a non-contiguous layout slips through.
+    lse2d = lse.reshape(num_tokens, num_heads)
+    if not lse2d.is_contiguous():
+        lse2d = lse2d.contiguous()
 
     num_rows = num_tokens * num_heads
     if num_rows == 0:
@@ -193,12 +166,167 @@ def sink_apply_triton(
         lse2d,
         scale,
         num_rows,
-        num_tokens,
         NUM_HEADS=num_heads,
         GROUP=num_heads // num_kv_heads,
         HEAD_DIM=head_dim,
         BLOCK_ROWS=_SINK_BLOCK_ROWS,
         SINK_1D=(num_kv_heads == 1),
-        LSE_HEAD_MAJOR=lse_head_major,
-        EXACT_FP32=exact_fp32,
+    )
+
+
+@triton.jit
+def _triton_qfa_sink_apply(
+    q_ptr,
+    q_scale_ptr,
+    attn_ptr,
+    lse_ptr,
+    sink_ptr,
+    v_scale_ptr,
+    out_ptr,
+    scale,
+    num_rows,
+    NUM_HEADS: tl.constexpr,
+    GROUP: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    Q_TOKEN_STRIDE: tl.constexpr,
+    Q_HEAD_STRIDE: tl.constexpr,
+    Q_SCALE_TOKEN_STRIDE: tl.constexpr,
+    Q_SCALE_HEAD_STRIDE: tl.constexpr,
+    Q_SCALE_GROUP_STRIDE: tl.constexpr,
+    Q_SCALE_GROUP_SIZE: tl.constexpr,
+    LSE_HEAD_STRIDE: tl.constexpr,
+    LSE_TOKEN_STRIDE: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    SINK_1D: tl.constexpr,
+    HAS_SINK: tl.constexpr,
+    HAS_Q_SCALE: tl.constexpr,
+    HAS_V_SCALE: tl.constexpr,
+    V_SCALE_HEAD_STRIDE: tl.constexpr,
+    V_SCALE_DIM_STRIDE: tl.constexpr,
+):
+    rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    dim = tl.arange(0, HEAD_DIM)
+    valid = rows < num_rows
+    token = rows // NUM_HEADS
+    head = rows % NUM_HEADS
+    if HAS_SINK:
+        if Q_TOKEN_STRIDE == NUM_HEADS * HEAD_DIM and Q_HEAD_STRIDE == HEAD_DIM:
+            q_offsets = rows[:, None] * HEAD_DIM + dim[None, :]
+        else:
+            q_offsets = token[:, None] * Q_TOKEN_STRIDE + head[:, None] * Q_HEAD_STRIDE + dim[None, :]
+        query = tl.load(
+            q_ptr + q_offsets,
+            mask=valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        if HAS_Q_SCALE:
+            scale_offsets = (
+                token[:, None] * Q_SCALE_TOKEN_STRIDE
+                + head[:, None] * Q_SCALE_HEAD_STRIDE
+                + (dim[None, :] // Q_SCALE_GROUP_SIZE) * Q_SCALE_GROUP_STRIDE
+            )
+            codes = tl.load(q_scale_ptr + scale_offsets, mask=valid[:, None], other=0).to(tl.int32)
+            # E8M0 bytes encode 2**(code-127); 255 denotes NaN.
+            descale = tl.where(codes == 255, float("nan"), tl.exp2((codes - 127).to(tl.float32)))
+            query = query * descale
+        if SINK_1D:
+            sink_row = tl.load(sink_ptr + dim).to(tl.float32)
+            sink = tl.broadcast_to(sink_row[None, :], (BLOCK_ROWS, HEAD_DIM))
+        else:
+            kv_head = head // GROUP
+            sink = tl.load(sink_ptr + kv_head[:, None] * HEAD_DIM + dim[None, :], mask=valid[:, None], other=0).to(
+                tl.float32
+            )
+        logit = tl.sum(query * sink, axis=1) * scale
+        lse = tl.load(lse_ptr + head * LSE_HEAD_STRIDE + token * LSE_TOKEN_STRIDE, mask=valid, other=0).to(tl.float32)
+        factor = tl.sigmoid(lse - logit)
+    offsets = rows[:, None] * HEAD_DIM + dim[None, :]
+    attn = tl.load(attn_ptr + offsets, mask=valid[:, None], other=0).to(tl.float32)
+    if HAS_V_SCALE:
+        if SINK_1D:
+            # One KV head shares one channel vector across all query rows.
+            # Use a vector load instead of the non-affine repeated gather.
+            channel_row = tl.load(v_scale_ptr + dim * V_SCALE_DIM_STRIDE).to(tl.float32)
+            channel_scale = tl.broadcast_to(channel_row[None, :], (BLOCK_ROWS, HEAD_DIM))
+        else:
+            channel_scale = tl.load(
+                v_scale_ptr + (head // GROUP)[:, None] * V_SCALE_HEAD_STRIDE + dim[None, :] * V_SCALE_DIM_STRIDE,
+                mask=valid[:, None],
+                other=0,
+            ).to(tl.float32)
+        attn = attn * channel_scale
+    if HAS_SINK:
+        attn = attn * factor[:, None]
+    tl.store(out_ptr + offsets, attn, mask=valid[:, None])
+
+
+def qfa_sink_apply_triton(
+    query: torch.Tensor | None,
+    query_scale: torch.Tensor | None,
+    attn_output: torch.Tensor,
+    lse: torch.Tensor | None,
+    sink_key: torch.Tensor | None,
+    scale: float,
+    num_tokens: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    output: torch.Tensor,
+    v_output_scale: torch.Tensor | None = None,
+) -> None:
+    """Write QFA output with the learned-key sink directly to ``output``.
+
+    Q descales are paired group32 E8M0 ``[T, Hq, D/64, 2]``; ``None`` uses
+    the raw BF16 query. Optional static V scales ``[Hkv, D]`` are restored in
+    the same kernel as the learned-key sink. LSE is head-major ``[Hq, T]``.
+    Without a sink, only the V channel restoration is performed. Qhat (or raw
+    Q), sink weights, channel restoration and sink arithmetic stay FP32 until
+    the final store, without the FIA path's intermediate BF16 roundings.
+    """
+    num_rows = num_tokens * num_heads
+    if num_rows == 0:
+        return
+    has_sink = sink_key is not None
+    if has_sink:
+        assert query is not None and lse is not None
+        query = query.reshape(num_tokens, num_heads, head_dim)
+        # Avoid the nonunit-D-stride variant that fails in the current Ascend
+        # Triton compiler. Token/head-strided D1 views still need no copy.
+        if query.stride(-1) != 1:
+            query = query.contiguous()
+        lse = lse.reshape(num_heads, num_tokens)
+    has_q_scale = has_sink and query_scale is not None
+    if has_q_scale:
+        query_scale = query_scale.view(torch.uint8).flatten(-2)
+    init_device_properties_triton()
+    grid = triton.cdiv(num_rows, _SINK_BLOCK_ROWS)
+    q_arg = query if has_sink else attn_output
+    _triton_qfa_sink_apply[(grid,)](
+        q_arg,
+        query_scale if has_q_scale else q_arg,
+        attn_output,
+        lse if has_sink else attn_output,
+        sink_key if has_sink else q_arg,
+        v_output_scale if v_output_scale is not None else attn_output,
+        output,
+        scale,
+        num_rows,
+        NUM_HEADS=num_heads,
+        GROUP=num_heads // num_kv_heads,
+        HEAD_DIM=head_dim,
+        Q_TOKEN_STRIDE=query.stride(0) if has_sink else 0,
+        Q_HEAD_STRIDE=query.stride(1) if has_sink else 0,
+        Q_SCALE_TOKEN_STRIDE=query_scale.stride(0) if has_q_scale else 0,
+        Q_SCALE_HEAD_STRIDE=query_scale.stride(1) if has_q_scale else 0,
+        Q_SCALE_GROUP_STRIDE=query_scale.stride(2) if has_q_scale else 0,
+        Q_SCALE_GROUP_SIZE=32 if has_q_scale else 0,
+        LSE_HEAD_STRIDE=lse.stride(0) if sink_key is not None else 0,
+        LSE_TOKEN_STRIDE=lse.stride(1) if sink_key is not None else 0,
+        BLOCK_ROWS=_SINK_BLOCK_ROWS,
+        SINK_1D=(num_kv_heads == 1),
+        HAS_SINK=sink_key is not None,
+        HAS_Q_SCALE=query_scale is not None,
+        HAS_V_SCALE=v_output_scale is not None,
+        V_SCALE_HEAD_STRIDE=v_output_scale.stride(0) if v_output_scale is not None else 0,
+        V_SCALE_DIM_STRIDE=v_output_scale.stride(1) if v_output_scale is not None else 0,
     )

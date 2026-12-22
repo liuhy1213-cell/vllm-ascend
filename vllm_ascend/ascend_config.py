@@ -561,7 +561,7 @@ class AscendConfig:
             "ascend_log_path": "~/ascend/log/vllm_ascend",
             "enable_fused_mc2": 0,
             "enable_fused_o_proj_ar": 0,
-            "enable_iquest_qkv_agmm": 1,
+            "enable_iquest_qkv_agmm": 0,
             "iquest_qkv_agmm_comm_mode": "aiv_urma",
             "enable_iquest_triton_qk_norm": 0,
             "enable_iquest_split_qkv_rmsnorm_rope": 1,
@@ -694,6 +694,15 @@ class AscendConfig:
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
     kv_pool_range_debug: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
+    # Select Full's group32 recipe with output-side V restoration and P448.
+    # None keeps legacy Full recipes.
+    c8_full_mx_scale_alg: Literal[0, 1] | None = None
+    # SWA Q/K MX scales, independent of Full's sink/P/V recipe.
+    c8_swa_mx_scale_alg: Literal[0, 1] = 0
+    # Fixed orthogonal post-RoPE rotation before C8 Q/K quantization; V is unchanged.
+    c8_qk_rotation: Literal["none", "hadamard"] = "none"
+    # Subtract calibrated <model>/kv_center/<layer>.pt offsets on Full C8 layers.
+    enable_kv_center: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
@@ -738,7 +747,12 @@ class AscendConfig:
     # 1 = quantize each iquest_q1 SP token shard before communication and
     # fuse the quantized AllGather with the MXFP8 QKV matmul. Prefill-only;
     # decode, MTP, layer 0, and unsupported quantization keep the old path.
-    enable_iquest_qkv_agmm: int = 1
+    # Off by default: the fused op's one-time APACE context build can stall
+    # (~119 s HCCL channel timeout) against concurrent HCCL AIV channel setup
+    # on some CANN builds, so the feature is an explicit opt-in until the
+    # fused path has wider validation. See the weight-loading pre-create in
+    # quantization/methods/w8a8/w8a8_mxfp8.py for the workaround.
+    enable_iquest_qkv_agmm: int = 0
     # Which API the fused QKV AG+MM uses: "aiv_urma" ->
     # cann_ops_transformer.all_gather_quant_matmul (URMA comm resources,
     # needs the iquest ops package on the node); "ai_cpu" ->
@@ -851,6 +865,18 @@ class AscendConfig:
             if getattr(vc, "shutdown_timeout", 0) <= 0:
                 raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
             os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
+        if self.c8_qk_rotation == "hadamard":
+            # Keep torch lazy during platform discovery.
+            import torch
+
+            if vc.cache_config.cache_dtype != "mxfp8" or vc.model_config.dtype != torch.bfloat16:
+                raise ValueError("c8_qk_rotation=hadamard requires C8 mxfp8 and bfloat16.")
+        if self.c8_full_mx_scale_alg is not None and vc.cache_config.cache_dtype != "mxfp8":
+            raise ValueError("c8_full_mx_scale_alg requires mxfp8.")
+        if self.c8_swa_mx_scale_alg == 1 and vc.cache_config.cache_dtype != "mxfp8":
+            raise ValueError("c8_swa_mx_scale_alg=1 requires C8 mxfp8.")
+        if self.enable_kv_center and vc.cache_config.cache_dtype != "mxfp8":
+            raise ValueError("enable_kv_center requires C8 mxfp8.")
         engram_config = getattr(vc, "engram_config", None)
         if self.shared_engram is not None and self.shared_engram.backend == "a3":
             if not engram_config or not engram_config.cpu_offload:
