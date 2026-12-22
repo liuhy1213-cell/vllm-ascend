@@ -92,6 +92,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
     requires_padded_page_layout,
 )
+from vllm_ascend.core.mixed_kv_cache import can_share_mixed_attention
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     allocate_cache_backing,
@@ -970,7 +971,8 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     specs = tuple(specs)
     if {type(spec) for spec in specs} != {FullAttentionSpec, SlidingWindowSpec}:
         return False
-    if vllm_config.kv_transfer_config is not None:
+    mixed_attention_pool = c8_packets and can_share_mixed_attention(vllm_config, specs)
+    if vllm_config.kv_transfer_config is not None and not mixed_attention_pool:
         return False
     parallel_config = vllm_config.parallel_config
     if parallel_config.decode_context_parallel_size != 1 or parallel_config.prefill_context_parallel_size != 1:
@@ -979,7 +981,9 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     if not (layout.is_layer_compact and layout.is_block_compact):
         return False
     if c8_packets:
-        if len({spec.page_size_bytes for spec in specs}) != 1 or not all(
+        if not mixed_attention_pool and len({spec.page_size_bytes for spec in specs}) != 1:
+            return False
+        if not all(
             spec.dtype in (torch.float8_e4m3fn, torch.bfloat16)
             and spec.head_size == spec.head_size_v
             and spec.tokens_per_state == 1

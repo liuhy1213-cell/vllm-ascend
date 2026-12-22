@@ -166,6 +166,24 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 
 
 class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        # Only a passive store can defer divergent hits to the PD transport.
+        # A partial store hit alone does not guarantee a complete window.
+        scheduler = getattr(self, "connector_scheduler", None)
+        enable_lookup = getattr(scheduler, "enable_lookup", getattr(self, "_enable_lookup", False))
+        return (
+            self.kv_role == "kv_consumer"
+            and not getattr(self, "use_layerwise", False)
+            and not enable_lookup
+        )
+
+    @staticmethod
+    def supports_mixed_attention(cfg: VllmConfig) -> bool:
+        """Only the block path consumes the per-group page mapping."""
+        extra = cfg.kv_transfer_config.kv_connector_extra_config
+        return isinstance(extra, dict) and not extra.get("use_layerwise")
+
     @classmethod
     def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
         extra_config = kv_transfer_config.kv_connector_extra_config
@@ -193,6 +211,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.use_layerwise = extra_config.get("use_layerwise", False)
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
         self.supports_attention_prefetch_gate = bool(self.use_layerwise)
+        self._enable_lookup = extra_config.get("enable_lookup", self.kv_role != "kv_consumer")
         self.backend_name = extra_config.get("backend", "mooncake").lower()
         if has_hisparse_cache_layout(kv_cache_config):
             incompatibilities = []

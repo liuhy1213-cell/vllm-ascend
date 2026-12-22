@@ -1452,7 +1452,21 @@ class NPUWorker(GPUWorker):
         # final values before building worker attention metadata.
         self.cache_config.hash_block_size = kv_cache_config.hash_block_size
         self.cache_config.cache_hit_alignment_tokens = kv_cache_config.cache_hit_alignment_tokens
+        # EngineCore resolves the layout after get_kv_cache_spec. Check the
+        # actual plan before registering or allocating any shared storage.
+        from vllm_ascend.core.mixed_kv_cache import has_mixed_attention_pool
 
+        if has_mixed_attention_pool(kv_cache_config):
+            from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache
+
+            specs = list(self.get_kv_cache_spec().values())
+            if not getattr(
+                self.model_runner, "supports_standardized_shared_kv_backing", False
+            ) or not can_share_full_and_sliding_kv_cache(self.vllm_config, specs):
+                raise ValueError(
+                    "Mixed HMA requires shared KV backing and neutral MXFP8 v_cache_scale (127). "
+                    "Disable the hybrid KV cache manager on both endpoints."
+                )
         speculator = getattr(self.model_runner, "speculator", None)
         if speculator is not None and allows_dcp_kv_interleave_auto_resolution(self.vllm_config):
             # EngineCore has published the final interleave. Sync draft config

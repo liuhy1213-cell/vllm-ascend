@@ -14,6 +14,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import fields, replace
 
 from vllm.config import VllmConfig
+from vllm.logger import logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
@@ -36,6 +37,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_cache_spec_kind,
 )
 
+from vllm_ascend.core.mixed_kv_cache import group_mixed_attention, plan_mixed_attention
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_layerwise_gva_config,
     get_layerwise_offload_config,
@@ -114,6 +116,14 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 groups = get_glm5_next_kv_cache_groups(vllm_config, kv_cache_spec)
             else:
                 groups = get_qwen4_exp_kv_cache_groups(vllm_config, kv_cache_spec, super().get_kv_cache_groups)
+
+        if groups is None:
+            groups = group_mixed_attention(vllm_config, kv_cache_spec)
+            if groups is not None:
+                logger.info(
+                    "Mixed attention HMA groups=%s, retaining BF16 storage",
+                    [len(g.layer_names) for g in groups],
+                )
 
         if groups is None and is_deepseek_v41_cache(kv_cache_spec):
             groups = make_cache_groups(group_cache_specs(kv_cache_spec))
@@ -561,6 +571,9 @@ def get_ascend_kv_cache_config_from_groups(
             kv_cache_groups=kv_cache_groups,
             prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
         )
+    elif (mixed_config := plan_mixed_attention(vllm_config, kv_cache_groups, num_blocks)) is not None:
+        kv_cache_config = mixed_config
+        logger.info("Mixed attention HMA pool: %d blocks", kv_cache_config.num_blocks)
     elif is_deepseek_v41_cache(kv_cache_groups):
         kv_cache_config = get_deepseek_v41_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
     elif _get_glm5_next_cache_layout(kv_cache_groups) is not None:

@@ -23,10 +23,12 @@ from vllm.v1.kv_cache_interface import MambaSpec, SlidingWindowSpec, UniformType
 from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.core.mixed_kv_cache import has_mixed_attention_pool
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.metadata import (
     MambaConvLoadMeta,
     PreemptOffloadMetadata,
     PreemptOffloadWorkerMetadata,
+    offload_cache_bytes,
 )
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
@@ -95,7 +97,7 @@ class PreemptOffloadScheduler:
         logger.info(
             "PreemptOffloadScheduler: allocating %d CPU blocks (%.2f GB) for preempt offload, prefix caching=%s",
             self.num_cpu_blocks,
-            sum(t.size for t in self.cpu_kv_cache_config.kv_cache_tensors) / (1024**3),
+            offload_cache_bytes(self.cpu_kv_cache_config) / (1024**3),
             self.enable_offload_prefix_caching,
         )
 
@@ -190,19 +192,19 @@ class PreemptOffloadScheduler:
         for t in gpu_config.kv_cache_tensors:
             if get_kv_cache_tensor_layers(t):
                 gpu_kv_cache_tensors.append(t)
-        gpu_total_bytes = sum(t.size for t in gpu_kv_cache_tensors)
+        shared = has_mixed_attention_pool(gpu_config)
         num_gpu_blocks = gpu_config.num_blocks
         if cpu_capacity_bytes is None:
             num_cpu_blocks = max(1, int(offload_host_memory_ratio * num_gpu_blocks))
         else:
-            num_cpu_blocks = max(1, num_gpu_blocks * cpu_capacity_bytes // gpu_total_bytes)
+            num_cpu_blocks = max(1, num_gpu_blocks * cpu_capacity_bytes // offload_cache_bytes(gpu_config))
         cpu_tensors = [
             KVCacheTensor(
                 size=t.size // num_gpu_blocks * num_cpu_blocks,
                 layers=list(t.layers),
-                layer_stride=t.layer_stride,
+                layer_stride=t.block_stride * num_cpu_blocks if shared else t.layer_stride,
                 block_stride=t.block_stride,
-                offset=t.offset,
+                offset=t.offset // num_gpu_blocks * num_cpu_blocks if shared else t.offset,
             )
             for t in gpu_kv_cache_tensors
         ]

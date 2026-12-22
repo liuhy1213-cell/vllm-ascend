@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 
+from typing import TYPE_CHECKING
+
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.logger import logger
 
@@ -52,6 +54,44 @@ def _register_with_class_name_alias(name: str, module_path: str, class_name: str
             )
         KVConnectorFactory._registry.pop(class_name, None)
         KVConnectorFactory.register_connector(class_name, module_path, class_name)
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+
+def supports_mixed_attention_transfer(cfg: "VllmConfig") -> bool:
+    """Require HMA and explicit support for the shared mixed-dtype backing.
+
+    MultiConnector can return transfer parameters from only one child.
+    Store and offload children can share the pool without producing them.
+    """
+    transfer = cfg.kv_transfer_config
+    if transfer is None:
+        return True
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import supports_hma
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+
+    if not getattr(transfer, "kv_connector", None) or not isinstance(transfer.kv_connector_extra_config, dict):
+        return False
+    try:
+        cls = KVConnectorFactory.get_connector_class(transfer)
+        if issubclass(cls, MultiConnector):
+            children = transfer.kv_connector_extra_config.get("connectors")
+            if not isinstance(children, list) or not all(isinstance(c, dict) for c in children):
+                return False
+            connectors = cls._get_connector_classes_and_configs(cfg)
+        else:
+            connectors = [(cls, cfg)]
+    except (TypeError, ValueError):
+        return False
+
+    producers = 0
+    for connector, child in connectors:
+        check = getattr(connector, "supports_mixed_attention", None)
+        if not supports_hma(connector) or check is None or not check(child):
+            return False
+        producers += int(getattr(connector, "produces_kv_transfer_params", False))
+    return producers == 1
 
 
 def register_connector():
