@@ -1231,3 +1231,37 @@ def test_worker_only_deduplicates_identical_mamba_state_views(difference):
     assert set(worker.cpu_kv_caches) == expected_names
     if difference == "role":
         assert set(worker.mamba_conv_cache_bindings) == {"first.0"}
+
+
+def test_preempt_offload_packed_layer_major_budget():
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+
+    from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.metadata import offload_cache_bytes
+
+    blocks = 3808
+    layout = [(25, 132 * 1024), (63, 132 * 1024), (1, 256 * 1024)]
+    width = sum(n * page for n, page in layout)
+    tensors = []
+    offset = 0
+    for i, (count, page) in enumerate(layout):
+        tensors.append(
+            KVCacheTensor(
+                size=width * blocks,
+                layers=[f"{i}.{k}" for k in range(count)],
+                layer_stride=page * blocks,
+                block_stride=page,
+                offset=offset,
+            )
+        )
+        offset += count * page * blocks
+    gpu = KVCacheConfig(num_blocks=blocks, kv_cache_tensors=tensors[::-1], kv_cache_groups=[SimpleNamespace()])
+    assert offload_cache_bytes(gpu) == blocks * width
+    cpu = PreemptOffloadScheduler._derive_cpu_config(gpu, 16 * 1024**3)
+    assert cpu.num_blocks == 1413
+    assert offload_cache_bytes(cpu) == 1413 * width
+    for tensor in cpu.kv_cache_tensors:
+        assert tensor.layer_stride == tensor.block_stride * cpu.num_blocks
+    # Equal descriptor sizes with overlapping or incomplete ranges are insufficient.
+    for shift in (-1, 1):
+        tensors[1].offset = tensors[0].layer_stride * 25 + shift
+        assert offload_cache_bytes(gpu) == 3 * blocks * width

@@ -23,11 +23,11 @@ from vllm.v1.kv_cache_interface import MambaSpec, SlidingWindowSpec, UniformType
 from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-from vllm_ascend.core.mixed_kv_cache import has_mixed_attention_pool
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.metadata import (
     MambaConvLoadMeta,
     PreemptOffloadMetadata,
     PreemptOffloadWorkerMetadata,
+    has_shared_offload_backing,
     offload_cache_bytes,
 )
 from vllm_ascend.utils import get_kv_cache_tensor_layers
@@ -192,7 +192,7 @@ class PreemptOffloadScheduler:
         for t in gpu_config.kv_cache_tensors:
             if get_kv_cache_tensor_layers(t):
                 gpu_kv_cache_tensors.append(t)
-        shared = has_mixed_attention_pool(gpu_config)
+        shared = has_shared_offload_backing(gpu_config)
         num_gpu_blocks = gpu_config.num_blocks
         if cpu_capacity_bytes is None:
             num_cpu_blocks = max(1, int(offload_host_memory_ratio * num_gpu_blocks))
