@@ -16,9 +16,33 @@ from vllm_ascend.utils import get_kv_cache_tensor_layers
 INVALID_JOB_ID = -1
 
 
-def offload_cache_bytes(config: KVCacheConfig) -> int:
-    """Count the backing allocation once for all views of a mixed pool."""
+def has_shared_offload_backing(config: KVCacheConfig) -> bool:
+    """Recognize mixed overlays and a single, densely packed layer-major pool."""
     if has_mixed_attention_pool(config):
+        return True
+    tensors = config.kv_cache_tensors
+    if len(config.kv_cache_groups) != 1 or len(tensors) < 2 or config.num_blocks <= 0:
+        return False
+    # Every descriptor carries the whole allocation size. Equal sizes alone
+    # are insufficient: independent allocations can have identical sizes.
+    size = tensors[0].size
+    end = 0
+    for tensor in sorted(tensors, key=lambda t: t.offset):
+        if (
+            not tensor.layers
+            or tensor.size != size
+            or tensor.offset != end
+            or tensor.block_stride <= 0
+            or tensor.layer_stride != tensor.block_stride * config.num_blocks
+        ):
+            return False
+        end += len(tensor.layers) * tensor.layer_stride
+    return end == size
+
+
+def offload_cache_bytes(config: KVCacheConfig) -> int:
+    """Count the backing allocation once for all views of a shared pool."""
+    if has_shared_offload_backing(config):
         return config.kv_cache_tensors[0].size
     return sum(t.size for t in config.kv_cache_tensors if get_kv_cache_tensor_layers(t))
 
