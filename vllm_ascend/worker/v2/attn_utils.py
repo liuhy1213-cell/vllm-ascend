@@ -192,13 +192,14 @@ def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], m
 def _should_use_mxfp_cache(spec: KVCacheSpec, vllm_config: VllmConfig) -> bool:
     """Whether ``spec`` must be converted to the MXFP8 packet-packed layout.
 
-    ``--kv-cache-dtype mxfp8`` is a global switch, but
-    ``--kv-cache-dtype-skip-layers`` keeps some layers on the model dtype.
-    Those layers arrive here with a BF16 spec (vLLM promotes sliding-window
-    specs to ``FullAttentionSpec`` when the layers share a block pool), so the
-    global flag alone must not rewrite them: converting a BF16 layer made the
-    BF16 kernels write into an FP8 cache (Invalid_Argument_Tensor_Dtype in
-    ScatterPaKvCache). Without skip layers every attention layer stores MXFP8.
+    ``--kv-cache-dtype mxfp8`` is a global switch, but some layers stay on the
+    model dtype: ``--kv-cache-dtype-skip-layers`` keeps its matching layers in
+    BF16, and the MTP draft keeps BF16 even without skip layers. Those layers
+    arrive here with a BF16 spec (vLLM promotes sliding-window specs to
+    ``FullAttentionSpec`` when the layers share a block pool), so the global
+    flag alone must not rewrite them: converting a BF16 layer made the BF16
+    kernels write into an FP8 cache (Invalid_Argument_Tensor_Dtype in
+    ScatterPaKvCache). Decide from the per-layer spec dtype instead.
     """
     # Check the spec type first: partial configs in tests may not carry a
     # cache_dtype, and only attention specs are MXFP candidates anyway.
@@ -206,8 +207,7 @@ def _should_use_mxfp_cache(spec: KVCacheSpec, vllm_config: VllmConfig) -> bool:
         return False
     if not is_c8_mxfp_kv_quant(vllm_config):
         return False
-    skip_layers = getattr(getattr(vllm_config, "cache_config", None), "kv_cache_dtype_skip_layers", None)
-    return is_mxfp_cache_spec(spec) or not skip_layers
+    return is_mxfp_cache_spec(spec)
 
 
 def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:

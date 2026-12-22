@@ -221,6 +221,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return tq_cache.pool_bytes_per_block(kv_cache_groups)
         if _is_deepseek_v4_groups(kv_cache_groups):
             return _deepseek_v4_pool_bytes_per_block(kv_cache_groups)
+        # Mixed MXFP8/BF16 HMA groups have no native-pool layout of their own:
+        # route them through get_ascend_kv_cache_config_from_groups so the
+        # plan_mixed_attention overlay builds the descriptors. The per-block
+        # cost is the shared full-group page (upstream's calculation), which
+        # is what the overlay allocates per block ID.
+        if plan_mixed_attention(vllm_config, kv_cache_groups, 1) is not None:
+            return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups)
         return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
 
 
