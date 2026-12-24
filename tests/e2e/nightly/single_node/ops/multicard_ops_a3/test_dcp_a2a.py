@@ -317,6 +317,56 @@ def _worker(rank: int, world_size: int, port: int, result_queue: mp.SimpleQueue)
         assert bad_out.shape == (num_tokens, num_heads, head_dim)
         torch.distributed.barrier(group=dcp_group.device_group)
 
+        # Direct-write workspace API: FIA fills send views directly, then
+        # merge_prepacked runs the same HCCL all-gather + combine(+sink) as
+        # merge() without any pack launch, and must match it bit-for-bit.
+        for num_tokens in (1, 4):
+            torch.manual_seed(9_900 + num_tokens)
+            num_heads, head_dim = 12, 128
+            sender_outputs = torch.randn(
+                world_size, num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device="npu"
+            )
+            sender_lses = torch.randn(world_size, num_tokens, num_heads, 1, dtype=torch.float32, device="npu") * 3.0
+            query_direct = torch.randn(num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device="npu")
+            sink_key_direct = torch.randn(2, head_dim, dtype=torch.float32, device="npu")
+            sink_direct = (query_direct, sink_key_direct, 0.125, 2)
+            helper_direct = dcp_decode_fast.FastDcpDecodeMerge(dcp_group, 1, dcp_group.device_group)
+            ws_direct = helper_direct.prepare_attention_destination(
+                num_tokens,
+                num_heads,
+                head_dim,
+                torch.bfloat16,
+                torch.float32,
+                sender_outputs[rank].device,
+                capturing=False,
+                compiling=False,
+                sink=sink_direct,
+            )
+            assert ws_direct is not None and ws_direct.direct_views_ok
+            # Emulate FIA .out writing directly into the flat send payload.
+            ws_direct.send_out_view.copy_(sender_outputs[rank])
+            ws_direct.send_lse_view.copy_(sender_lses[rank])
+            direct_out, direct_lse, direct_fused = helper_direct.merge_prepacked(
+                ws_direct, query=query_direct, sink=sink_direct, out=None
+            )
+            assert direct_fused is True
+            helper_pack = dcp_decode_fast.FastDcpDecodeMerge(dcp_group, 1, dcp_group.device_group)
+            pack_out, pack_lse, pack_fused = helper_pack.merge(
+                sender_outputs[rank],
+                sender_lses[rank],
+                scatter_size=1,
+                capturing=False,
+                compiling=False,
+                sink=sink_direct,
+            )
+            assert pack_fused is True
+            _assert_exact(direct_out, pack_out, f"direct-write out parity T={num_tokens}")
+            _assert_exact(direct_lse, pack_lse, f"direct-write lse parity T={num_tokens}")
+            assert helper_direct._pack_runner is None
+            assert helper_pack._pack_runner is not None
+            decisions[f"direct_write_{num_tokens}"] = True
+            torch.distributed.barrier(group=dcp_group.device_group)
+
         # _CachedAllGather parity with dist.all_gather_into_tensor, including
         # the fallback path (no device_group -> default process group).
         row_elems = num_tokens * num_heads * (head_dim + 2)
@@ -486,4 +536,6 @@ def test_registered_dcp_a2a_fused_multi_rank() -> None:
     assert results[0] == results[1], f"asymmetric fast-path decisions across ranks: {results}"
     assert results[0]["fused_torch.float32"] is True
     assert results[0]["fused_torch.bfloat16"] is True
+    assert results[0]["direct_write_1"] is True
+    assert results[0]["direct_write_4"] is True
     assert results[0]["ineligible_sink"] is False

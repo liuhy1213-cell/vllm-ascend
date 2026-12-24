@@ -472,3 +472,135 @@ def test_fast_sink_apply_view_cache_small_and_large_parity(num_tokens, expect_ca
         assert launcher._query_source is None and launcher._q2d is None
         assert launcher._out_source is None and launcher._out2d is None
         assert launcher._lse_source is None and launcher._lse2d is None
+
+
+@pytest.mark.parametrize("num_tokens", [1, 4])
+@pytest.mark.parametrize("sparse_mode", [0, 4])
+@pytest.mark.parametrize("kv_len", [512, 4096])
+@torch.inference_mode()
+def test_fia_out_direct_write_matches_pack_fp32_lse(num_tokens, sparse_mode, kv_len) -> None:
+    """FIA .out writing into workspace send views matches non-out + pack bitwise."""
+    import torch_npu
+
+    from vllm_ascend.models.iquest_q1 import attention_dcp
+
+    torch.manual_seed(3100 + num_tokens + sparse_mode + kv_len)
+    num_heads, num_kv_heads, head_dim, block_size = 12, 2, 128, 128
+    nblocks = max(1, (kv_len + num_tokens + block_size - 1) // block_size) + 1
+    key = torch.randn(nblocks, block_size, num_kv_heads * head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    value = torch.randn(nblocks, block_size, num_kv_heads * head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    block_table = torch.arange(nblocks, dtype=torch.int32, device=_DEVICE).view(1, -1).expand(num_tokens, -1).contiguous()
+    mask = torch.triu(torch.ones(2048, 2048), diagonal=1).to(torch.int8).to(_DEVICE)
+    query = torch.randn(num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    query_lens = list(range(1, num_tokens + 1))
+    kv_lens = [kv_len + i for i in range(num_tokens)]
+    kwargs = dict(
+        num_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        input_layout="TND",
+        atten_mask=mask if sparse_mode == 4 else None,
+        scale=0.125,
+        antiquant_mode=0,
+        antiquant_scale=None,
+        softmax_lse_flag=True,
+        actual_seq_lengths=query_lens,
+        actual_seq_lengths_kv=kv_lens,
+        block_table=block_table,
+        block_size=block_size,
+        inner_precise=1,
+        sparse_mode=sparse_mode,
+    )
+    if sparse_mode == 4:
+        kwargs.update(pre_tokens=2047, next_tokens=0)
+
+    ref_out, ref_lse = torch_npu.npu_fused_infer_attention_score(query, key, value, **kwargs)
+    grid = _grid(num_tokens, num_heads)
+    ref_send = _pack_one(ref_out, ref_lse, grid)
+
+    helper = fast.FastDcpDecodeMerge(
+        SimpleNamespace(world_size=2, unique_name="pcp", device_group=object()),
+        1,
+        object(),
+    )
+    ws = helper.prepare_attention_destination(
+        num_tokens,
+        num_heads,
+        head_dim,
+        torch.bfloat16,
+        torch.float32,
+        query.device,
+        capturing=False,
+        compiling=False,
+    )
+    assert ws is not None and ws.direct_views_ok
+    assert ws.send_lse_view.data_ptr() == ws.send_out_view.data_ptr() + (
+        num_tokens * num_heads * head_dim * 2
+    )
+    workspace = torch_npu._npu_fused_infer_attention_score_get_max_workspace(query, key, value, **kwargs)
+    torch_npu.npu_fused_infer_attention_score.out(
+        query,
+        key,
+        value,
+        **kwargs,
+        workspace=workspace,
+        out=[ws.send_out_view, ws.send_lse_view],
+    )
+    torch.npu.synchronize()
+    _assert_exact_with_report(ws.send_out_view, ref_out, "direct FIA out")
+    _assert_exact_with_report(ws.send_lse_view, ref_lse, "direct FIA lse")
+    # Compare raw 16-bit payload words: the trailing block is FP32 bit-packed
+    # into bf16 slots, so elementwise bf16 NaN semantics do not apply.
+    _assert_exact_with_report(
+        ws.send.view(torch.int16), ref_send.view(torch.int16), "direct flat send payload"
+    )
+
+
+@pytest.mark.parametrize("sliding_window", [None, 4096])
+@torch.inference_mode()
+def test_fia_v2_prefill_dense_matches_v1_multi_segment(sliding_window) -> None:
+    """FIA v2 dense .out matches v1 dense bitwise on cumulative multi-segment lengths."""
+    import torch_npu
+
+    from vllm_ascend.models.iquest_q1 import attention_dcp
+
+    torch.manual_seed(3200 + (sliding_window or 0))
+    num_heads, num_kv_heads, head_dim = 12, 2, 128
+    query_lens = [256, 512, 768]
+    kv_lens = [640, 1280, 1920]
+    q, kv_rows = query_lens[-1], kv_lens[-1]
+    query = torch.randn(q, num_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    key = torch.randn(kv_rows, num_kv_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    value = torch.randn(kv_rows, num_kv_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    mask = torch.triu(torch.ones(2048, 2048), diagonal=1).to(torch.int8).to(_DEVICE)
+    v1_kwargs = dict(
+        num_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        input_layout="TND",
+        scale=0.125,
+        antiquant_mode=0,
+        antiquant_scale=None,
+        softmax_lse_flag=True,
+        actual_seq_lengths=query_lens,
+        actual_seq_lengths_kv=kv_lens,
+    )
+    if sliding_window is None:
+        v1_kwargs.update(atten_mask=mask, sparse_mode=3, pre_tokens=2147483647, next_tokens=0)
+    else:
+        v1_kwargs.update(atten_mask=mask, sparse_mode=4, pre_tokens=sliding_window - 1, next_tokens=0)
+    v2_kwargs = attention_dcp.IQuestQ1AscendAttentionDCPImpl._compose_prefill_fia_v2_kwargs(v1_kwargs)
+    assert v2_kwargs is not None
+    assert v2_kwargs["num_query_heads"] == num_heads
+    assert v2_kwargs["actual_seq_qlen"] == query_lens
+    assert v2_kwargs["actual_seq_kvlen"] == kv_lens
+    assert v2_kwargs["return_softmax_lse"] is True
+
+    v1_out, v1_lse = torch_npu.npu_fused_infer_attention_score(query, key, value, **v1_kwargs)
+    out = torch.empty(q, num_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    lse = torch.empty(q, num_heads, 1, dtype=torch.float32, device=_DEVICE)
+    workspace = torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(query, key, value, **v2_kwargs)
+    torch_npu.npu_fused_infer_attention_score_v2.out(
+        query, key, value, **v2_kwargs, workspace=workspace, out=[out, lse]
+    )
+    torch.npu.synchronize()
+    _assert_exact_with_report(out, v1_out, "v2 prefill out vs v1")
+    _assert_exact_with_report(lse, v1_lse, "v2 prefill lse vs v1")

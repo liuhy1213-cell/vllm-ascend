@@ -80,6 +80,18 @@ _PREFILL_FIA_OUT_MIN_FREE_BYTES = 4 * 1024 * 1024 * 1024
 # keeps the legacy-proven index_select gather. Set to True only if a future
 # microbench shows the kernel winning.
 _PREFILL_KV_GATHER_ENABLED = False
+# Decode FIA .out direct write: bound the max-workspace cache. A microbench on
+# 44.14 (950DT, FIA v1 paged decode) measured a fixed max workspace per sparse
+# mode independent of T (1..16) and KV length (1..442,368):
+# full attention 203,456,512 B, sliding window 33,628,160 B. The cache key
+# therefore excludes token/KV lengths and only names the static mode/layout.
+_MAX_DECODE_FIA_OUT_WORKSPACE_BYTES = 384 * 1024 * 1024
+# Eager small-prefill current-KV FIA v2: bitwise output+LSE parity with v1
+# dense was verified on 44.14 for c1/c4/2K SWA and full shapes. Keep the v1
+# .out/plain path as automatic fallback (and for large/uncached shapes).
+_PREFILL_FIA_V2_ENABLED = True
+_PREFILL_FIA_V2_BLOCK_SIZE = 128
+_PREFILL_FIA_V2_PRE_TOKENS_FULL = 2147483647
 
 
 class _PrefillFiaOutCache:
@@ -96,6 +108,9 @@ class _PrefillFiaOutCache:
         self._workspace_bytes = 0
         self._lse: dict[tuple, torch.Tensor] = {}
         self._lse_bytes = 0
+        # Bumped whenever cached buffers are dropped/cleared so per-step state
+        # can discard tensor references even when it was not passed to clear().
+        self.generation = 0
 
     def workspace(self, key: tuple, create) -> torch.Tensor | None:
         cached = self._workspaces.get(key)
@@ -120,6 +135,7 @@ class _PrefillFiaOutCache:
         workspace = self._workspaces.pop(key, None)
         if workspace is not None:
             self._workspace_bytes -= int(workspace.numel()) * int(workspace.element_size())
+            self.generation += 1
 
     def has_workspace(self, key: tuple) -> bool:
         return key in self._workspaces
@@ -149,6 +165,7 @@ class _PrefillFiaOutCache:
         self._lse.clear()
         self._workspace_bytes = 0
         self._lse_bytes = 0
+        self.generation += 1
         return freed
 
     def total_bytes(self) -> int:
@@ -165,6 +182,104 @@ class _PrefillFiaOutCache:
 
 
 _PREFILL_FIA_OUT_CACHE = _PrefillFiaOutCache()
+
+
+class _DecodeFiaOutCache:
+    """Bounded cache of FIA max-workspace buffers for decode ``.out`` calls.
+
+    The workspace size is invariant across decode token counts and KV lengths
+    (see ``_MAX_DECODE_FIA_OUT_WORKSPACE_BYTES``), so keys name only the static
+    device/stream/head/mode/mask layout. Oversized or failed allocations
+    return None and let the caller use the non-out FIA + pack path.
+    """
+
+    def __init__(self) -> None:
+        self._workspaces: dict[tuple, torch.Tensor] = {}
+        self._workspace_bytes = 0
+
+    def workspace(self, key: tuple, create) -> torch.Tensor | None:
+        cached = self._workspaces.get(key)
+        if cached is not None:
+            return cached
+        try:
+            workspace = create()
+        except Exception:
+            return None
+        if not isinstance(workspace, torch.Tensor) or workspace.numel() <= 0:
+            return None
+        size = int(workspace.numel()) * int(workspace.element_size())
+        if size > _MAX_DECODE_FIA_OUT_WORKSPACE_BYTES:
+            return None
+        if self._workspace_bytes + size > _MAX_DECODE_FIA_OUT_WORKSPACE_BYTES:
+            return None
+        self._workspaces[key] = workspace
+        self._workspace_bytes += size
+        return workspace
+
+    def drop(self, key: tuple) -> None:
+        workspace = self._workspaces.pop(key, None)
+        if workspace is not None:
+            self._workspace_bytes -= int(workspace.numel()) * int(workspace.element_size())
+
+    def has_workspace(self, key: tuple) -> bool:
+        return key in self._workspaces
+
+    def clear(self) -> int:
+        freed = self._workspace_bytes
+        self._workspaces.clear()
+        self._workspace_bytes = 0
+        return freed
+
+    def stats(self) -> dict:
+        return {
+            "workspaces": len(self._workspaces),
+            "workspace_bytes": self._workspace_bytes,
+        }
+
+
+_DECODE_FIA_OUT_CACHE = _DecodeFiaOutCache()
+
+
+class _PrefillFiaStepState:
+    """Per-step prefill FIA state reused by every layer of one step.
+
+    Stored on attn_metadata and invalidated when the cheap step key changes or
+    when the shared .out cache is cleared. Workspace/LSE tensor references are
+    explicitly dropped on clear/large prefill so a metadata object never pins
+    the ~237 MB SWA+full buffers through MoE.
+    """
+
+    __slots__ = (
+        "key",
+        "entry",
+        "workspace_key",
+        "workspace",
+        "lse",
+        "cache_generation",
+        "sink_prepared",
+        "sink_prepared_ready",
+    )
+
+    def __init__(self, key: tuple, entry: dict) -> None:
+        self.key = key
+        self.entry = entry
+        self.workspace_key = entry.get("workspace_key")
+        self.workspace = None
+        self.lse = None
+        self.cache_generation = -1
+        self.sink_prepared = None
+        self.sink_prepared_ready = False
+
+    def drop_tensors(self) -> None:
+        self.workspace = None
+        self.lse = None
+        self.cache_generation = -1
+
+    def invalidate(self) -> None:
+        self.key = None
+        self.drop_tensors()
+        self.sink_prepared = None
+        self.sink_prepared_ready = False
 
 
 def _extra_ctx_capturing() -> bool:
@@ -246,6 +361,11 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         self._dcp_prefill_fia_out_skip_logged = False
         self._dcp_prefill_fia_out_cache_logged = False
         self._dcp_prefill_fia_out_clear_logged = False
+        self._dcp_decode_direct_out_used_logged = False
+        self._dcp_decode_direct_out_fallback_logged = False
+        self._dcp_decode_direct_out_disabled = set()
+        self._dcp_prefill_fia_v2_disabled = set()
+        self._dcp_prefill_fia_v2_enabled = None
 
     # ------------------------------------------------------------------
     # Standalone-DCP topology checks
@@ -378,9 +498,9 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             return
         setattr(self, attr, True)
         if used:
-            logger.info("IQuest-Q1 DCP decode fast merge enabled (%s).", reason)
+            logger.warning("IQuest-Q1 DCP decode fast merge enabled (%s).", reason)
         else:
-            logger.info(
+            logger.warning(
                 "IQuest-Q1 DCP decode fast merge unavailable (%s); using legacy dcp_a2a_fused.",
                 reason,
             )
@@ -397,6 +517,29 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             self._dcp_fast_merge = helper
         return helper
 
+    def _fast_decode_merge_context(self):
+        """Return (context, reason) for the eager fast decode merge."""
+        if not self._fast_merge_enabled():
+            return None, "VLLM_ASCEND_DCP_FAST_MERGE=0"
+        capturing = _extra_ctx_capturing()
+        if capturing:
+            return None, "graph capturing"
+        if is_torch_compiling():
+            return None, "torch.compile"
+        pcp_group = getattr(self, "pcp_group", None)
+        if pcp_group is None or getattr(pcp_group, "world_size", 1) <= 1:
+            return None, "no PCP group"
+        if getattr(self, "dcp_size", None) is None:
+            return None, "missing DCP topology"
+        try:
+            scatter_size, _, pcp_name = self._cached_merge_groups()
+        except AttributeError:
+            return None, "DCP groups unavailable"
+        if scatter_size != 1 or pcp_name is None:
+            return None, f"unsupported scatter_size={scatter_size}"
+        helper = self._get_fast_decode_merge(scatter_size, pcp_group)
+        return (helper, scatter_size, pcp_group, capturing), ""
+
     def _try_fast_decode_merge(
         self,
         query: torch.Tensor,
@@ -405,35 +548,12 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         out=None,
     ):
         """Try the eager fast merge; return (output, lse, sink_fused) or None."""
-        if not self._fast_merge_enabled():
-            self._note_fast_merge_decision(False, "VLLM_ASCEND_DCP_FAST_MERGE=0")
+        context, reason = self._fast_decode_merge_context()
+        if context is None:
+            self._note_fast_merge_decision(False, reason)
             return None
-        capturing = _extra_ctx_capturing()
-        if capturing:
-            self._note_fast_merge_decision(False, "graph capturing")
-            return None
-        if is_torch_compiling():
-            self._note_fast_merge_decision(False, "torch.compile")
-            return None
-        pcp_group = getattr(self, "pcp_group", None)
-        if pcp_group is None or getattr(pcp_group, "world_size", 1) <= 1:
-            self._note_fast_merge_decision(False, "no PCP group")
-            return None
-        if getattr(self, "dcp_size", None) is None:
-            self._note_fast_merge_decision(False, "missing DCP topology")
-            return None
-        try:
-            scatter_size, _, pcp_name = self._cached_merge_groups()
-        except AttributeError:
-            self._note_fast_merge_decision(False, "DCP groups unavailable")
-            return None
-        if scatter_size != 1 or pcp_name is None:
-            self._note_fast_merge_decision(False, f"unsupported scatter_size={scatter_size}")
-            return None
-
-        helper = self._get_fast_decode_merge(scatter_size, pcp_group)
-        sink_key = getattr(self, "_sink_key", None)
-        sink = (query, sink_key, self.scale, self.num_kv_heads) if sink_key is not None else None
+        helper, scatter_size, pcp_group, capturing = context
+        sink = self._decode_sink_bundle(query)
         merged = helper.merge(
             attn_output,
             softmax_lse,
@@ -452,6 +572,171 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         self._note_fast_merge_decision(True, f"PCP world_size={pcp_group.world_size}")
         return merged
 
+    def _decode_sink_bundle(self, query: torch.Tensor):
+        sink_key = getattr(self, "_sink_key", None)
+        if sink_key is None:
+            return None
+        return (query, sink_key, self.scale, self.num_kv_heads)
+
+    def _note_decode_direct_out_decision(self, used: bool, reason: str) -> None:
+        attr = "_dcp_decode_direct_out_used_logged" if used else "_dcp_decode_direct_out_fallback_logged"
+        if getattr(self, attr, False):
+            return
+        setattr(self, attr, True)
+        if used:
+            logger.warning("IQuest-Q1 decode FIA .out direct write enabled (%s).", reason)
+        else:
+            logger.warning(
+                "IQuest-Q1 decode FIA .out direct write unavailable (%s); falling back to pack + all-gather.",
+                reason,
+            )
+
+    def _decode_direct_out_disabled(self, shape_key: tuple) -> bool:
+        disabled = getattr(self, "_dcp_decode_direct_out_disabled", None)
+        return bool(disabled is not None and shape_key in disabled)
+
+    def _disable_decode_direct_out(self, shape_key: tuple) -> None:
+        disabled = getattr(self, "_dcp_decode_direct_out_disabled", None)
+        if disabled is None:
+            disabled = set()
+            try:
+                self._dcp_decode_direct_out_disabled = disabled
+            except Exception:
+                return
+        disabled.add(shape_key)
+
+    def _decode_direct_shape_key(self, history_query, key, value, attn_metadata, kind) -> tuple:
+        mask = getattr(attn_metadata, "attn_mask", None)
+        return (
+            history_query.device,
+            int(history_query.shape[0]),
+            int(history_query.shape[1]),
+            int(history_query.shape[2]),
+            history_query.dtype,
+            key.dtype,
+            value.dtype,
+            bool(getattr(attn_metadata, "causal", False)),
+            getattr(kind, "value", kind),
+            getattr(self, "sliding_window", None),
+            getattr(self, "num_kv_heads", 0),
+            getattr(self, "head_size", 0),
+            bool(getattr(self, "pcp_enabled", False)),
+            (tuple(mask.shape), mask.dtype) if isinstance(mask, torch.Tensor) else None,
+        )
+
+    def _decode_fia_out_cache_key(self, history_query, key, value, fia_kwargs, stream_id) -> tuple:
+        mask = fia_kwargs.get("atten_mask")
+        mask_sig = (tuple(mask.shape), mask.dtype) if isinstance(mask, torch.Tensor) else None
+        key_cache = getattr(self, "key_cache", None)
+        block_size = key_cache.shape[1] if key_cache is not None and key_cache.ndim >= 2 else None
+        # Token count and KV length are deliberately excluded: the max
+        # workspace is a fixed function of the sparse mode/layout on 950DT.
+        return (
+            history_query.device,
+            stream_id,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_size,
+            history_query.dtype,
+            key.dtype,
+            value.dtype,
+            block_size,
+            fia_kwargs.get("sparse_mode"),
+            fia_kwargs.get("pre_tokens"),
+            fia_kwargs.get("next_tokens"),
+            float(self.scale),
+            mask_sig,
+        )
+
+    def _try_direct_decode_fia_out(
+        self,
+        history_query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata,
+        kind,
+        num_heads: int,
+        helper,
+        sink_bundle,
+    ):
+        """Run FIA ``.out`` into a prepared workspace; return ws or None.
+
+        Never starts a collective: on any failure the caller falls back to the
+        non-out FIA + ``helper.merge`` pack path so every rank still issues
+        exactly one all-gather.
+        """
+        prepare = getattr(helper, "prepare_attention_destination", None)
+        if not callable(prepare):
+            return None
+        if not history_query.is_contiguous():
+            self._note_decode_direct_out_decision(False, "non-contiguous decode query")
+            return None
+        shape_key = self._decode_direct_shape_key(history_query, key, value, attn_metadata, kind)
+        if self._decode_direct_out_disabled(shape_key):
+            return None
+        ws = prepare(
+            int(history_query.shape[0]),
+            int(num_heads),
+            int(history_query.shape[2]),
+            history_query.dtype,
+            torch.float32,
+            history_query.device,
+            capturing=False,
+            compiling=False,
+            sink=sink_bundle,
+            out=None,
+        )
+        if ws is None:
+            self._disable_decode_direct_out(shape_key)
+            self._note_decode_direct_out_decision(
+                False, f"prepare_attention_destination declined shape={tuple(history_query.shape)}"
+            )
+            return None
+        try:
+            fia_kwargs = self._eager_dcp_fia_kwargs(attn_metadata, kind, num_heads)
+        except Exception:
+            self._note_decode_direct_out_decision(False, "FIA kwargs unavailable")
+            return None
+        stream_id = _current_raw_stream(history_query.device)
+        cache_key = self._decode_fia_out_cache_key(history_query, key, value, fia_kwargs, stream_id)
+        workspace = _DECODE_FIA_OUT_CACHE.workspace(
+            cache_key,
+            lambda: torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                history_query, key, value, **fia_kwargs
+            ),
+        )
+        if workspace is None:
+            self._disable_decode_direct_out(shape_key)
+            self._note_decode_direct_out_decision(False, "decode FIA max workspace unavailable")
+            return None
+        try:
+            torch_npu.npu_fused_infer_attention_score.out(
+                history_query,
+                key,
+                value,
+                **fia_kwargs,
+                workspace=workspace,
+                out=[ws.send_out_view, ws.send_lse_view],
+            )
+        except Exception:
+            _DECODE_FIA_OUT_CACHE.drop(cache_key)
+            self._disable_decode_direct_out(shape_key)
+            self._note_decode_direct_out_decision(
+                False, f"FIA .out failed shape={tuple(history_query.shape)}"
+            )
+            return None
+        self._note_decode_direct_out_decision(
+            True, f"FIA .out direct write shape={tuple(history_query.shape)}"
+        )
+        return ws
+
+    def _get_fast_sink_launcher(self) -> FastSinkApply:
+        launcher = getattr(self, "_dcp_fast_sink", None)
+        if launcher is None:
+            launcher = FastSinkApply()
+            self._dcp_fast_sink = launcher
+        return launcher
+
     def _try_fast_sink(
         self,
         query: torch.Tensor,
@@ -462,10 +747,7 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         sink_key = getattr(self, "_sink_key", None)
         if sink_key is None:
             return False
-        launcher = getattr(self, "_dcp_fast_sink", None)
-        if launcher is None:
-            launcher = FastSinkApply()
-            self._dcp_fast_sink = launcher
+        launcher = self._get_fast_sink_launcher()
         return launcher.apply(
             query,
             attn_output,
@@ -549,10 +831,65 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         attn_output: torch.Tensor,
         lse: torch.Tensor,
         attn_metadata=None,
+        state=None,
     ) -> None:
         num_tokens = attn_output.shape[0]
         if not self._fast_merge_enabled():
             self._apply_sink_key(query, attn_output, lse, num_tokens)
+            return
+        sink_key = getattr(self, "_sink_key", None)
+        if state is None and attn_metadata is not None:
+            candidate = getattr(attn_metadata, "_dcp_prefill_step_state", None)
+            if isinstance(candidate, _PrefillFiaStepState) and candidate.key is not None:
+                state = candidate
+        if isinstance(state, _PrefillFiaStepState) and sink_key is not None:
+            # Prepared layout path: eligibility/static layout were validated
+            # once for this step; each layer only rebuilds views/alignments.
+            launcher = self._get_fast_sink_launcher()
+            if not state.sink_prepared_ready:
+                prepared = None
+                prepare = getattr(launcher, "prepare", None)
+                if callable(prepare):
+                    try:
+                        prepared = prepare(
+                            query,
+                            attn_output,
+                            lse,
+                            sink_key,
+                            self.scale,
+                            num_tokens,
+                            self.num_heads,
+                            self.num_kv_heads,
+                            self.head_size,
+                        )
+                    except Exception:
+                        prepared = None
+                state.sink_prepared = prepared
+                state.sink_prepared_ready = True
+            prepared = state.sink_prepared
+            if prepared is None:
+                self._apply_sink_key(query, attn_output, lse, num_tokens)
+                return
+            apply_prepared = getattr(launcher, "apply_prepared", None)
+            if callable(apply_prepared):
+                try:
+                    if apply_prepared(
+                        query,
+                        attn_output,
+                        lse,
+                        sink_key,
+                        self.scale,
+                        num_tokens,
+                        self.num_heads,
+                        self.num_kv_heads,
+                        self.head_size,
+                        prepared,
+                    ):
+                        return
+                except Exception:
+                    pass
+            if not self._try_fast_sink(query, attn_output, lse, num_tokens):
+                self._apply_sink_key(query, attn_output, lse, num_tokens)
             return
         if attn_metadata is not None:
             eligible = self._prefill_fast_sink_eligible(query, attn_output, lse, num_tokens, attn_metadata)
@@ -828,14 +1165,14 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         if getattr(self, "_dcp_prefill_fia_out_skip_logged", False):
             return
         self._dcp_prefill_fia_out_skip_logged = True
-        logger.info("IQuest-Q1 prefill FIA .out skipped (%s); using plain FIA.", reason)
+        logger.warning("IQuest-Q1 prefill FIA .out skipped (%s); using plain FIA.", reason)
 
     def _note_prefill_fia_out_cached(self) -> None:
         if getattr(self, "_dcp_prefill_fia_out_cache_logged", False):
             return
         self._dcp_prefill_fia_out_cache_logged = True
         stats = _PREFILL_FIA_OUT_CACHE.stats()
-        logger.info(
+        logger.warning(
             "IQuest-Q1 prefill FIA .out cache active: workspaces=%d workspace_bytes=%d "
             "lse=%d lse_bytes=%d total_bytes=%d.",
             stats["workspaces"],
@@ -849,7 +1186,11 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         freed = _PREFILL_FIA_OUT_CACHE.clear()
         if freed > 0 and not getattr(self, "_dcp_prefill_fia_out_clear_logged", False):
             self._dcp_prefill_fia_out_clear_logged = True
-            logger.info("IQuest-Q1 cleared prefill FIA .out cache (%s, freed %d bytes).", reason, freed)
+            logger.warning("IQuest-Q1 cleared prefill FIA .out cache (%s, freed %d bytes).", reason, freed)
+
+    def _invalidate_prefill_step_state(self, state) -> None:
+        if isinstance(state, _PrefillFiaStepState):
+            state.invalidate()
 
     def _maybe_clear_prefill_fia_out_cache(self, attn_metadata) -> None:
         local_tokens = int(getattr(attn_metadata, "num_actual_tokens", 0)) - int(
@@ -857,6 +1198,181 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         )
         if local_tokens > _MAX_PREFILL_FIA_OUT_TOKENS:
             self._clear_prefill_fia_out_cache("large prefill step")
+            self._invalidate_prefill_step_state(getattr(attn_metadata, "_dcp_prefill_step_state", None))
+
+    @staticmethod
+    def _cheap_lengths_digest(lengths):
+        """Cheap hashable digest for the step key (full digest stays fallback)."""
+        if lengths is None:
+            return None
+        if isinstance(lengths, (list, tuple)):
+            if len(lengths) <= 64:
+                return tuple(lengths)
+            return (len(lengths), lengths[0], lengths[-1])
+        if isinstance(lengths, torch.Tensor):
+            # Avoid .tolist()/host sync in the per-layer step key; tensor
+            # identity/shape changes cover the DCP metadata paths.
+            return ("tensor", id(lengths), tuple(lengths.shape), lengths.dtype)
+        try:
+            return tuple(lengths)
+        except Exception:
+            return repr(lengths)
+
+    def _prefill_step_key(
+        self,
+        attn_metadata: AscendAttentionDCPMetadata,
+        local_query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        query_lens,
+        kv_lens,
+        indices,
+        causal: bool,
+    ) -> tuple:
+        mask = getattr(attn_metadata, "attn_mask", None)
+        prefill = getattr(attn_metadata, "prefill", None)
+        return (
+            id(prefill),
+            id(mask),
+            id(indices) if indices is not None else None,
+            tuple(local_query.shape),
+            local_query.dtype,
+            local_query.device,
+            tuple(key.shape),
+            key.dtype,
+            key.device,
+            tuple(value.shape),
+            value.dtype,
+            value.device,
+            int(getattr(attn_metadata, "num_decode_tokens", 0)),
+            int(getattr(attn_metadata, "num_actual_tokens", 0)),
+            _current_raw_stream(local_query.device),
+            _extra_ctx_capturing(),
+            is_torch_compiling(),
+            bool(getattr(self, "pcp_enabled", False)),
+            getattr(self, "sliding_window", None),
+            bool(causal),
+            getattr(self, "num_heads", None),
+            getattr(self, "num_kv_heads", None),
+            getattr(self, "head_size", None),
+            float(getattr(self, "scale", 0.0)),
+            self._fast_merge_enabled(),
+            self._prefill_fia_out_enabled(),
+            self._prefill_fia_v2_config_enabled(),
+            self._cheap_lengths_digest(query_lens),
+            self._cheap_lengths_digest(kv_lens),
+        )
+
+    def _prefill_step_state_lookup(
+        self,
+        attn_metadata: AscendAttentionDCPMetadata,
+        local_query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        query_lens,
+        kv_lens,
+        indices,
+        causal: bool,
+    ) -> _PrefillFiaStepState:
+        step_key = self._prefill_step_key(
+            attn_metadata,
+            local_query,
+            key,
+            value,
+            query_lens,
+            kv_lens,
+            indices,
+            causal,
+        )
+        state = getattr(attn_metadata, "_dcp_prefill_step_state", None) if attn_metadata is not None else None
+        if isinstance(state, _PrefillFiaStepState) and state.key == step_key:
+            return state
+        entry = self._prefill_fia_cache_lookup(
+            attn_metadata,
+            local_query,
+            key,
+            value,
+            query_lens,
+            kv_lens,
+            indices,
+            causal,
+        )
+        state = _PrefillFiaStepState(step_key, entry)
+        if attn_metadata is not None:
+            try:
+                attn_metadata._dcp_prefill_step_state = state
+            except Exception:
+                pass
+        return state
+
+    def _prefill_fia_v2_config_enabled(self) -> bool:
+        cached = getattr(self, "_dcp_prefill_fia_v2_enabled", None)
+        if cached is None:
+            cached = bool(_PREFILL_FIA_V2_ENABLED and is_950())
+            try:
+                self._dcp_prefill_fia_v2_enabled = cached
+            except Exception:
+                pass
+        return cached
+
+    def _prefill_fia_v2_available(self) -> bool:
+        if not self._prefill_fia_v2_config_enabled():
+            return False
+        op = getattr(torch_npu, "npu_fused_infer_attention_score_v2", None)
+        ws_op = getattr(torch_npu, "_npu_fused_infer_attention_score_v2_get_max_workspace", None)
+        return callable(getattr(op, "out", None)) and callable(ws_op)
+
+    @staticmethod
+    def _compose_prefill_fia_v2_kwargs(fia_kwargs: dict) -> dict | None:
+        try:
+            sparse_mode = fia_kwargs.get("sparse_mode")
+            pre_tokens = fia_kwargs.get("pre_tokens")
+            if pre_tokens is None:
+                pre_tokens = _PREFILL_FIA_V2_PRE_TOKENS_FULL
+            return {
+                "num_query_heads": fia_kwargs["num_heads"],
+                "num_key_value_heads": fia_kwargs["num_key_value_heads"],
+                "input_layout": fia_kwargs["input_layout"],
+                "pre_tokens": pre_tokens,
+                "next_tokens": fia_kwargs.get("next_tokens", 0),
+                "atten_mask": fia_kwargs.get("atten_mask"),
+                "sparse_mode": sparse_mode if sparse_mode is not None else 3,
+                "softmax_scale": fia_kwargs["scale"],
+                "block_table": None,
+                "block_size": _PREFILL_FIA_V2_BLOCK_SIZE,
+                "actual_seq_qlen": fia_kwargs["actual_seq_lengths"],
+                "actual_seq_kvlen": fia_kwargs["actual_seq_lengths_kv"],
+                "return_softmax_lse": True,
+            }
+        except Exception:
+            return None
+
+    def _prefill_fia_v2_shape_key(self, local_query, key, value, fia_kwargs) -> tuple:
+        mask = fia_kwargs.get("atten_mask")
+        return (
+            tuple(local_query.shape),
+            local_query.dtype,
+            key.dtype,
+            value.dtype,
+            (tuple(mask.shape), mask.dtype) if isinstance(mask, torch.Tensor) else None,
+            fia_kwargs.get("sparse_mode"),
+            fia_kwargs.get("pre_tokens"),
+            fia_kwargs.get("next_tokens"),
+        )
+
+    def _prefill_fia_v2_disabled_for(self, shape_key: tuple) -> bool:
+        disabled = getattr(self, "_dcp_prefill_fia_v2_disabled", None)
+        return bool(disabled is not None and shape_key in disabled)
+
+    def _disable_prefill_fia_v2(self, shape_key: tuple) -> None:
+        disabled = getattr(self, "_dcp_prefill_fia_v2_disabled", None)
+        if disabled is None:
+            disabled = set()
+            try:
+                self._dcp_prefill_fia_v2_disabled = disabled
+            except Exception:
+                return
+        disabled.add(shape_key)
 
     def _prefill_fia_signature(
         self,
@@ -966,14 +1482,28 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         if getattr(self, "pcp_enabled", False) and indices is not None:
             use_fast_gather = self._prefill_kv_gather_eligible(key, value, indices)
         tokens_exceeded = int(local_query.shape[0]) > _MAX_PREFILL_FIA_OUT_TOKENS
+        static_out_ok = False if tokens_exceeded else self._prefill_fia_out_static_ok(local_query)
+        fia_v2_kwargs = None
+        if (
+            static_out_ok
+            and bool(causal)
+            and self._prefill_fia_v2_available()
+            and not self._prefill_fia_v2_disabled_for(
+                self._prefill_fia_v2_shape_key(local_query, key, value, fia_kwargs)
+            )
+        ):
+            candidate = self._compose_prefill_fia_v2_kwargs(fia_kwargs)
+            if candidate is not None:
+                fia_v2_kwargs = candidate
         return {
             "fia_kwargs": fia_kwargs,
             "workspace_key": workspace_key,
             "expected_key_shape": expected_key_shape,
             "use_fast_gather": use_fast_gather,
-            "static_out_ok": False if tokens_exceeded else self._prefill_fia_out_static_ok(local_query),
+            "static_out_ok": static_out_ok,
             "tokens_exceeded": tokens_exceeded,
             "window": window,
+            "fia_v2_kwargs": fia_v2_kwargs,
         }
 
     def _prefill_fia_cache_lookup(
@@ -1025,7 +1555,9 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             cache[signature] = entry
         return entry
 
-    def _prefill_fia_out_dest(self, out, local_query: torch.Tensor, entry: dict | None = None):
+    def _prefill_fia_out_dest(
+        self, out, local_query: torch.Tensor, entry: dict | None = None, state=None
+    ):
         if out is None:
             return None
         if entry is not None and entry.get("tokens_exceeded"):
@@ -1033,6 +1565,7 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
                 f"local_query_tokens={int(local_query.shape[0])} > {_MAX_PREFILL_FIA_OUT_TOKENS}"
             )
             self._clear_prefill_fia_out_cache("large prefill")
+            self._invalidate_prefill_step_state(state)
             return None
         if entry is not None:
             if not entry.get("static_out_ok", False):
@@ -1055,17 +1588,24 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         fia_kwargs: dict,
         dest: torch.Tensor,
         workspace_key: tuple | None = None,
+        state=None,
+        fia_v2_kwargs: dict | None = None,
     ):
         if int(local_query.shape[0]) > _MAX_PREFILL_FIA_OUT_TOKENS:
             self._note_prefill_fia_out_skip(
                 f"local_query_tokens={int(local_query.shape[0])} > {_MAX_PREFILL_FIA_OUT_TOKENS}"
             )
             self._clear_prefill_fia_out_cache("large prefill")
+            self._invalidate_prefill_step_state(state)
             return None
+        state_entry = getattr(state, "entry", None) if isinstance(state, _PrefillFiaStepState) else None
+        state_static_ok = isinstance(state_entry, dict) and bool(state_entry.get("static_out_ok", False))
         if (
-            not self._prefill_fia_out_static_ok(local_query)
+            (not state_static_ok and not self._prefill_fia_out_static_ok(local_query))
             or not isinstance(dest, torch.Tensor)
             or dest.dtype != torch.bfloat16
+            or dest.device != local_query.device
+            or dest.shape != local_query.shape
             or not dest.is_contiguous()
             or key.dtype != torch.bfloat16
             or value.dtype != torch.bfloat16
@@ -1073,47 +1613,101 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             or not value.is_contiguous()
         ):
             self._clear_prefill_fia_out_cache("ineligible prefill FIA .out inputs")
+            self._invalidate_prefill_step_state(state)
             return None
         device = local_query.device
-        stream_id = _current_raw_stream(device)
-        if workspace_key is None:
-            workspace_key = self._prefill_fia_workspace_key(local_query, key, value, fia_kwargs, stream_id)
+        # Fast reuse path: the step state already holds the cached workspace
+        # and LSE for the same (stream, shape, lengths); skip the per-layer
+        # stream query and cache lookups.
         cache = _PREFILL_FIA_OUT_CACHE
-        if not cache.has_workspace(workspace_key):
-            # Only probe free HBM on a workspace cache miss; a hot buffer is
-            # already accounted for in the allocator's heuristics.
-            free_bytes = _npu_free_memory_bytes(device)
-            if free_bytes is not None and free_bytes < _PREFILL_FIA_OUT_MIN_FREE_BYTES:
-                self._note_prefill_fia_out_skip(
-                    f"free HBM {free_bytes} < {_PREFILL_FIA_OUT_MIN_FREE_BYTES}"
+        state_ws = None
+        state_lse = None
+        state_key = None
+        expected_key = None
+        if workspace_key is not None:
+            expected_key = (*workspace_key, "fia_v2") if fia_v2_kwargs is not None else workspace_key
+        if isinstance(state, _PrefillFiaStepState):
+            if state.cache_generation != cache.generation:
+                state.drop_tensors()
+                state.cache_generation = cache.generation
+            if (
+                state.workspace is not None
+                and state.lse is not None
+                and expected_key is not None
+                and state.workspace_key == expected_key
+            ):
+                state_ws = state.workspace
+                state_lse = state.lse
+                state_key = state.workspace_key
+        if state_ws is not None and state_lse is not None:
+            workspace = state_ws
+            lse = state_lse
+            effective_key = state_key
+        else:
+            stream_id = _current_raw_stream(device)
+            if workspace_key is None:
+                workspace_key = self._prefill_fia_workspace_key(local_query, key, value, fia_kwargs, stream_id)
+            effective_key = (*workspace_key, "fia_v2") if fia_v2_kwargs is not None else workspace_key
+            if not cache.has_workspace(effective_key):
+                # Only probe free HBM on a workspace cache miss; a hot buffer
+                # is already accounted for in the allocator's heuristics.
+                free_bytes = _npu_free_memory_bytes(device)
+                if free_bytes is not None and free_bytes < _PREFILL_FIA_OUT_MIN_FREE_BYTES:
+                    self._note_prefill_fia_out_skip(
+                        f"free HBM {free_bytes} < {_PREFILL_FIA_OUT_MIN_FREE_BYTES}"
+                    )
+                    self._clear_prefill_fia_out_cache("low free HBM")
+                    self._invalidate_prefill_step_state(state)
+                    return None
+            if fia_v2_kwargs is not None:
+                create_workspace = lambda: torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(
+                    local_query, key, value, **fia_v2_kwargs
                 )
-                self._clear_prefill_fia_out_cache("low free HBM")
+            else:
+                create_workspace = lambda: torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                    local_query, key, value, **fia_kwargs
+                )
+            workspace = cache.workspace(effective_key, create_workspace)
+            if workspace is None:
+                self._clear_prefill_fia_out_cache("workspace over budget")
+                self._invalidate_prefill_step_state(state)
                 return None
-        workspace = cache.workspace(
-            workspace_key,
-            lambda: torch_npu._npu_fused_infer_attention_score_get_max_workspace(local_query, key, value, **fia_kwargs),
-        )
-        if workspace is None:
-            self._clear_prefill_fia_out_cache("workspace over budget")
-            return None
-        lse_shape = (int(local_query.shape[0]), self.num_heads, 1)
-        lse = cache.lse_buffer((device, stream_id, lse_shape), lse_shape, device)
-        if lse is None:
-            self._clear_prefill_fia_out_cache("LSE over budget")
-            return None
+            lse_shape = (int(local_query.shape[0]), self.num_heads, 1)
+            lse = cache.lse_buffer((device, stream_id, lse_shape), lse_shape, device)
+            if lse is None:
+                self._clear_prefill_fia_out_cache("LSE over budget")
+                self._invalidate_prefill_step_state(state)
+                return None
+            if isinstance(state, _PrefillFiaStepState):
+                state.workspace_key = effective_key
+                state.workspace = workspace
+                state.lse = lse
+                state.cache_generation = cache.generation
         try:
-            torch_npu.npu_fused_infer_attention_score.out(
-                local_query,
-                key,
-                value,
-                **fia_kwargs,
-                workspace=workspace,
-                out=[dest, lse],
-            )
+            if fia_v2_kwargs is not None:
+                torch_npu.npu_fused_infer_attention_score_v2.out(
+                    local_query,
+                    key,
+                    value,
+                    **fia_v2_kwargs,
+                    workspace=workspace,
+                    out=[dest, lse],
+                )
+            else:
+                torch_npu.npu_fused_infer_attention_score.out(
+                    local_query,
+                    key,
+                    value,
+                    **fia_kwargs,
+                    workspace=workspace,
+                    out=[dest, lse],
+                )
         except Exception:
             # A stale/too-small max workspace or unsupported .out signature:
-            # drop it and let the caller fall back to the plain FIA call.
-            _PREFILL_FIA_OUT_CACHE.drop_workspace(workspace_key)
+            # drop it and let the caller fall back to the plain/v1 FIA call.
+            if effective_key is not None:
+                _PREFILL_FIA_OUT_CACHE.drop_workspace(effective_key)
+            self._invalidate_prefill_step_state(state)
             return None
         self._note_prefill_fia_out_cached()
         return dest, lse
@@ -1126,10 +1720,10 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         attn_metadata: AscendAttentionDCPMetadata,
         out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # FIA v2 dense TND was microbenched against v1 on c1/c4/32K shapes:
-        # output and LSE are bitwise equal, but the gain is <= ~1 us/layer
-        # (below the 10 us/layer bar), so prefill stays on FIA v1 with the
-        # small-step .out path.
+        # Small causal prefills use the FIA v2 dense .out path (bitwise
+        # parity with v1 dense verified on 44.14 for c1/c4/2K SWA and full
+        # multi-segment shapes); v1 .out and plain v1 remain automatic
+        # fallbacks for large/uncached shapes or any v2 failure.
         prefill = attn_metadata.prefill
         assert prefill is not None and prefill.actual_seq_lengths_q is not None
         query_lens = prefill.actual_seq_lengths_q
@@ -1143,7 +1737,7 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         else:
             kv_lens = query_lens
         if self._fast_merge_enabled():
-            entry = self._prefill_fia_cache_lookup(
+            state = self._prefill_step_state_lookup(
                 attn_metadata,
                 local_query,
                 key,
@@ -1153,6 +1747,7 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
                 indices,
                 causal,
             )
+            entry = state.entry
             if self.pcp_enabled:
                 key, value = self._gather_prefill_kv(key, value, indices, entry["use_fast_gather"])
             else:
@@ -1160,10 +1755,50 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
                 value = value[attn_metadata.num_decode_tokens : attn_metadata.num_actual_tokens].contiguous()
             record_attention_compute_start()
             fia_kwargs = entry["fia_kwargs"]
-            dest = self._prefill_fia_out_dest(out, local_query, entry=entry)
+            dest = self._prefill_fia_out_dest(out, local_query, entry=entry, state=state)
             if dest is not None:
                 expected_key_shape = entry["expected_key_shape"]
                 actual_shape_ok = tuple(key.shape) == expected_key_shape and tuple(value.shape) == expected_key_shape
+                ws_key = entry["workspace_key"] if actual_shape_ok else None
+                fia_v2_kwargs = entry.get("fia_v2_kwargs")
+                if fia_v2_kwargs is not None and actual_shape_ok:
+                    result = self._run_prefill_fia_out(
+                        local_query,
+                        key,
+                        value,
+                        fia_kwargs,
+                        dest,
+                        workspace_key=ws_key,
+                        state=state,
+                        fia_v2_kwargs=fia_v2_kwargs,
+                    )
+                    if result is not None:
+                        return result
+                    # v2 failed before any external side effect: disable it for
+                    # this step/shape and retry with the proven v1 .out path.
+                    self._disable_prefill_fia_v2(
+                        self._prefill_fia_v2_shape_key(local_query, key, value, fia_kwargs)
+                    )
+                    entry["fia_v2_kwargs"] = None
+                    self._invalidate_prefill_step_state(state)
+                    state = _PrefillFiaStepState(
+                        self._prefill_step_key(
+                            attn_metadata,
+                            local_query,
+                            key,
+                            value,
+                            query_lens,
+                            kv_lens,
+                            indices,
+                            causal,
+                        ),
+                        entry,
+                    )
+                    if attn_metadata is not None:
+                        try:
+                            attn_metadata._dcp_prefill_step_state = state
+                        except Exception:
+                            pass
                 result = self._run_prefill_fia_out(
                     local_query,
                     key,
@@ -1171,6 +1806,7 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
                     fia_kwargs,
                     dest,
                     workspace_key=entry["workspace_key"] if actual_shape_ok else None,
+                    state=state,
                 )
                 if result is not None:
                     return result
@@ -1231,6 +1867,30 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
                 "constant FIA pre_tokens. Disable MTP or use a full-attention layer set."
             )
         kind = CPKVScope.HISTORY if use_split else CPKVScope.FULL
+        if not use_split:
+            context, _ = self._fast_decode_merge_context()
+            if context is not None:
+                helper, _scatter_size, pcp_group, _capturing = context
+                sink_bundle = self._decode_sink_bundle(query)
+                ws = self._try_direct_decode_fia_out(
+                    history_query,
+                    key,
+                    value,
+                    attn_metadata,
+                    kind,
+                    num_heads,
+                    helper,
+                    sink_bundle,
+                )
+                if ws is not None:
+                    self._note_fast_merge_decision(True, f"PCP world_size={pcp_group.world_size}")
+                    merged, merged_lse, sink_fused = helper.merge_prepacked(
+                        ws, query=query, sink=sink_bundle, out=out
+                    )
+                    if not sink_fused:
+                        if not self._try_fast_sink(query, merged, merged_lse, merged.shape[0]):
+                            self._apply_sink_key(query, merged, merged_lse, merged.shape[0])
+                    return merged
         history_output, history_lse = self._run_dcp_attention(
             history_query,
             key,
@@ -1282,7 +1942,7 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             if getattr(self, "_dcp_overlap_used_logged", False):
                 return
             self._dcp_overlap_used_logged = True
-            logger.info(
+            logger.warning(
                 "IQuest-Q1 DCP mixed decode+prefill overlap active (%s): decode merge all-gather "
                 "on main stream, prefill on side stream.",
                 reason,
@@ -1291,7 +1951,7 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             if getattr(self, "_dcp_overlap_rejected_logged", False):
                 return
             self._dcp_overlap_rejected_logged = True
-            logger.info(
+            logger.warning(
                 "IQuest-Q1 DCP mixed decode+prefill overlap unavailable (%s); using serial "
                 "decode-then-prefill.",
                 reason,
@@ -1470,13 +2130,30 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             key,
             value,
             getattr(attn_metadata, "attn_mask", None),
-            getattr(decode, "block_tables", None),
             getattr(prefill, "pcp_current_kv_indices", None),
         ):
             if tensor is not None:
                 self._record_stream(tensor, side_stream)
 
-        # Decode DCP chain (FIA -> pack -> async merge all-gather) on the MAIN
+        # Direct prefill output is only safe when the decode and prefill slices
+        # of the caller output are disjoint (decode_query_end <= num_decode_tokens).
+        prefill_out = None
+        if (
+            isinstance(output, torch.Tensor)
+            and output.ndim == 3
+            and output.dtype == torch.bfloat16
+            and output.is_contiguous()
+            and decode_query_end <= num_decode_tokens
+        ):
+            local_tokens = attn_metadata.num_actual_tokens - num_decode_tokens
+            if local_tokens > 0 and num_decode_tokens + local_tokens <= output.shape[0]:
+                candidate = output[num_decode_tokens : num_decode_tokens + local_tokens]
+                if candidate.dtype == torch.bfloat16 and candidate.is_contiguous():
+                    prefill_out = candidate
+        if prefill_out is not None:
+            self._record_stream(output, side_stream)
+
+        # Decode DCP chain (FIA -> pack/async merge all-gather) on the MAIN
         # stream first, so the PCP merge all-gather is enqueued right after the
         # base PCP HCCL gathers; finish_workspace is deferred until the side
         # prefill has been queued so the collective overlaps prefill.
@@ -1485,26 +2162,46 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         assert self.key_cache is not None and self.value_cache is not None
         k_cache = self.key_cache.view(self.key_cache.shape[0], self.key_cache.shape[1], -1)
         v_cache = self.value_cache.view(self.value_cache.shape[0], self.value_cache.shape[1], -1)
-        history_output, history_lse = self._run_dcp_attention(
-            history_query,
-            k_cache,
-            v_cache,
-            attn_metadata,
-            CPKVScope.FULL,
-            num_heads,
-        )
         helper = self._get_fast_decode_merge(1, self.pcp_group)
-        ws = helper.prepare(history_output, history_lse, sink_bundle)
-        if ws is not None:
-            helper.launch_all_gather_workspace(ws)
+        ws = None
+        history_output = None
+        history_lse = None
+        prepare_dest = getattr(helper, "prepare_attention_destination", None)
+        if callable(prepare_dest):
+            ws = self._try_direct_decode_fia_out(
+                history_query,
+                k_cache,
+                v_cache,
+                attn_metadata,
+                CPKVScope.FULL,
+                num_heads,
+                helper,
+                sink_bundle,
+            )
+            if ws is not None:
+                self._note_fast_merge_decision(True, f"PCP world_size={self.pcp_group.world_size}")
+                helper.launch_all_gather_workspace(ws)
+        if ws is None:
+            history_output, history_lse = self._run_dcp_attention(
+                history_query,
+                k_cache,
+                v_cache,
+                attn_metadata,
+                CPKVScope.FULL,
+                num_heads,
+            )
+            ws = helper.prepare(history_output, history_lse, sink_bundle)
+            if ws is not None:
+                helper.launch_all_gather_workspace(ws)
 
-        # Prefill current-KV + sink on the side stream with side-local output
-        # (no caller output write on the side stream to avoid a cross-layer
-        # race), overlapping the in-flight merge all-gather.
+        # Prefill current-KV + sink on the side stream, overlapping the
+        # in-flight merge all-gather. Write directly into the disjoint caller
+        # output slice when safe; otherwise keep a side-local tensor and copy
+        # on main after the side event.
         with torch_npu.npu.stream(side_stream):
             side_stream.wait_event(ready_main)
             current_output, current_lse = self._forward_prefill_current_kv(
-                query, key, value, attn_metadata, out=None
+                query, key, value, attn_metadata, out=prefill_out
             )
             local_query = query[num_decode_tokens : attn_metadata.num_actual_tokens]
             self._apply_prefill_sink(local_query, current_output, current_lse, attn_metadata)
@@ -1525,10 +2222,13 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
 
         # The side-created prefill tensors are consumed on main after the event.
         main_stream.wait_event(side_done)
-        self._record_stream(current_output, main_stream)
+        written_direct = prefill_out is not None and current_output is prefill_out
+        if not written_direct:
+            self._record_stream(current_output, main_stream)
         self._record_stream(current_lse, main_stream)
         # Same overwrite order as the serial decode-then-prefill branch.
-        output[num_decode_tokens : num_decode_tokens + current_output.shape[0]] = current_output
+        if not written_direct:
+            output[num_decode_tokens : num_decode_tokens + current_output.shape[0]] = current_output
         return output
 
     def forward_impl(

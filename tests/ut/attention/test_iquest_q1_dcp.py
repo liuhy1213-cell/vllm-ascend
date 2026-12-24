@@ -1926,3 +1926,754 @@ def test_apply_prefill_sink_uses_cached_eligibility(monkeypatch):
     assert len(eligible_calls) == 1
     assert len(fast_calls) == 2
     impl._apply_sink_key.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Round-3: decode FIA .out direct write, mixed overlap direct output,
+# prefill step state, prepared sink and FIA v2
+# ---------------------------------------------------------------------------
+
+
+class _DirectDecodeHelper:
+    def __init__(self, num_tokens=1, num_heads=12, head_dim=128):
+        self.ws = SimpleNamespace(
+            send_out_view=torch.empty(num_tokens, num_heads, head_dim, dtype=torch.bfloat16),
+            send_lse_view=torch.empty(num_tokens, num_heads, 1, dtype=torch.float32),
+        )
+        self.prepare_dest_calls = []
+        self.merge_prepacked_calls = []
+        self.prepare_calls = []
+        self.merge_calls = []
+        self.launch_calls = []
+        self.finish_calls = []
+        self.merged = torch.randn(num_tokens, num_heads, head_dim, dtype=torch.bfloat16)
+        self.merged_lse = torch.randn(num_tokens, num_heads, 1, dtype=torch.float32)
+
+    def prepare_attention_destination(self, *args, **kwargs):
+        self.prepare_dest_calls.append((args, kwargs))
+        return self.ws
+
+    def merge_prepacked(self, ws, query=None, sink=None, out=None):
+        self.merge_prepacked_calls.append((ws, query, sink, out))
+        if out is not None:
+            out.copy_(self.merged)
+            return out, self.merged_lse, True
+        return self.merged, self.merged_lse, True
+
+    def prepare(self, *args, **kwargs):
+        self.prepare_calls.append((args, kwargs))
+        raise AssertionError("direct path must not fall back to pack while it succeeds")
+
+    def merge(self, *args, **kwargs):
+        self.merge_calls.append((args, kwargs))
+        raise AssertionError("direct path must not call pack merge")
+
+    def launch_all_gather_workspace(self, ws):
+        self.launch_calls.append(ws)
+        return "work"
+
+    def finish_workspace(self, ws, sink=None, out=None):
+        self.finish_calls.append((ws, sink, out))
+        return self.merged, self.merged_lse, True
+
+
+def _direct_decode_setup(monkeypatch, *, helper=None, out_raises=False):
+    _patch_overlap_env(monkeypatch)
+    impl = _overlap_impl()
+    impl.dcp_rank = 0
+    impl._sink_key = torch.randn(2, 128, dtype=torch.float32)
+    impl._dcp_fast_merge_enabled = True
+    impl._dcp_merge_groups_result = (1, "tp", "pcp")
+    impl._dcp_all_gather_fragments = lambda q, dim: (q,)
+    helper = helper or _DirectDecodeHelper()
+    impl._dcp_fast_merge = helper
+    monkeypatch.setattr(dcp_attention, "use_history_current_split_decode", lambda *a, **k: False)
+    cache = dcp_attention._DecodeFiaOutCache()
+    monkeypatch.setattr(dcp_attention, "_DECODE_FIA_OUT_CACHE", cache)
+    create_calls = []
+    out_calls = []
+    expected_out = torch.randn(1, 12, 128, dtype=torch.bfloat16)
+    expected_lse = torch.randn(1, 12, 1, dtype=torch.float32)
+
+    def max_ws(q, k, v, **kwargs):
+        create_calls.append((q, k, v, kwargs))
+        return torch.empty(64, dtype=torch.uint8)
+
+    def fia_out(q, k, v, **kwargs):
+        out_calls.append((q, k, v, kwargs))
+        if out_raises:
+            raise RuntimeError("FIA .out rejected")
+        kwargs["out"][0].copy_(expected_out)
+        kwargs["out"][1].copy_(expected_lse)
+        return tuple(kwargs["out"])
+
+    monkeypatch.setattr(
+        dcp_attention,
+        "torch_npu",
+        SimpleNamespace(
+            npu_fused_infer_attention_score=SimpleNamespace(out=fia_out),
+            _npu_fused_infer_attention_score_get_max_workspace=max_ws,
+        ),
+    )
+    query = torch.randn(1, 12, 128, dtype=torch.bfloat16)
+    metadata = _fia_metadata()
+    return impl, helper, query, metadata, cache, create_calls, out_calls, expected_out, expected_lse
+
+
+def test_forward_decode_dcp_direct_out_writes_workspace_without_pack(monkeypatch, caplog):
+    (
+        impl,
+        helper,
+        query,
+        metadata,
+        cache,
+        create_calls,
+        out_calls,
+        expected_out,
+        expected_lse,
+    ) = _direct_decode_setup(monkeypatch)
+    out = torch.empty_like(query)
+    impl._run_dcp_attention = Mock(side_effect=AssertionError("direct FIA must skip _run_dcp_attention"))
+    impl._try_fast_decode_merge = Mock(side_effect=AssertionError("direct merge must skip pack merge"))
+    impl._try_fast_sink = Mock(side_effect=AssertionError("fused sink must skip separate sink"))
+
+    helper.merged.copy_(expected_out)
+    helper.merged_lse.copy_(expected_lse)
+    with caplog.at_level("WARNING", logger=dcp_attention.logger.name):
+        result = impl._forward_decode_dcp(query, metadata, out=out)
+    assert result is out
+    assert torch.equal(out, expected_out)
+    assert len(helper.prepare_dest_calls) == 1
+    args, kwargs = helper.prepare_dest_calls[0]
+    assert args[:5] == (1, 12, 128, torch.bfloat16, torch.float32)
+    assert args[5] == query.device
+    assert kwargs["capturing"] is False and kwargs["compiling"] is False
+    sink_bundle = kwargs["sink"]
+    assert sink_bundle[0] is query and sink_bundle[1] is impl._sink_key
+    assert len(out_calls) == 1
+    call_q, call_k, call_v, fia_kwargs = out_calls[0]
+    assert call_q is query
+    assert fia_kwargs["out"] == [helper.ws.send_out_view, helper.ws.send_lse_view]
+    assert fia_kwargs["workspace"].numel() == 64
+    assert fia_kwargs["softmax_lse_flag"] is True
+    assert fia_kwargs["block_size"] == 128
+    assert len(create_calls) == 1
+    assert cache.stats()["workspaces"] == 1
+    assert len(helper.merge_prepacked_calls) == 1
+    ws, mq, msink, mout = helper.merge_prepacked_calls[0]
+    assert ws is helper.ws and mq is query and msink is sink_bundle and mout is out
+    assert helper.prepare_calls == [] and helper.merge_calls == []
+    # Direct-out workspace key excludes token/KV lengths and names the mode.
+    cache_key = next(iter(cache._workspaces))
+    assert 1 not in cache_key and 5 not in cache_key
+    assert cache_key[-1] is None  # full attention: no mask
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("decode fast merge enabled" in message for message in messages)
+    assert any("decode FIA .out direct write enabled" in message for message in messages)
+
+    # Second step reuses the cached FIA workspace; still no pack.
+    out2 = torch.empty_like(query)
+    helper.merged.copy_(expected_out)
+    assert impl._forward_decode_dcp(query, metadata, out=out2) is out2
+    assert len(out_calls) == 2
+    assert len(create_calls) == 1
+    assert len(helper.merge_prepacked_calls) == 2
+    assert torch.equal(out2, expected_out)
+
+    # Growing KV lengths invalidate the cached FIA kwargs but not the max
+    # workspace (its size is KV-length invariant on 950DT).
+    metadata.decode.seq_lens_list = [7]
+    metadata.decode.num_computed_tokens_of_dcp = np.array([[7, 7]], dtype=np.int32)
+    out3 = torch.empty_like(query)
+    helper.merged.copy_(expected_out)
+    assert impl._forward_decode_dcp(query, metadata, out=out3) is out3
+    assert len(out_calls) == 3
+    assert out_calls[-1][3]["actual_seq_lengths_kv"] == [7]
+    assert len(create_calls) == 1
+    assert torch.equal(out3, expected_out)
+
+
+def test_decode_fia_out_cache_bounds_and_drop(monkeypatch):
+    monkeypatch.setattr(dcp_attention, "_MAX_DECODE_FIA_OUT_WORKSPACE_BYTES", 100)
+    cache = dcp_attention._DecodeFiaOutCache()
+    assert cache.workspace(("a",), lambda: torch.empty(101, dtype=torch.uint8)) is None
+    ws_a = cache.workspace(("a",), lambda: torch.empty(60, dtype=torch.uint8))
+    assert ws_a is not None and cache.stats() == {"workspaces": 1, "workspace_bytes": 60}
+    assert cache.has_workspace(("a",)) and not cache.has_workspace(("z",))
+    create = Mock(side_effect=AssertionError("must not recreate cached workspace"))
+    assert cache.workspace(("a",), create) is ws_a
+    # Second buffer would exceed the cap: refused without evicting the first.
+    assert cache.workspace(("b",), lambda: torch.empty(60, dtype=torch.uint8)) is None
+    assert cache.has_workspace(("a",))
+    cache.drop(("a",))
+    assert cache.stats()["workspace_bytes"] == 0
+    assert cache.workspace(("b",), lambda: torch.empty(60, dtype=torch.uint8)) is not None
+    assert cache.clear() == 60
+    assert cache.stats()["workspace_bytes"] == 0
+
+
+def test_forward_decode_dcp_direct_out_failure_falls_back_once_and_disables_shape(monkeypatch, caplog):
+    (
+        impl,
+        helper,
+        query,
+        metadata,
+        cache,
+        create_calls,
+        out_calls,
+        expected_out,
+        expected_lse,
+    ) = _direct_decode_setup(monkeypatch, out_raises=True)
+    history_output, history_lse = _fast_inputs()
+    merged = torch.randn(1, 12, 128, dtype=torch.bfloat16)
+    merged_lse = torch.randn(1, 12, 1, dtype=torch.float32)
+    run_calls = []
+    fast_calls = []
+
+    def fake_run_dcp(q, k, v, meta, kind, num_heads):
+        run_calls.append(1)
+        return history_output, history_lse
+
+    def fake_fast_merge(q, out_arg, lse, out=None):
+        fast_calls.append((q, out_arg, lse, out))
+        return merged, merged_lse, True
+
+    impl._run_dcp_attention = fake_run_dcp
+    impl._try_fast_decode_merge = fake_fast_merge
+    impl._try_fast_sink = Mock(side_effect=AssertionError("fused sink must skip separate sink"))
+    impl._apply_sink_key = Mock(side_effect=AssertionError("fused sink must skip legacy sink"))
+
+    out = torch.empty_like(query)
+    with caplog.at_level("WARNING", logger=dcp_attention.logger.name):
+        result = impl._forward_decode_dcp(query, metadata, out=out)
+    assert result is merged
+    assert len(out_calls) == 1
+    assert len(create_calls) == 1
+    assert len(run_calls) == 1
+    assert len(fast_calls) == 1 and fast_calls[0][3] is out
+    assert helper.merge_prepacked_calls == []
+    # The failed workspace was dropped, and every rank still issued exactly
+    # one merge through the non-direct fast path.
+    assert cache.stats()["workspaces"] == 0
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("decode FIA .out direct write unavailable" in message for message in messages)
+
+    # Same shape: direct .out is disabled, so no second FIA/.out attempt.
+    out2 = torch.empty_like(query)
+    result2 = impl._forward_decode_dcp(query, metadata, out=out2)
+    assert result2 is merged
+    assert len(out_calls) == 1
+    assert len(create_calls) == 1
+    assert len(helper.prepare_dest_calls) == 1
+    assert len(run_calls) == 2
+    assert len(fast_calls) == 2
+
+
+def _mixed_direct_setup(monkeypatch, *, num_decode_tokens=1, decode_q=(1,), helper=None, num_decode_out=1):
+    _patch_overlap_env(monkeypatch)
+    impl = _overlap_impl()
+    impl.dcp_rank = 0
+    impl._sink_key = torch.randn(2, 128, dtype=torch.float32)
+    impl._dcp_fast_merge_enabled = True
+    impl._dcp_merge_groups_result = (1, "tp", "pcp")
+    impl._maybe_clear_prefill_fia_out_cache = lambda metadata: None
+    helper = helper or _DirectDecodeHelper(num_tokens=num_decode_out)
+    impl._get_fast_decode_merge = lambda scatter_size, pcp_group: helper
+    impl._dcp_all_gather_fragments = lambda q, dim: (q,)
+    cache = dcp_attention._DecodeFiaOutCache()
+    monkeypatch.setattr(dcp_attention, "_DECODE_FIA_OUT_CACHE", cache)
+    log = []
+    current = {"stream": "main"}
+
+    class _FakeEvent:
+        def __init__(self, name):
+            self.name = name
+
+    class _FakeStream:
+        def __init__(self, name):
+            self.name = name
+
+        def record_event(self):
+            ev = _FakeEvent(f"{self.name}_event_{len(log)}")
+            log.append((f"{self.name}.record_event", ev.name))
+            return ev
+
+        def wait_event(self, event):
+            log.append((f"{self.name}.wait_event", event.name))
+
+    main_stream = _FakeStream("main")
+    side_stream = _FakeStream("side")
+
+    class _SideStreamCtx:
+        def __enter__(self):
+            current["stream"] = "side"
+            log.append(("enter_side_stream",))
+            return side_stream
+
+        def __exit__(self, *args):
+            current["stream"] = "main"
+            log.append(("exit_side_stream",))
+            return False
+
+    def fake_stream(stream):
+        assert stream is side_stream
+        return _SideStreamCtx()
+
+    expected_decoded = torch.randn(num_decode_out, 12, 128, dtype=torch.bfloat16)
+    expected_decoded_lse = torch.randn(num_decode_out, 12, 1, dtype=torch.float32)
+    helper.merged = expected_decoded
+    helper.merged_lse = expected_decoded_lse
+    create_calls = []
+    out_calls = []
+
+    def max_ws(q, k, v, **kwargs):
+        create_calls.append(1)
+        return torch.empty(32, dtype=torch.uint8)
+
+    def fia_out(q, k, v, **kwargs):
+        log.append(("decode_fia_out", current["stream"]))
+        out_calls.append(kwargs)
+        kwargs["out"][0].copy_(expected_decoded)
+        kwargs["out"][1].copy_(expected_decoded_lse)
+        return tuple(kwargs["out"])
+
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: main_stream), raising=False)
+    monkeypatch.setattr(
+        dcp_attention,
+        "torch_npu",
+        SimpleNamespace(
+            npu=SimpleNamespace(stream=fake_stream),
+            npu_fused_infer_attention_score=SimpleNamespace(out=fia_out),
+            _npu_fused_infer_attention_score_get_max_workspace=max_ws,
+        ),
+    )
+    monkeypatch.setattr(dcp_attention, "cp_decode_comm_stream", lambda: side_stream)
+    impl._eager_dcp_fia_kwargs = lambda attn_metadata, kind, num_heads: {
+        "num_heads": 12,
+        "num_key_value_heads": 2,
+        "input_layout": "TND",
+        "atten_mask": None,
+        "sparse_mode": 0,
+        "scale": 0.125,
+        "antiquant_mode": 0,
+        "antiquant_scale": None,
+        "softmax_lse_flag": True,
+        "actual_seq_lengths": list(decode_q),
+        "actual_seq_lengths_kv": [5] * len(decode_q),
+        "block_size": 128,
+        "inner_precise": 1,
+    }
+    impl._run_dcp_attention = Mock(side_effect=AssertionError("direct mixed path must skip _run_dcp_attention"))
+    impl._try_fast_sink = Mock(side_effect=AssertionError("fused sink must skip separate sink"))
+    impl._apply_sink_key = Mock(side_effect=AssertionError("fused sink must skip legacy sink"))
+    prefill_streams = []
+    expected_prefill = torch.randn(4, 12, 128, dtype=torch.bfloat16)
+    expected_prefill_lse = torch.randn(4, 12, 1, dtype=torch.float32)
+
+    def fake_prefill(q, k, v, metadata, out=None):
+        log.append(("prefill_fia", current["stream"], out is not None))
+        prefill_streams.append((current["stream"], out))
+        if out is not None:
+            out.copy_(expected_prefill)
+            return out, expected_prefill_lse
+        return expected_prefill.clone(), expected_prefill_lse
+
+    impl._forward_prefill_current_kv = fake_prefill
+
+    def fake_prefill_sink(query_arg, out_arg, lse_arg, attn_metadata=None):
+        log.append(("prefill_sink", current["stream"], out_arg is expected_prefill or out_arg.shape[0] == 4))
+
+    impl._apply_prefill_sink = fake_prefill_sink
+    record_calls = []
+    impl._record_stream = lambda tensor, stream: record_calls.append((tensor, stream.name))
+
+    metadata = AscendAttentionDCPMetadata(
+        num_decodes=1,
+        num_prefills=1,
+        num_decode_tokens=num_decode_tokens,
+        num_actual_tokens=5,
+        prefill=SimpleNamespace(
+            actual_seq_lengths_q=[4],
+            pcp_current_kv_indices=torch.tensor([0, 1, 2, 3], dtype=torch.int64),
+            pcp_actual_seq_lengths_kv=[4],
+            chunked_context=None,
+            block_tables=None,
+        ),
+        decode=SimpleNamespace(actual_seq_lengths_q=list(decode_q), block_tables=None),
+        causal=True,
+        attn_mask=None,
+    )
+    query = torch.randn(5, 12, 128, dtype=torch.bfloat16)
+    key = torch.randn(5, 2, 128, dtype=torch.bfloat16)
+    value = torch.randn(5, 2, 128, dtype=torch.bfloat16)
+    return (
+        impl,
+        helper,
+        query,
+        key,
+        value,
+        metadata,
+        expected_decoded,
+        expected_decoded_lse,
+        expected_prefill,
+        expected_prefill_lse,
+        log,
+        prefill_streams,
+        record_calls,
+        create_calls,
+        out_calls,
+    )
+
+
+def test_forward_mixed_overlap_direct_decode_and_disjoint_prefill_out(monkeypatch):
+    (
+        impl,
+        helper,
+        query,
+        key,
+        value,
+        metadata,
+        expected_decoded,
+        expected_decoded_lse,
+        expected_prefill,
+        expected_prefill_lse,
+        log,
+        prefill_streams,
+        record_calls,
+        create_calls,
+        out_calls,
+    ) = _mixed_direct_setup(monkeypatch)
+    output = torch.zeros(5, 12, 128, dtype=torch.bfloat16)
+    result = impl._forward_mixed_overlap(query, key, value, metadata, output)
+    assert result is output
+    assert torch.equal(output[:1], expected_decoded)
+    assert torch.equal(output[1:5], expected_prefill)
+
+    names = [entry[0] for entry in log]
+    assert names[0] == "main.record_event"
+    assert names.index("main.record_event") < names.index("decode_fia_out")
+    assert names.index("decode_fia_out") < names.index("enter_side_stream")
+    assert names.index("enter_side_stream") < names.index("side.wait_event") < names.index("prefill_fia")
+    assert names.index("prefill_fia") < names.index("prefill_sink") < names.index("exit_side_stream")
+    # Direct decode launch_all_gather happened between FIA and side prefill.
+    assert len(helper.launch_calls) == 1
+    assert len(helper.finish_calls) == 1
+    assert helper.prepare_calls == [] and helper.merge_calls == []
+    assert len(out_calls) == 1
+    assert out_calls[0]["out"] == [helper.ws.send_out_view, helper.ws.send_lse_view]
+    assert len(create_calls) == 1
+    assert all(stream == "side" for stream, _ in prefill_streams)
+
+    # The disjoint prefill output slice was passed directly on the side stream.
+    side_out = prefill_streams[0][1]
+    assert side_out is not None
+    assert side_out.data_ptr() == output[1:].data_ptr()
+    assert side_out.shape == (4, 12, 128) and side_out.is_contiguous()
+    # Side writes to the caller output are covered by record_stream(output, side).
+    assert any(tensor is output and stream == "side" for tensor, stream in record_calls)
+    # No main-side copy of the prefill output was needed; the side-created LSE
+    # is still recorded on main (current_lse is the fake prefill LSE).
+    assert any(tensor is expected_prefill_lse and stream == "main" for tensor, stream in record_calls)
+
+    # Decode sink bundle carries the decode query, sink key, scale and kv heads.
+    args, kwargs = helper.prepare_dest_calls[0]
+    assert args[:3] == (1, 12, 128)
+    sink = kwargs["sink"]
+    assert sink[0] is query[:1] or torch.equal(sink[0], query[:1])
+    assert sink[1] is impl._sink_key and sink[2] == impl.scale and sink[3] == impl.num_kv_heads
+
+
+def test_forward_mixed_overlap_overlapping_slices_keep_out_none_and_copy(monkeypatch):
+    (
+        impl,
+        helper,
+        query,
+        key,
+        value,
+        metadata,
+        expected_decoded,
+        expected_decoded_lse,
+        expected_prefill,
+        expected_prefill_lse,
+        log,
+        prefill_streams,
+        record_calls,
+        create_calls,
+        out_calls,
+    ) = _mixed_direct_setup(
+        monkeypatch,
+        num_decode_tokens=1,
+        decode_q=(2,),
+        num_decode_out=2,
+    )
+    output = torch.zeros(5, 12, 128, dtype=torch.bfloat16)
+    impl._forward_mixed_overlap(query, key, value, metadata, output)
+    # decode slice [0:2) overlaps prefill slice [1:5): side must not write output.
+    side_out = prefill_streams[0][1]
+    assert side_out is None
+    assert not any(tensor is output and stream == "side" for tensor, stream in record_calls)
+    # Separate side tensor is consumed on main after the event and copied.
+    assert torch.equal(output[1:5], expected_prefill)
+    assert torch.equal(output[:1], expected_decoded[:1])
+    cmain = [tensor for tensor, stream in record_calls if stream == "main"]
+    assert any(tensor.shape == expected_prefill.shape for tensor in cmain)
+    assert any(tensor.shape == expected_prefill_lse.shape for tensor in cmain)
+
+
+def test_prefill_step_state_reuse_clear_and_prepared_sink(monkeypatch, caplog):
+    (
+        impl,
+        metadata,
+        query,
+        key,
+        value,
+        fia_op,
+        cache,
+        expected_out,
+        expected_lse,
+        create_calls,
+        out_calls,
+    ) = _prefill_fia_out_setup(monkeypatch)
+    builds = []
+    original_build = impl._build_prefill_fia_entry
+
+    def counting_build(*args, **kwargs):
+        builds.append(1)
+        return original_build(*args, **kwargs)
+
+    impl._build_prefill_fia_entry = counting_build
+    dest1 = torch.empty(4, 12, 128, dtype=torch.bfloat16)
+    dest2 = torch.empty(4, 12, 128, dtype=torch.bfloat16)
+    out1, lse1 = impl._forward_prefill_current_kv(query, key, value, metadata, out=dest1)
+    state1 = metadata._dcp_prefill_step_state
+    assert out1 is dest1 and torch.equal(out1, expected_out)
+    assert state1.workspace is not None and state1.lse is lse1
+    out2, lse2 = impl._forward_prefill_current_kv(query, key, value, metadata, out=dest2)
+    assert out2 is dest2 and lse2 is lse1
+    assert metadata._dcp_prefill_step_state is state1
+    assert len(builds) == 1
+    assert len(create_calls) == 1
+    assert len(out_calls) == 2
+
+    # Prepared sink layout is built once for the step and reused per layer.
+    impl._sink_key = torch.randn(2, 128, dtype=torch.float32)
+    sink_calls = {"prepare": 0, "apply": 0, "args": []}
+
+    class _FakeSinkLauncher:
+        def prepare(self, query_arg, out_arg, lse_arg, sink_key, scale, num_tokens, num_heads, nkv, head_dim):
+            sink_calls["prepare"] += 1
+            sink_calls["args"].append((query_arg, out_arg, lse_arg, sink_key, scale, num_tokens, num_heads, nkv, head_dim))
+            return "prepared-layout"
+
+        def apply_prepared(self, query_arg, out_arg, lse_arg, sink_key, scale, num_tokens, num_heads, nkv, head_dim, prepared):
+            sink_calls["apply"] += 1
+            assert prepared == "prepared-layout"
+            return True
+
+    impl._dcp_fast_sink = _FakeSinkLauncher()
+    impl._apply_sink_key = Mock(side_effect=AssertionError("legacy sink must not run with prepared layout"))
+    local_query = query[:4]
+    impl._apply_prefill_sink(local_query, out1, lse1, metadata)
+    impl._apply_prefill_sink(local_query, out2, lse2, metadata)
+    assert sink_calls["prepare"] == 1
+    assert sink_calls["apply"] == 2
+    assert state1.sink_prepared == "prepared-layout"
+
+    # A large-prefill clear drops the cached workspace/LSE refs from state and
+    # emits the warning marker.
+    monkeypatch.setattr(dcp_attention, "_MAX_PREFILL_FIA_OUT_TOKENS", 2)
+    with caplog.at_level("WARNING", logger=dcp_attention.logger.name):
+        impl._maybe_clear_prefill_fia_out_cache(metadata)
+    assert cache.total_bytes() == 0
+    assert state1.workspace is None and state1.lse is None and state1.key is None
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("cleared prefill FIA .out cache" in message for message in messages)
+
+
+def test_prefill_step_state_invalidates_on_stream_mask_length_and_shape(monkeypatch):
+    impl, metadata, query, key, value, prefill, fia_kwargs, fia_calls = _prefill_context(monkeypatch)
+    stream = {"id": 111}
+    monkeypatch.setattr(dcp_attention, "_current_raw_stream", lambda device: stream["id"])
+    impl._forward_prefill_current_kv(query, key, value, metadata)
+    state1 = metadata._dcp_prefill_step_state
+    assert state1.key is not None
+    impl._forward_prefill_current_kv(query, key, value, metadata)
+    assert metadata._dcp_prefill_step_state is state1
+
+    stream["id"] = 222
+    impl._forward_prefill_current_kv(query, key, value, metadata)
+    state2 = metadata._dcp_prefill_step_state
+    assert state2 is not state1
+
+    metadata.attn_mask = torch.zeros(1, 1, dtype=torch.bool)
+    impl._forward_prefill_current_kv(query, key, value, metadata)
+    state3 = metadata._dcp_prefill_step_state
+    assert state3 is not state2
+
+    prefill.actual_seq_lengths_q = [5]
+    prefill.pcp_actual_seq_lengths_kv = [5]
+    impl._forward_prefill_current_kv(query, key, value, metadata)
+    state4 = metadata._dcp_prefill_step_state
+    assert state4 is not state3
+    assert fia_kwargs[-1]["actual_seq_lengths"] == [5]
+
+    key2 = torch.randn(8, 2, 128, dtype=torch.bfloat16)
+    value2 = torch.randn(8, 2, 128, dtype=torch.bfloat16)
+    impl._forward_prefill_current_kv(query, key2, value2, metadata)
+    state5 = metadata._dcp_prefill_step_state
+    assert state5 is not state4
+    assert len(fia_calls) == 12
+
+
+def _prefill_fia_v2_setup(monkeypatch, *, v2_raise=False):
+    impl, metadata, query, key, value, prefill, _, _ = _prefill_context(monkeypatch)
+    monkeypatch.setattr(dcp_attention, "is_950", lambda: True)
+    monkeypatch.setattr(dcp_attention, "_current_raw_stream", lambda device: 6161)
+    cache = dcp_attention._PrefillFiaOutCache()
+    monkeypatch.setattr(dcp_attention, "_PREFILL_FIA_OUT_CACHE", cache)
+    expected_out = torch.randn(4, 12, 128, dtype=torch.bfloat16)
+    expected_lse = torch.randn(4, 12, 1, dtype=torch.float32)
+    v2_create = []
+    v2_out_calls = []
+    v1_out_calls = []
+    v1_plain_calls = []
+
+    def v2_max_ws(q, k, v, **kwargs):
+        v2_create.append((q, k, v, kwargs))
+        return torch.empty(64, dtype=torch.uint8)
+
+    def v2_out(q, k, v, **kwargs):
+        v2_out_calls.append((q, k, v, kwargs))
+        if v2_raise:
+            raise RuntimeError("FIA v2 .out rejected")
+        kwargs["out"][0].copy_(expected_out)
+        kwargs["out"][1].copy_(expected_lse)
+        return tuple(kwargs["out"])
+
+    def v1_max_ws(q, k, v, **kwargs):
+        return torch.empty(64, dtype=torch.uint8)
+
+    def v1_out(q, k, v, **kwargs):
+        v1_out_calls.append((q, k, v, kwargs))
+        kwargs["out"][0].copy_(expected_out)
+        kwargs["out"][1].copy_(expected_lse)
+        return tuple(kwargs["out"])
+
+    def v1_plain(q, k, v, **kwargs):
+        v1_plain_calls.append(1)
+        return expected_out.clone(), expected_lse.clone()
+
+    v1_op = _FakeFiaOp(v1_out, call_fn=v1_plain)
+    monkeypatch.setattr(
+        dcp_attention,
+        "torch_npu",
+        SimpleNamespace(
+            npu_fused_infer_attention_score=v1_op,
+            _npu_fused_infer_attention_score_get_max_workspace=v1_max_ws,
+            npu_fused_infer_attention_score_v2=SimpleNamespace(out=v2_out),
+            _npu_fused_infer_attention_score_v2_get_max_workspace=v2_max_ws,
+        ),
+    )
+    return (
+        impl,
+        metadata,
+        query,
+        key,
+        value,
+        cache,
+        expected_out,
+        expected_lse,
+        v2_create,
+        v2_out_calls,
+        v1_out_calls,
+        v1_plain_calls,
+    )
+
+
+def test_forward_prefill_current_kv_uses_fia_v2_out_and_reuses_workspace(monkeypatch):
+    (
+        impl,
+        metadata,
+        query,
+        key,
+        value,
+        cache,
+        expected_out,
+        expected_lse,
+        v2_create,
+        v2_out_calls,
+        v1_out_calls,
+        v1_plain_calls,
+    ) = _prefill_fia_v2_setup(monkeypatch)
+    dest = torch.empty(4, 12, 128, dtype=torch.bfloat16)
+    out, lse = impl._forward_prefill_current_kv(query, key, value, metadata, out=dest)
+    assert out is dest
+    assert torch.equal(out, expected_out) and torch.equal(lse, expected_lse)
+    assert len(v2_out_calls) == 1 and v1_out_calls == [] and v1_plain_calls == []
+    call_q, call_k, call_v, kwargs = v2_out_calls[0]
+    assert call_q.shape == (4, 12, 128)
+    assert kwargs["num_query_heads"] == 12 and kwargs["num_key_value_heads"] == 2
+    assert kwargs["input_layout"] == "TND"
+    assert kwargs["pre_tokens"] == dcp_attention._PREFILL_FIA_V2_PRE_TOKENS_FULL
+    assert kwargs["next_tokens"] == 0
+    assert kwargs["atten_mask"] is metadata.attn_mask
+    assert kwargs["sparse_mode"] == 3
+    assert kwargs["softmax_scale"] == impl.scale
+    assert kwargs["block_table"] is None
+    assert kwargs["block_size"] == 128
+    assert kwargs["actual_seq_qlen"] == [4]
+    assert kwargs["actual_seq_kvlen"] == [4]
+    assert kwargs["return_softmax_lse"] is True
+    assert kwargs["workspace"].numel() == 64
+    assert kwargs["out"][0] is dest
+    assert len(v2_create) == 1
+    state = metadata._dcp_prefill_step_state
+    assert state.workspace_key[-1] == "fia_v2"
+    assert len(cache._workspaces) == 1
+
+    dest2 = torch.empty(4, 12, 128, dtype=torch.bfloat16)
+    out2, lse2 = impl._forward_prefill_current_kv(query, key, value, metadata, out=dest2)
+    assert out2 is dest2 and lse2 is lse
+    assert len(v2_out_calls) == 2
+    assert len(v2_create) == 1
+    assert v1_out_calls == [] and v1_plain_calls == []
+
+
+def test_forward_prefill_current_kv_fia_v2_failure_falls_back_to_v1_and_disables(monkeypatch, caplog):
+    (
+        impl,
+        metadata,
+        query,
+        key,
+        value,
+        cache,
+        expected_out,
+        expected_lse,
+        v2_create,
+        v2_out_calls,
+        v1_out_calls,
+        v1_plain_calls,
+    ) = _prefill_fia_v2_setup(monkeypatch, v2_raise=True)
+    dest = torch.empty(4, 12, 128, dtype=torch.bfloat16)
+    out, lse = impl._forward_prefill_current_kv(query, key, value, metadata, out=dest)
+    assert out is dest
+    assert torch.equal(out, expected_out) and torch.equal(lse, expected_lse)
+    assert len(v2_out_calls) == 1
+    assert len(v1_out_calls) == 1
+    assert v1_plain_calls == []
+    assert len(v2_create) == 1
+    entry = metadata._dcp_prefill_step_state.entry
+    assert entry["fia_v2_kwargs"] is None
+    assert len(cache._workspaces) == 1
+    assert not any(str(key).endswith("fia_v2") for key in cache._workspaces)
+    shape_key = dcp_attention.IQuestQ1AscendAttentionDCPImpl._prefill_fia_v2_shape_key(
+        impl, query[:4].contiguous(), torch.index_select(key, 0, metadata.prefill.pcp_current_kv_indices), torch.index_select(value, 0, metadata.prefill.pcp_current_kv_indices), entry["fia_kwargs"]
+    )
+    assert shape_key in impl._dcp_prefill_fia_v2_disabled
+
+    # Subsequent layers of the same step keep using v1 directly.
+    dest2 = torch.empty(4, 12, 128, dtype=torch.bfloat16)
+    out2, lse2 = impl._forward_prefill_current_kv(query, key, value, metadata, out=dest2)
+    assert out2 is dest2 and torch.equal(lse2, expected_lse)
+    assert len(v2_out_calls) == 1
+    assert len(v1_out_calls) == 2

@@ -1235,3 +1235,316 @@ def test_fast_sink_view_cache_small_rows_retained_and_large_rows_cleared(monkeyp
     assert launcher._query_source is query
     assert launcher._out_source is attn_output
     assert launcher._lse_source is lse
+
+
+# ---------------------------------------------------------------------------
+# Round-3: direct-write workspace, prepacked merge and prepared sink
+# ---------------------------------------------------------------------------
+
+
+def test_direct_views_layout_alignment_and_eligibility(monkeypatch):
+    helper, pcp_group, pack_kernel, combine_kernel, attn_output, lse = _setup_merge(monkeypatch)
+    monkeypatch.setattr(fast.dist, "all_gather_into_tensor", lambda *a, **k: _FakeWork())
+    num_tokens, num_heads, head_dim = attn_output.shape
+    query = torch.randn(num_tokens, num_heads, head_dim, dtype=torch.bfloat16)
+    sink_key = torch.randn(2, head_dim, dtype=torch.float32)
+    sink = (query, sink_key, 0.125, 2)
+
+    ws = helper.prepare_attention_destination(
+        num_tokens,
+        num_heads,
+        head_dim,
+        torch.bfloat16,
+        torch.float32,
+        attn_output.device,
+        capturing=False,
+        compiling=False,
+        sink=sink,
+    )
+    assert ws is not None
+    assert ws.direct_views_ok is True
+    assert pack_kernel.normal_launches == []
+    assert ws.send_out_view.shape == (num_tokens, num_heads, head_dim)
+    assert ws.send_out_view.is_contiguous()
+    assert ws.send_out_view.data_ptr() == ws.send.data_ptr()
+    assert ws.send_lse_view.shape == (num_tokens, num_heads, 1)
+    assert ws.send_lse_view.is_contiguous()
+    lse_bytes = fast._send_lse_offset(num_tokens, num_heads, head_dim) * ws.send_f32.element_size()
+    assert lse_bytes % fast._DIRECT_LSE_OFFSET_ALIGNMENT == 0
+    assert ws.send_lse_view.data_ptr() == ws.send.data_ptr() + lse_bytes
+    # prepare_attention_destination resolved the sink but launched no pack.
+    assert ws.pending_active is True
+    assert ws.pending_sink_fused is True
+    assert ws.pending_query is query and ws.pending_sink_key is sink_key
+    assert ws.pending_scale == 0.125 and ws.pending_num_kv_heads == 2
+
+    # Second call reuses the same workspace and cached eligibility.
+    again = helper.prepare_attention_destination(
+        num_tokens,
+        num_heads,
+        head_dim,
+        torch.bfloat16,
+        torch.float32,
+        attn_output.device,
+        capturing=False,
+        compiling=False,
+        sink=sink,
+    )
+    assert again is ws
+    assert len(helper._workspaces) == 1
+
+    # A shape whose LSE block is not 32-byte aligned falls back to no direct
+    # destination (the pack path still works for that shape).
+    tiny_out, tiny_lse = _make_fast_inputs(1, 1, 2)
+    assert helper.is_eligible(tiny_out, tiny_lse)
+    tiny_ws = helper.prepare_attention_destination(
+        1, 1, 2, torch.bfloat16, torch.float32, tiny_out.device, capturing=False, compiling=False
+    )
+    assert tiny_ws is None
+    assert helper.merge(tiny_out, tiny_lse, scatter_size=1, capturing=False, compiling=False) is not None
+
+
+@pytest.mark.parametrize(
+    ("case", "value"),
+    [
+        ("capturing", True),
+        ("compiling", True),
+        ("num_tokens", 0),
+        ("num_tokens", fast._MAX_FAST_DECODE_TOKENS + 1),
+        ("head_dim", 127),
+        ("head_dim", fast._MAX_FAST_HEAD_DIM + 1),
+        ("dtype", torch.float16),
+        ("lse_dtype", torch.float16),
+        ("world_size", 1),
+        ("dcp_size", 2),
+        ("device_group", None),
+        ("a5", False),
+        ("npu_device", False),
+    ],
+)
+def test_prepare_attention_destination_eligibility_matrix(monkeypatch, case, value):
+    _patch_fast_environment(
+        monkeypatch,
+        a5=(value if case == "a5" else True),
+    )
+    if case == "npu_device":
+        monkeypatch.setattr(fast, "_is_npu_device", lambda device: False)
+    world_size = value if case == "world_size" else 2
+    pcp_group = _make_pcp_group(world_size=world_size)
+    device_group = value if case == "device_group" else pcp_group.device_group
+    dcp_size = value if case == "dcp_size" else 1
+    helper = fast.FastDcpDecodeMerge(pcp_group, dcp_size, device_group)
+    tokens = 2 if case != "num_tokens" else value
+    head_dim = 128 if case != "head_dim" else value
+    dtype = torch.bfloat16 if case != "dtype" else value
+    lse_dtype = torch.float32 if case != "lse_dtype" else value
+    gather = Mock(side_effect=AssertionError("prepare_attention_destination must not launch a collective"))
+    monkeypatch.setattr(fast.dist, "all_gather_into_tensor", gather)
+    assert (
+        helper.prepare_attention_destination(
+            tokens,
+            12,
+            head_dim,
+            dtype,
+            lse_dtype,
+            torch.device("cpu"),
+            capturing=(value if case == "capturing" else False),
+            compiling=(value if case == "compiling" else False),
+        )
+        is None
+    )
+    gather.assert_not_called()
+
+
+def test_fast_decode_merge_static_and_sink_eligibility_cached(monkeypatch):
+    _patch_fast_environment(monkeypatch)
+    monkeypatch.setattr(fast, "_current_raw_stream", lambda device: 7070)
+    a5_calls = []
+    monkeypatch.setattr(fast, "is_950", lambda: a5_calls.append(1) or True)
+    pcp_group = _make_pcp_group(world_size=2)
+    helper = fast.FastDcpDecodeMerge(pcp_group, 1, pcp_group.device_group)
+    attn_output, lse = _make_fast_inputs(2, 12, 128)
+    for _ in range(3):
+        assert helper.is_eligible(attn_output, lse)
+    assert len(a5_calls) == 1
+
+    sink_calls = []
+    original = fast.FastDcpDecodeMerge.fused_sink_eligible
+
+    def counting(*args, **kwargs):
+        sink_calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fast.FastDcpDecodeMerge, "fused_sink_eligible", staticmethod(counting))
+    query, sink_key, scale, nkv = _sink_bundle(2, 12, 2, 128)
+    # Same layout with fresh tensor instances shares the cached decision.
+    q2 = torch.randn_like(query)
+    sk2 = torch.randn_like(sink_key)
+    assert helper._resolve_sink_for_device(attn_output.device, 12, 2, (query, sink_key, scale, nkv))[0] is True
+    assert helper._resolve_sink_for_device(attn_output.device, 12, 2, (q2, sk2, scale, nkv))[0] is True
+    assert len(sink_calls) == 1
+    # A scale change is a new layout and recomputes.
+    assert helper._resolve_sink_for_device(attn_output.device, 12, 2, (q2, sk2, scale + 0.25, nkv))[0] is True
+    assert len(sink_calls) == 2
+    # Repeated ineligible layouts are cached too.
+    bad = (query.float(), sink_key, scale, nkv)
+    assert helper._resolve_sink_for_device(attn_output.device, 12, 2, bad)[0] is False
+    assert helper._resolve_sink_for_device(attn_output.device, 12, 2, (query.float(), sk2, scale, nkv))[0] is False
+    assert len(sink_calls) == 3
+
+
+def test_merge_prepacked_skips_pack_and_uses_workspace_views(monkeypatch):
+    helper, pcp_group, pack_kernel, combine_kernel, _ignored_out, _ignored_lse = _setup_merge(monkeypatch)
+    gathers = []
+
+    def fake_gather(recv, send, group=None, async_op=False):
+        work = _FakeWork("gather")
+        gathers.append((recv, send, group, async_op, work))
+        return work
+
+    monkeypatch.setattr(fast.dist, "all_gather_into_tensor", fake_gather)
+    num_tokens, num_heads, head_dim = 2, 12, 128
+    sender_output = torch.randn(num_tokens, num_heads, head_dim, dtype=torch.bfloat16)
+    sender_lse = torch.randn(num_tokens, num_heads, 1, dtype=torch.float32)
+    query, sink_key, scale, nkv = _sink_bundle(num_tokens, num_heads, 2, head_dim)
+    sink = (query, sink_key, scale, nkv)
+    ws = helper.prepare_attention_destination(
+        num_tokens,
+        num_heads,
+        head_dim,
+        torch.bfloat16,
+        torch.float32,
+        sender_output.device,
+        capturing=False,
+        compiling=False,
+        sink=sink,
+    )
+    assert ws is not None
+    # Simulate FIA writing output + exact FP32 LSE straight into the flat send
+    # payload via the workspace views.
+    ws.send_out_view.copy_(sender_output)
+    ws.send_lse_view.copy_(sender_lse)
+    lse_off = fast._send_lse_offset(num_tokens, num_heads, head_dim)
+    assert torch.equal(ws.send[0, : num_tokens * num_heads * head_dim].view(num_tokens, num_heads, head_dim), sender_output)
+    assert torch.equal(ws.send_f32[0, lse_off : lse_off + num_tokens * num_heads].view(num_tokens, num_heads, 1), sender_lse)
+
+    out_dest = torch.empty(num_tokens, num_heads, head_dim, dtype=torch.bfloat16)
+    result = helper.merge_prepacked(ws, query=query, sink=sink, out=out_dest)
+    assert result is not None
+    output, lse_out, sink_fused = result
+    assert output is out_dest
+    assert sink_fused is True
+    assert lse_out is ws.lse
+    assert len(gathers) == 1
+    recv, send, group, async_op, work = gathers[0]
+    assert recv is ws.recv and send is ws.send and group is pcp_group.device_group
+    assert async_op is True and work.wait_calls == 1
+    # No pack kernel was launched in either normal or cached-runner form.
+    assert pack_kernel.normal_launches == []
+    assert pack_kernel.runner_launches == []
+    assert len(combine_kernel.normal_launches) == 1
+    combine_args = combine_kernel.normal_launches[0][1]
+    assert combine_args[0] is ws.recv and combine_args[2] is out_dest
+    assert combine_args[4] is query and combine_args[5] is sink_key
+    assert combine_args[21:] == (True, False, num_heads // nkv)
+
+    # Second layer reuses workspace and cached combine runner; still no pack.
+    ws2 = helper.prepare_attention_destination(
+        num_tokens,
+        num_heads,
+        head_dim,
+        torch.bfloat16,
+        torch.float32,
+        sender_output.device,
+        capturing=False,
+        compiling=False,
+        sink=sink,
+    )
+    assert ws2 is ws
+    ws.send_out_view.copy_(sender_output)
+    ws.send_lse_view.copy_(sender_lse)
+    output2, _, sink_fused2 = helper.merge_prepacked(ws, query=query, sink=sink, out=None)
+    assert output2 is ws.output and sink_fused2 is True
+    assert pack_kernel.normal_launches == []
+    assert len(combine_kernel.normal_launches) == 1
+    assert len(combine_kernel.runner_launches) == 1
+
+    # merge_prepacked also resolves a sink lazily if prepare did not set one.
+    ws_nosink = helper.prepare_attention_destination(
+        num_tokens,
+        num_heads,
+        head_dim,
+        torch.bfloat16,
+        torch.float32,
+        sender_output.device,
+        capturing=False,
+        compiling=False,
+        sink=None,
+    )
+    assert ws_nosink is ws and ws.pending_active is True
+    ws_nosink.pending_active = False
+    ws.pending_sink_fused = False
+    ws.pending_query = None
+    ws.pending_sink_key = None
+    ws.send_out_view.copy_(sender_output)
+    ws.send_lse_view.copy_(sender_lse)
+    _, _, sink_fused3 = helper.merge_prepacked(ws, query=query, sink=sink, out=None)
+    assert sink_fused3 is True
+
+
+def test_fast_sink_prepare_and_apply_prepared_parity_reuse_and_fallback(monkeypatch):
+    sink_kernel, query, attn_output, lse, sink_key = _setup_sink(monkeypatch)
+    launcher = fast.FastSinkApply()
+    num_tokens, num_heads, head_dim = query.shape
+    num_kv_heads = 2
+    scale = 0.125
+    prepared = launcher.prepare(
+        query, attn_output, lse, sink_key, scale, num_tokens, num_heads, num_kv_heads, head_dim
+    )
+    assert isinstance(prepared, fast._PreparedSinkLayout)
+    assert prepared.num_tokens == num_tokens and prepared.num_rows == num_tokens * num_heads
+    assert prepared.grid == (fast.triton.cdiv(prepared.num_rows, fast._SINK_BLOCK_ROWS), 1, 1)
+    assert prepared.stream_id == 8080
+
+    # apply_prepared launches the exact same kernel args/specialization.
+    assert launcher.apply_prepared(
+        query, attn_output, lse, sink_key, scale, num_tokens, num_heads, num_kv_heads, head_dim, prepared
+    )
+    assert len(sink_kernel.normal_launches) == 1
+    grid, args = sink_kernel.normal_launches[0]
+    assert grid == prepared.grid
+    assert args[0].data_ptr() == query.data_ptr() and args[1].data_ptr() == attn_output.data_ptr()
+    assert args[2] is sink_key and args[3].data_ptr() == lse.data_ptr()
+    assert args[4:] == prepared.args_tail
+
+    # Second call uses the cached direct runner (one cached launch, no normal).
+    assert launcher.apply_prepared(
+        query, attn_output, lse, sink_key, scale, num_tokens, num_heads, num_kv_heads, head_dim, prepared
+    )
+    assert len(sink_kernel.normal_launches) == 1
+    assert len(sink_kernel.runner_launches) == 1
+    assert sink_kernel.runner_launches[0][2] == 8080
+
+    # A different layout triggers fallback to apply() instead of reusing the
+    # prepared specialization.
+    q1, o1, l1 = (
+        torch.randn(1, num_heads, head_dim, dtype=torch.bfloat16),
+        torch.randn(1, num_heads, head_dim, dtype=torch.bfloat16),
+        torch.randn(1, num_heads, 1, dtype=torch.float32),
+    )
+    before = len(sink_kernel.normal_launches)
+    assert launcher.apply_prepared(q1, o1, l1, sink_key, scale, 1, num_heads, num_kv_heads, head_dim, prepared)
+    assert len(sink_kernel.normal_launches) == before + 1
+
+    # scale mismatch also delegates to apply (new static key).
+    before = len(sink_kernel.normal_launches)
+    assert launcher.apply_prepared(
+        query, attn_output, lse, sink_key, 0.5, num_tokens, num_heads, num_kv_heads, head_dim, prepared
+    )
+    assert len(sink_kernel.normal_launches) == before + 1
+
+    # None / ineligible prepared state falls back to apply and returns False.
+    bad_query = query.float()
+    assert not launcher.apply_prepared(
+        bad_query, attn_output, lse, sink_key, scale, num_tokens, num_heads, num_kv_heads, head_dim, None
+    )

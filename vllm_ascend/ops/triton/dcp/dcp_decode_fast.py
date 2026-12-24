@@ -56,6 +56,14 @@ _MAX_FAST_KV_TOTAL_ELEMS = 1 << 30
 # larger prefills rebuild views locally so layer query/output/LSE tensors are
 # never pinned across MoE.
 _SINK_VIEW_CACHE_MAX_ROWS = 4096
+# Decode FIA .out direct write needs the FP32 LSE block aligned inside the flat
+# send payload. Torch/NPU allocations are at least 512-byte aligned; require
+# 16-byte view alignment and a 32-byte aligned LSE offset so the FIA output
+# buffers satisfy the same alignment as standalone tensors.
+_DIRECT_VIEW_ALIGNMENT = 16
+_DIRECT_LSE_OFFSET_ALIGNMENT = 32
+# Layout-keyed fused-sink eligibility cache bound on FastDcpDecodeMerge.
+_SINK_ELIG_CACHE_LIMIT = 8
 
 
 def is_torch_compiling() -> bool:
@@ -558,6 +566,9 @@ class _DecodeWorkspace:
         "recv",
         "send_f32",
         "recv_f32",
+        "send_out_view",
+        "send_lse_view",
+        "direct_views_ok",
         "output",
         "lse",
         "stream_id",
@@ -606,6 +617,13 @@ class _DecodeWorkspace:
         self.recv = recv
         self.send_f32 = send_f32
         self.recv_f32 = recv_f32
+        # FIA .out direct-write destinations inside the flat payload:
+        # [T*H*D bf16 output][T*H fp32 LSE].
+        total_rows = int(num_tokens) * int(num_heads)
+        lse_offset = _send_lse_offset(num_tokens, num_heads, head_dim)
+        self.send_out_view = send[0, : total_rows * head_dim].view(num_tokens, num_heads, head_dim)
+        self.send_lse_view = send_f32[0, lse_offset : lse_offset + total_rows].view(num_tokens, num_heads, 1)
+        self.direct_views_ok = False
         self.output = output
         self.lse = lse
         self.stream_id = stream_id
@@ -637,6 +655,44 @@ class _DecodeWorkspace:
 
 def _workspace_key(device, stream_id, num_tokens, num_heads, head_dim, dtype, world_size):
     return (device, stream_id, num_tokens, num_heads, head_dim, dtype, world_size)
+
+
+def _direct_views_valid(ws: _DecodeWorkspace) -> bool:
+    """Validate the flat workspace views used as FIA ``.out`` destinations.
+
+    ``send_out_view`` must be the exact BF16 output block and
+    ``send_lse_view`` the FP32 LSE block immediately after it, both contiguous
+    with the alignment a standalone FIA output/LSE tensor would have.
+    """
+    out_view = ws.send_out_view
+    lse_view = ws.send_lse_view
+    if not isinstance(out_view, torch.Tensor) or not isinstance(lse_view, torch.Tensor):
+        return False
+    if tuple(out_view.shape) != (ws.num_tokens, ws.num_heads, ws.head_dim):
+        return False
+    if tuple(lse_view.shape) != (ws.num_tokens, ws.num_heads, 1):
+        return False
+    if not (
+        ws.send.is_contiguous()
+        and ws.send_f32.is_contiguous()
+        and out_view.is_contiguous()
+        and lse_view.is_contiguous()
+    ):
+        return False
+    if ws.send_f32.data_ptr() != ws.send.data_ptr():
+        return False
+    if out_view.data_ptr() != ws.send.data_ptr():
+        return False
+    lse_bytes = _send_lse_offset(ws.num_tokens, ws.num_heads, ws.head_dim) * ws.send_f32.element_size()
+    if lse_bytes % _DIRECT_LSE_OFFSET_ALIGNMENT != 0:
+        return False
+    if lse_view.data_ptr() != ws.send.data_ptr() + lse_bytes:
+        return False
+    if out_view.data_ptr() % _DIRECT_VIEW_ALIGNMENT != 0:
+        return False
+    if lse_view.data_ptr() % _DIRECT_VIEW_ALIGNMENT != 0:
+        return False
+    return True
 
 
 def _pack_decode_args(attn_output: torch.Tensor, softmax_lse: torch.Tensor, send: torch.Tensor, send_f32=None) -> tuple:
@@ -913,6 +969,14 @@ class FastDcpDecodeMerge:
         self._all_gather = _CachedAllGather(device_group)
         self._device_props_ready = False
         self._vector_cores = 0
+        # Steady-state fast-path caches. Static topology eligibility never
+        # changes for a helper instance; the last workspace and fused-sink
+        # layout decisions are reused across layers without re-running the
+        # full checks on every decode step.
+        self._static_eligible: bool | None = None
+        self._last_workspace: _DecodeWorkspace | None = None
+        self._last_workspace_key: tuple | None = None
+        self._sink_elig_cache: dict[tuple, bool] = {}
 
     @staticmethod
     def shape_is_eligible(
@@ -928,6 +992,22 @@ class FastDcpDecodeMerge:
             return False
         return output_dtype == torch.bfloat16 and lse_dtype == torch.float32
 
+    def _static_eligible_ok(self) -> bool:
+        """Cache the topology/target half of eligibility once per helper."""
+        cached = self._static_eligible
+        if cached is None:
+            pcp_world = getattr(self.pcp_group, "world_size", 0) if self.pcp_group is not None else 0
+            cached = bool(
+                self.enabled
+                and self.dcp_size == 1
+                and self.pcp_group is not None
+                and pcp_world > 1
+                and self.device_group is not None
+                and is_950()
+            )
+            self._static_eligible = cached
+        return cached
+
     def is_eligible(
         self,
         attn_output,
@@ -937,16 +1017,10 @@ class FastDcpDecodeMerge:
         capturing: bool | None = None,
         compiling: bool | None = None,
     ) -> bool:
-        if not self.enabled:
+        if not self._static_eligible_ok():
             return False
         effective_scatter = self.dcp_size if scatter_size is None else scatter_size
-        if self.dcp_size != 1 or effective_scatter != 1:
-            return False
-        if self.pcp_group is None or getattr(self.pcp_group, "world_size", 0) <= 1:
-            return False
-        if self.device_group is None:
-            return False
-        if not is_950():
+        if effective_scatter != 1:
             return False
         if capturing is None:
             capturing = is_graph_capturing()
@@ -1010,16 +1084,50 @@ class FastDcpDecodeMerge:
             return None
         return tuple(sink)
 
-    def _resolve_sink(self, attn_output, num_heads, num_tokens, sink):
+    def _resolve_sink_for_device(self, device, num_heads, num_tokens, sink):
         bundle = self._unpack_sink(sink)
         if bundle is None:
             return False, None, None, 0.0, 1
         query, sink_key, scale, num_kv_heads = bundle
-        if not self.fused_sink_eligible(query, sink_key, scale, num_heads, num_kv_heads, num_tokens):
+        if not isinstance(query, torch.Tensor) or not isinstance(sink_key, torch.Tensor):
             return False, None, None, 0.0, 1
-        if query.device != attn_output.device:
+        if isinstance(num_kv_heads, bool) or not isinstance(num_kv_heads, int):
+            return False, None, None, 0.0, 1
+        if isinstance(scale, bool) or not isinstance(scale, (int, float)):
+            return False, None, None, 0.0, 1
+        layout_key = (
+            int(num_tokens),
+            int(num_heads),
+            int(num_kv_heads),
+            query.dtype,
+            query.device,
+            tuple(query.shape),
+            tuple(query.stride()),
+            bool(query.is_contiguous()),
+            sink_key.dtype,
+            sink_key.device,
+            tuple(sink_key.shape),
+            tuple(sink_key.stride()),
+            bool(sink_key.is_contiguous()),
+            device,
+            type(scale).__name__,
+            float(scale),
+        )
+        eligible = self._sink_elig_cache.get(layout_key)
+        if eligible is None:
+            eligible = bool(
+                query.device == device
+                and self.fused_sink_eligible(query, sink_key, scale, num_heads, num_kv_heads, num_tokens)
+            )
+            if len(self._sink_elig_cache) >= _SINK_ELIG_CACHE_LIMIT:
+                self._sink_elig_cache.clear()
+            self._sink_elig_cache[layout_key] = eligible
+        if not eligible:
             return False, None, None, 0.0, 1
         return True, query, sink_key, float(scale), int(num_kv_heads)
+
+    def _resolve_sink(self, attn_output, num_heads, num_tokens, sink):
+        return self._resolve_sink_for_device(attn_output.device, num_heads, num_tokens, sink)
 
     def _ensure_device_props(self) -> int:
         if not self._device_props_ready:
@@ -1028,28 +1136,23 @@ class FastDcpDecodeMerge:
             self._device_props_ready = True
         return self._vector_cores
 
-    def _get_workspace(
+    def _workspace_for_shape(
         self,
-        attn_output: torch.Tensor,
-        softmax_lse: torch.Tensor,
+        device,
+        num_tokens: int,
+        num_heads: int,
+        head_dim: int,
+        dtype,
         world_size: int,
     ) -> _DecodeWorkspace:
-        num_tokens, num_heads, head_dim = attn_output.shape
-        device = attn_output.device
         stream_id = _current_raw_stream(device)
-        key = _workspace_key(
-            device,
-            stream_id,
-            num_tokens,
-            num_heads,
-            head_dim,
-            attn_output.dtype,
-            world_size,
-        )
+        key = _workspace_key(device, stream_id, num_tokens, num_heads, head_dim, dtype, world_size)
+        if key == self._last_workspace_key and self._last_workspace is not None:
+            return self._last_workspace
         workspace = self._workspaces.get(key)
         if workspace is None:
             vector_cores = self._ensure_device_props()
-            total_rows = num_tokens * num_heads
+            total_rows = int(num_tokens) * int(num_heads)
             cores = vector_cores if vector_cores > 0 else total_rows
             grid = (min(total_rows, cores), 1, 1)
             row_elems = _row_elems(num_tokens, num_heads, head_dim)
@@ -1081,8 +1184,78 @@ class FastDcpDecodeMerge:
                 head_dim=head_dim,
                 world_size=world_size,
             )
+            workspace.direct_views_ok = _direct_views_valid(workspace)
             self._workspaces[key] = workspace
+        self._last_workspace_key = key
+        self._last_workspace = workspace
         return workspace
+
+    def _get_workspace(
+        self,
+        attn_output: torch.Tensor,
+        softmax_lse: torch.Tensor,
+        world_size: int,
+    ) -> _DecodeWorkspace:
+        num_tokens, num_heads, head_dim = attn_output.shape
+        return self._workspace_for_shape(
+            attn_output.device,
+            int(num_tokens),
+            int(num_heads),
+            int(head_dim),
+            attn_output.dtype,
+            world_size,
+        )
+
+    def prepare_attention_destination(
+        self,
+        num_tokens: int,
+        num_heads: int,
+        head_dim: int,
+        dtype=torch.bfloat16,
+        lse_dtype=torch.float32,
+        device=None,
+        *,
+        capturing: bool | None = None,
+        compiling: bool | None = None,
+        sink=None,
+        out=None,
+    ) -> _DecodeWorkspace | None:
+        """Resolve a direct-write FIA destination workspace or return None.
+
+        Runs the same pre-collective eligibility as :meth:`is_eligible`
+        without needing attention output tensors: the caller asks FIA to write
+        output/LSE straight into ``ws.send_out_view`` / ``ws.send_lse_view``.
+        No pack kernel and no collective are launched here.
+        """
+        if not self._static_eligible_ok():
+            return None
+        if capturing is None:
+            capturing = is_graph_capturing()
+        if capturing:
+            return None
+        if compiling is None:
+            compiling = is_torch_compiling()
+        if compiling:
+            return None
+        if device is None or not _is_npu_device(device):
+            return None
+        if not self.shape_is_eligible(num_tokens, num_heads, head_dim, dtype, lse_dtype):
+            return None
+        world_size = int(self.pcp_group.world_size)
+        ws = self._workspace_for_shape(device, num_tokens, num_heads, head_dim, dtype, world_size)
+        if ws is None or not ws.direct_views_ok:
+            return None
+        sink_fused, query, sink_key, scale, num_kv_heads = self._resolve_sink_for_device(
+            device, num_heads, num_tokens, sink
+        )
+        ws.pending_active = True
+        ws.pending_sink_fused = sink_fused
+        ws.pending_query = query
+        ws.pending_sink_key = sink_key
+        ws.pending_scale = scale
+        ws.pending_num_kv_heads = num_kv_heads
+        ws.pending_work = None
+        return ws
 
     def _launch_pack(self, ws: _DecodeWorkspace, attn_output: torch.Tensor, softmax_lse: torch.Tensor) -> None:
         if self._pack_runner is None:
@@ -1294,6 +1467,84 @@ class FastDcpDecodeMerge:
         self.launch_all_gather_workspace(ws)
         return self.finish_workspace(ws, sink=sink, out=out)
 
+    def merge_prepacked(
+        self,
+        ws: _DecodeWorkspace,
+        query: torch.Tensor | None = None,
+        sink=None,
+        out=None,
+    ):
+        """Merge a workspace whose send buffer was filled directly by FIA.
+
+        The caller first called :meth:`prepare_attention_destination` (which
+        selected the workspace and sink layout before any collective) and then
+        wrote BF16 output + FP32 LSE into ``ws.send_out_view`` /
+        ``ws.send_lse_view``. This launches the same PCP all-gather and combine
+        (+fused sink) as :meth:`merge`, without the pack launch.
+        """
+        if ws is None:
+            raise ValueError("FastDcpDecodeMerge.merge_prepacked requires a workspace.")
+        if not ws.pending_active:
+            sink_fused, sink_query, sink_key, scale, num_kv_heads = self._resolve_sink_for_device(
+                ws.output.device, ws.num_heads, ws.num_tokens, sink
+            )
+            ws.pending_active = True
+            ws.pending_sink_fused = sink_fused
+            ws.pending_query = sink_query
+            ws.pending_sink_key = sink_key
+            ws.pending_scale = scale
+            ws.pending_num_kv_heads = num_kv_heads
+            ws.pending_work = None
+        self.launch_all_gather_workspace(ws)
+        return self.finish_workspace(ws, sink=sink, out=out)
+
+
+class _PreparedSinkLayout:
+    """Static sink layout validated once per prefill step.
+
+    Holds everything that does not depend on the per-layer tensor addresses:
+    launch grid, constexpr tail args, the layout signature used for mismatch
+    detection and the Triton static specialization key (dtype/shape/stride/
+    device + static args, excluding pointer alignments).
+    """
+
+    __slots__ = (
+        "num_tokens",
+        "num_heads",
+        "num_kv_heads",
+        "head_dim",
+        "num_rows",
+        "grid",
+        "args_tail",
+        "layout_sig",
+        "static_key",
+        "stream_id",
+    )
+
+    def __init__(
+        self,
+        num_tokens: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        num_rows: int,
+        grid: tuple[int, int, int],
+        args_tail: tuple,
+        layout_sig: tuple,
+        static_key,
+        stream_id,
+    ) -> None:
+        self.num_tokens = num_tokens
+        self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = head_dim
+        self.num_rows = num_rows
+        self.grid = grid
+        self.args_tail = args_tail
+        self.layout_sig = layout_sig
+        self.static_key = static_key
+        self.stream_id = stream_id
+
 
 class FastSinkApply:
     """Cached-runner launcher for the existing ``_triton_sink_apply`` kernel.
@@ -1487,6 +1738,172 @@ class FastSinkApply:
         if not self._runner.run_cached(*args, grid=grid, cache_key=cache_key):
             self._runner(*args, grid=grid, cache_key=cache_key)
         runner = self._runner.cached_runner(grid=grid, cache_key=cache_key)
+        if runner is not None:
+            self._direct_runner = runner
+            self._direct_key = cache_key
+        return True
+
+    def prepare(
+        self,
+        query,
+        attn_output,
+        lse,
+        sink_key,
+        scale,
+        num_tokens,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+    ) -> _PreparedSinkLayout | None:
+        """Validate a sink layout once and build a reusable prepared state."""
+        if not self.is_eligible(
+            query,
+            attn_output,
+            lse,
+            sink_key,
+            scale,
+            num_tokens,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+        ):
+            return None
+        num_rows = num_tokens * num_heads
+        q2d = query.view(num_rows, head_dim)
+        out2d = attn_output.view(num_rows, head_dim)
+        lse2d = lse.view(num_tokens, num_heads)
+        grid = (triton.cdiv(num_rows, _SINK_BLOCK_ROWS), 1, 1)
+        args_tail = (
+            float(scale),
+            num_rows,
+            num_heads,
+            num_heads // num_kv_heads,
+            head_dim,
+            _SINK_BLOCK_ROWS,
+            num_kv_heads == 1,
+        )
+        layout_sig = (
+            query.shape,
+            query.dtype,
+            query.device,
+            attn_output.shape,
+            attn_output.dtype,
+            attn_output.device,
+            lse.shape,
+            lse.dtype,
+            lse.device,
+            sink_key.shape,
+            sink_key.dtype,
+            sink_key.device,
+            args_tail,
+            grid,
+        )
+        static_key = _sink_static_fingerprint(q2d, out2d, sink_key, lse2d, args_tail)
+        return _PreparedSinkLayout(
+            num_tokens=num_tokens,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            num_rows=num_rows,
+            grid=grid,
+            args_tail=args_tail,
+            layout_sig=layout_sig,
+            static_key=static_key,
+            stream_id=_current_raw_stream(query.device),
+        )
+
+    def apply_prepared(
+        self,
+        query,
+        attn_output,
+        lse,
+        sink_key,
+        scale,
+        num_tokens,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        prepared_state: _PreparedSinkLayout | None,
+    ) -> bool:
+        """Launch the sink kernel using a layout validated in ``prepare``.
+
+        Rebuilds only per-layer 2D views and pointer alignments. Any layout
+        mismatch or validation failure delegates to the full ``apply`` path.
+        """
+        if not isinstance(prepared_state, _PreparedSinkLayout):
+            return self.apply(
+                query, attn_output, lse, sink_key, scale, num_tokens, num_heads, num_kv_heads, head_dim
+            )
+        if not all(isinstance(t, torch.Tensor) for t in (query, attn_output, lse, sink_key)):
+            return self.apply(
+                query, attn_output, lse, sink_key, scale, num_tokens, num_heads, num_kv_heads, head_dim
+            )
+        prep = prepared_state
+        if (
+            num_tokens != prep.num_tokens
+            or num_heads != prep.num_heads
+            or num_kv_heads != prep.num_kv_heads
+            or head_dim != prep.head_dim
+            or scale != prep.args_tail[0]
+        ):
+            return self.apply(
+                query, attn_output, lse, sink_key, scale, num_tokens, num_heads, num_kv_heads, head_dim
+            )
+        try:
+            layout_sig = (
+                query.shape,
+                query.dtype,
+                query.device,
+                attn_output.shape,
+                attn_output.dtype,
+                attn_output.device,
+                lse.shape,
+                lse.dtype,
+                lse.device,
+                sink_key.shape,
+                sink_key.dtype,
+                sink_key.device,
+                prep.args_tail,
+                prep.grid,
+            )
+        except Exception:
+            return self.apply(
+                query, attn_output, lse, sink_key, scale, num_tokens, num_heads, num_kv_heads, head_dim
+            )
+        if layout_sig != prep.layout_sig or not (
+            query.is_contiguous()
+            and attn_output.is_contiguous()
+            and lse.is_contiguous()
+            and sink_key.is_contiguous()
+        ):
+            return self.apply(
+                query, attn_output, lse, sink_key, scale, num_tokens, num_heads, num_kv_heads, head_dim
+            )
+        try:
+            q2d = query.view(prep.num_rows, prep.head_dim)
+            out2d = attn_output.view(prep.num_rows, prep.head_dim)
+            lse2d = lse.view(prep.num_tokens, prep.num_heads)
+        except Exception:
+            return self.apply(
+                query, attn_output, lse, sink_key, scale, num_tokens, num_heads, num_kv_heads, head_dim
+            )
+        if self._runner is None:
+            self._runner = CachedTritonRunner(_triton_sink_apply)
+        args = (q2d, out2d, sink_key, lse2d, *prep.args_tail)
+        cache_key = (
+            prep.static_key,
+            *_sink_tensor_alignments(q2d, out2d, sink_key, lse2d),
+        )
+        if self._direct_runner is not None and self._direct_key == cache_key:
+            try:
+                _launch_cached_runner(self._direct_runner, args, prep.stream_id)
+                return True
+            except Exception:
+                self._direct_runner = None
+                self._direct_key = None
+        if not self._runner.run_cached(*args, grid=prep.grid, cache_key=cache_key):
+            self._runner(*args, grid=prep.grid, cache_key=cache_key)
+        runner = self._runner.cached_runner(grid=prep.grid, cache_key=cache_key)
         if runner is not None:
             self._direct_runner = runner
             self._direct_key = cache_key
