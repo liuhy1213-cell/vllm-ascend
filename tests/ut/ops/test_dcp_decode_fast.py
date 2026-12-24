@@ -59,11 +59,23 @@ class _RecordingJIT:
         return launch
 
 
-def _make_pcp_group(world_size=2):
+class _FakeWork:
+    def __init__(self, name="work"):
+        self.name = name
+        self.wait_calls = 0
+
+    def wait(self):
+        self.wait_calls += 1
+
+
+def _make_pcp_group(world_size=2, base=None):
+    device_group = SimpleNamespace() if base is not None else object()
+    if base is not None:
+        device_group._allgather_base = base
     group = SimpleNamespace(
         world_size=world_size,
         unique_name="pcp_test",
-        device_group=object(),
+        device_group=device_group,
     )
     group.all_gather = Mock(side_effect=AssertionError("fast path must call dist.all_gather_into_tensor"))
     return group
@@ -226,6 +238,13 @@ def test_cached_runner_uncacheable_argument_always_uses_normal_launch():
 # ---------------------------------------------------------------------------
 
 
+def test_flat_layout_math_matches_row_elems():
+    for tokens, heads, dim in ((1, 12, 128), (4, 12, 128), (16, 2, 128)):
+        assert fast._row_elems(tokens, heads, dim) == tokens * heads * (dim + 2)
+        assert fast._row_elems(tokens, heads, dim) % 2 == 0
+        assert fast._send_lse_offset(tokens, heads, dim) == tokens * heads * dim // 2
+
+
 def test_fast_decode_merge_eligible_baseline(monkeypatch):
     _patch_fast_environment(monkeypatch)
     pcp_group = _make_pcp_group(world_size=2)
@@ -240,6 +259,21 @@ def test_fast_decode_merge_eligible_baseline(monkeypatch):
     # T=1 covers the single-request decode shape.
     one_out, one_lse = _make_fast_inputs(1, 12, 128)
     assert helper.is_eligible(one_out, one_lse)
+    # T=16 is the largest fast decode batch.
+    max_out, max_lse = _make_fast_inputs(fast._MAX_FAST_DECODE_TOKENS, 12, 128)
+    assert helper.is_eligible(max_out, max_lse)
+
+
+def test_shape_is_eligible_matrix():
+    assert fast.FastDcpDecodeMerge.shape_is_eligible(1, 12, 128)
+    assert not fast.FastDcpDecodeMerge.shape_is_eligible(0, 12, 128)
+    assert not fast.FastDcpDecodeMerge.shape_is_eligible(fast._MAX_FAST_DECODE_TOKENS + 1, 12, 128)
+    assert not fast.FastDcpDecodeMerge.shape_is_eligible(1, 0, 128)
+    assert not fast.FastDcpDecodeMerge.shape_is_eligible(1, 12, 0)
+    assert not fast.FastDcpDecodeMerge.shape_is_eligible(1, 12, 127)
+    assert not fast.FastDcpDecodeMerge.shape_is_eligible(1, 12, fast._MAX_FAST_HEAD_DIM + 1)
+    assert not fast.FastDcpDecodeMerge.shape_is_eligible(1, 12, 128, torch.float16)
+    assert not fast.FastDcpDecodeMerge.shape_is_eligible(1, 12, 128, lse_dtype=torch.float16)
 
 
 @pytest.mark.parametrize(
@@ -255,6 +289,7 @@ def test_fast_decode_merge_eligible_baseline(monkeypatch):
         ("token_count", 0),
         ("token_count", fast._MAX_FAST_DECODE_TOKENS + 1),
         ("head_dim", fast._MAX_FAST_HEAD_DIM + 1),
+        ("head_dim", 127),
         ("output_dtype", torch.float16),
         ("lse_dtype", torch.float16),
         ("lse_shape", "flat"),
@@ -324,36 +359,352 @@ def test_fast_decode_merge_default_capturing_and_compiling(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Fused sink eligibility
+# ---------------------------------------------------------------------------
+
+
+def _sink_bundle(num_tokens=2, num_heads=12, num_kv_heads=2, head_dim=128, dtype=torch.bfloat16):
+    query = torch.randn(num_tokens, num_heads, head_dim, dtype=dtype)
+    sink_key = torch.randn(num_kv_heads, head_dim, dtype=torch.float32)
+    return (query, sink_key, 0.125, num_kv_heads)
+
+
+@pytest.mark.parametrize("num_kv_heads", [1, 2])
+def test_fused_sink_eligible_baseline(monkeypatch, num_kv_heads):
+    monkeypatch.setattr(fast, "_is_npu_device", lambda device: True)
+    query, sink_key, scale, nkv = _sink_bundle(num_kv_heads=num_kv_heads)
+    assert fast.FastDcpDecodeMerge.fused_sink_eligible(query, sink_key, scale, 12, nkv, 2)
+    # bf16/fp16 sink keys are accepted too.
+    for dtype in (torch.bfloat16, torch.float16):
+        assert fast.FastDcpDecodeMerge.fused_sink_eligible(query, sink_key.to(dtype), scale, 12, nkv, 2)
+
+
+def test_fused_sink_eligible_rejects_cpu_device(monkeypatch):
+    query, sink_key, scale, nkv = _sink_bundle()
+    assert not fast.FastDcpDecodeMerge.fused_sink_eligible(query, sink_key, scale, 12, nkv, 2)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "non_contiguous_query",
+        "non_contiguous_sink",
+        "query_dtype",
+        "sink_dtype",
+        "sink_shape",
+        "kv_not_divisor",
+        "scale_bool",
+        "scale_str",
+        "zero_tokens",
+        "wrong_heads",
+        "wrong_tokens",
+        "non_tensor",
+        "odd_head_dim",
+    ],
+)
+def test_fused_sink_eligibility_rejections(monkeypatch, case):
+    monkeypatch.setattr(fast, "_is_npu_device", lambda device: True)
+    query, sink_key, scale, nkv = _sink_bundle()
+    num_tokens, num_heads, head_dim = 2, 12, 128
+    if case == "non_contiguous_query":
+        query = torch.randn(num_tokens, num_heads, head_dim * 2, dtype=torch.bfloat16)[..., ::2]
+    elif case == "non_contiguous_sink":
+        sink_key = torch.randn(nkv, head_dim * 2, dtype=torch.float32)[..., ::2]
+    elif case == "query_dtype":
+        query = query.float()
+    elif case == "sink_dtype":
+        sink_key = sink_key.to(torch.int32)
+    elif case == "sink_shape":
+        sink_key = torch.randn(nkv, head_dim + 1, dtype=torch.float32)
+    elif case == "kv_not_divisor":
+        nkv = 5
+        sink_key = torch.randn(nkv, head_dim, dtype=torch.float32)
+    elif case == "scale_bool":
+        scale = True
+    elif case == "scale_str":
+        scale = "0.1"
+    elif case == "zero_tokens":
+        query = torch.empty(0, num_heads, head_dim, dtype=torch.bfloat16)
+        num_tokens = 0
+    elif case == "wrong_heads":
+        num_heads = 10
+    elif case == "wrong_tokens":
+        num_tokens = 3
+    elif case == "non_tensor":
+        query = object()
+    elif case == "odd_head_dim":
+        query = torch.randn(num_tokens, num_heads, 127, dtype=torch.bfloat16)
+        sink_key = torch.randn(nkv, 127, dtype=torch.float32)
+    assert not fast.FastDcpDecodeMerge.fused_sink_eligible(query, sink_key, scale, num_heads, nkv, num_tokens)
+
+
+# ---------------------------------------------------------------------------
+# _CachedAllGather
+# ---------------------------------------------------------------------------
+
+
+def test_cached_all_gather_uses_cached_base_and_reused_options(monkeypatch):
+    works = [_FakeWork("a"), _FakeWork("b"), _FakeWork("c")]
+    base = Mock(side_effect=works)
+    group = SimpleNamespace(_allgather_base=base)
+    gather = fast._CachedAllGather(group)
+    recv = torch.empty(2, 8, dtype=torch.bfloat16)
+    send = torch.empty(1, 8, dtype=torch.bfloat16)
+
+    work = gather.start(recv, send)
+    assert work is works[0]
+    assert base.call_count == 1
+    args = base.call_args[0]
+    assert args[0] is recv and args[1] is send
+    opts = args[2]
+    assert opts.asyncOp is True
+    gather.finish(work)
+    assert works[0].wait_calls == 1
+    assert gather.fallback_calls == 0
+
+    work2 = gather.start(recv, send)
+    assert work2 is works[1]
+    assert base.call_count == 2
+    assert base.call_args[0][2] is opts  # reused options object
+    gather.finish(work2)
+    assert works[1].wait_calls == 1
+
+    work3 = gather.start(recv, send)
+    gather.finish(work3)
+    assert len(base.call_args_list) == 3
+
+
+def test_cached_all_gather_run_is_start_plus_finish():
+    work = _FakeWork()
+    group = SimpleNamespace(_allgather_base=Mock(return_value=work))
+    gather = fast._CachedAllGather(group)
+    recv = torch.empty(2, 8)
+    send = torch.empty(1, 8)
+    gather.run(recv, send)
+    assert work.wait_calls == 1
+
+
+def test_cached_all_gather_fallback_when_base_missing(monkeypatch):
+    fallback_work = _FakeWork("fallback")
+    calls = []
+
+    def fake_gather(recv, send, group=None, async_op=False):
+        calls.append((recv, send, group, async_op))
+        return fallback_work
+
+    monkeypatch.setattr(fast.dist, "all_gather_into_tensor", fake_gather)
+    group = object()
+    gather = fast._CachedAllGather(group)
+    recv = torch.empty(2, 8, dtype=torch.bfloat16)
+    send = torch.empty(1, 8, dtype=torch.bfloat16)
+    work = gather.start(recv, send)
+    assert work is fallback_work
+    assert calls == [(recv, send, group, True)]
+    gather.finish(work)
+    assert fallback_work.wait_calls == 1
+    assert gather.fallback_calls == 1
+
+
+def test_cached_all_gather_fallback_on_base_exception_no_double_collective(monkeypatch):
+    fallback_works = [_FakeWork("f1"), _FakeWork("f2")]
+    base = Mock(side_effect=RuntimeError("unsupported"))
+    group = SimpleNamespace(_allgather_base=base)
+    dist_calls = []
+
+    def fake_gather(recv, send, group=None, async_op=False):
+        dist_calls.append((recv, send, group, async_op))
+        return fallback_works[len(dist_calls) - 1]
+
+    monkeypatch.setattr(fast.dist, "all_gather_into_tensor", fake_gather)
+    gather = fast._CachedAllGather(group)
+    recv = torch.empty(2, 8, dtype=torch.bfloat16)
+    send = torch.empty(1, 8, dtype=torch.bfloat16)
+
+    work = gather.start(recv, send)
+    assert base.call_count == 1
+    assert len(dist_calls) == 1  # a single collective, not a retried double
+    gather.finish(work)
+    assert fallback_works[0].wait_calls == 1
+
+    # The failed private entrypoint stays invalidated.
+    work2 = gather.start(recv, send)
+    assert base.call_count == 1
+    assert len(dist_calls) == 2
+    gather.finish(work2)
+    assert fallback_works[1].wait_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# PrefillKVGather
+# ---------------------------------------------------------------------------
+
+
+def _patch_prefill_env(monkeypatch, *, a5=True, cores=64):
+    monkeypatch.setattr(fast, "_is_npu_device", lambda device: True)
+    monkeypatch.setattr(fast, "is_950", lambda: a5)
+    monkeypatch.setattr(fast, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(fast, "get_vectorcore_num", lambda: cores)
+
+
+def _prefill_inputs(num_rows=6, src_rows=8, kv_heads=2, head_dim=128, idx_dtype=torch.int64):
+    key = torch.randn(src_rows, kv_heads, head_dim, dtype=torch.bfloat16)
+    value = torch.randn(src_rows, kv_heads, head_dim, dtype=torch.bfloat16)
+    indices = torch.tensor([0, 2, 5, 1, 3, 2], dtype=idx_dtype)[:num_rows]
+    return key, value, indices
+
+
+@pytest.mark.parametrize("idx_dtype", [torch.int32, torch.int64])
+def test_prefill_kv_gather_argument_parity_and_reuse(monkeypatch, idx_dtype):
+    _patch_prefill_env(monkeypatch)
+    monkeypatch.setattr(fast, "_current_raw_stream", lambda device: 9090)
+    kernel = _RecordingJIT()
+    monkeypatch.setattr(fast, "_gather_kv_rows_kernel", kernel)
+    key, value, indices = _prefill_inputs(idx_dtype=idx_dtype)
+    gather = fast.PrefillKVGather()
+
+    result = gather.run(key, value, indices)
+    assert result is not None
+    k_out, v_out = result
+    num_rows, kv_elems = 6, 2 * 128
+    assert k_out.shape == (6, 2, 128) and v_out.shape == (6, 2, 128)
+    assert k_out.dtype == torch.bfloat16 and v_out.dtype == torch.bfloat16
+    assert k_out.is_contiguous() and v_out.is_contiguous()
+    assert k_out.data_ptr() != v_out.data_ptr()
+
+    assert len(kernel.normal_launches) == 1
+    grid, args = kernel.normal_launches[0]
+    block_elems = fast._next_power_of_2(kv_elems)
+    expected_grid = (min(num_rows, 64), 1, 1)
+    assert grid == expected_grid
+    assert len(args) == 8
+    assert args[0] is key and args[1] is value
+    assert args[2] is k_out and args[3] is v_out
+    assert args[4] is indices
+    assert args[5:] == (num_rows, kv_elems, block_elems)
+
+    # Second call reuses the cached specialization once the layout is stable.
+    result2 = gather.run(key, value, indices)
+    assert result2 is not None
+    assert len(gather._runner._runners) == 1
+    assert gather._runner.cache_misses == 1
+    assert len(kernel.normal_launches) == 1
+    assert len(kernel.runner_launches) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "non_contiguous_key",
+        "non_contiguous_value",
+        "non_contiguous_indices",
+        "bad_indices_dtype",
+        "indices_2d",
+        "shape_mismatch",
+        "dtype_mismatch",
+        "zero_rows",
+        "zero_src_rows",
+        "kv_elems_bound",
+        "row_bound",
+        "total_elems_bound",
+        "not_a5",
+        "non_tensor",
+    ],
+)
+def test_prefill_kv_gather_rejections(monkeypatch, case):
+    _patch_prefill_env(monkeypatch)
+    key, value, indices = _prefill_inputs()
+    if case == "non_contiguous_key":
+        key = torch.randn(8, 2, 256, dtype=torch.bfloat16)[..., ::2]
+    elif case == "non_contiguous_value":
+        value = torch.randn(8, 2, 256, dtype=torch.bfloat16)[..., ::2]
+    elif case == "non_contiguous_indices":
+        indices = torch.arange(12, dtype=torch.int64)[::2]
+        assert not indices.is_contiguous()
+    elif case == "bad_indices_dtype":
+        indices = indices.to(torch.float32)
+    elif case == "indices_2d":
+        indices = indices.view(2, 3)
+    elif case == "shape_mismatch":
+        value = torch.randn(7, 2, 128, dtype=torch.bfloat16)
+    elif case == "dtype_mismatch":
+        value = value.float()
+    elif case == "zero_rows":
+        indices = torch.empty(0, dtype=torch.int64)
+    elif case == "zero_src_rows":
+        key = torch.empty(0, 2, 128, dtype=torch.bfloat16)
+        value = torch.empty(0, 2, 128, dtype=torch.bfloat16)
+    elif case == "kv_elems_bound":
+        monkeypatch.setattr(fast, "_MAX_FAST_KV_ELEMS", 16)
+    elif case == "row_bound":
+        monkeypatch.setattr(fast, "_MAX_FAST_PREFILL_ROWS", 3)
+    elif case == "total_elems_bound":
+        monkeypatch.setattr(fast, "_MAX_FAST_KV_TOTAL_ELEMS", 100)
+    elif case == "not_a5":
+        monkeypatch.setattr(fast, "is_950", lambda: False)
+    elif case == "non_tensor":
+        key = object()
+    assert not fast.PrefillKVGather.is_eligible(key, value, indices)
+    gather = fast.PrefillKVGather()
+    assert gather.run(key, value, indices) is None
+
+
+def test_prefill_kv_gather_rejects_cpu_device_without_patching(monkeypatch):
+    monkeypatch.setattr(fast, "is_950", lambda: True)
+    key = torch.randn(4, 2, 16, dtype=torch.bfloat16)
+    value = torch.randn(4, 2, 16, dtype=torch.bfloat16)
+    indices = torch.tensor([0, 1], dtype=torch.int64)
+    assert not fast.PrefillKVGather.is_eligible(key, value, indices)
+    assert fast.PrefillKVGather().run(key, value, indices) is None
+
+
+# ---------------------------------------------------------------------------
 # FastDcpDecodeMerge merge flow
 # ---------------------------------------------------------------------------
 
 
-def _setup_merge(monkeypatch, *, world_size=2, num_tokens=2, num_heads=12, head_dim=128):
+def _setup_merge(
+    monkeypatch,
+    *,
+    world_size=2,
+    num_tokens=2,
+    num_heads=12,
+    head_dim=128,
+    base=None,
+):
     _patch_fast_environment(monkeypatch)
     monkeypatch.setattr(fast, "_current_raw_stream", lambda device: 7070)
     pack_kernel = _RecordingJIT()
     combine_kernel = _RecordingJIT()
-    monkeypatch.setattr(fast, "_pack_dcp_output_lse_kernel", pack_kernel)
-    monkeypatch.setattr(fast, "_fused_dcp_lse_combine_bf16_lse_kernel", combine_kernel)
-    pcp_group = _make_pcp_group(world_size=world_size)
+    monkeypatch.setattr(fast, "_pack_dcp_output_fp32_lse_kernel", pack_kernel)
+    monkeypatch.setattr(fast, "_fused_dcp_lse_combine_fp32_lse_kernel", combine_kernel)
+    pcp_group = _make_pcp_group(world_size=world_size, base=base)
     helper = fast.FastDcpDecodeMerge(pcp_group, 1, pcp_group.device_group)
     attn_output, lse = _make_fast_inputs(num_tokens, num_heads, head_dim)
     return helper, pcp_group, pack_kernel, combine_kernel, attn_output, lse
 
 
-def test_fast_decode_merge_direct_all_gather_layout_and_workspace_reuse(monkeypatch):
+def test_fast_decode_merge_flat_layout_workspace_reuse_and_args(monkeypatch):
     helper, pcp_group, pack_kernel, combine_kernel, attn_output, lse = _setup_merge(monkeypatch)
     gather_calls = []
+    works = []
 
     def fake_gather(recv, send, group=None, async_op=False):
-        gather_calls.append((recv, send, group, async_op))
+        recv_t = recv
+        send_t = send
+        work = _FakeWork("gather")
+        gathers.append((recv_t, send_t, group, async_op, work))
+        return work
 
+    gathers = []
     monkeypatch.setattr(fast.dist, "all_gather_into_tensor", fake_gather)
 
     num_tokens, num_heads, head_dim = attn_output.shape
+    total_rows = num_tokens * num_heads
+    row_elems = total_rows * (head_dim + 2)
     result = helper.merge(attn_output, lse, scatter_size=1, capturing=False, compiling=False)
     assert result is not None
-    output1, lse1 = result
+    output1, lse1, sink_fused1 = result
+    assert sink_fused1 is False
 
     workspace = next(iter(helper._workspaces.values()))
     assert workspace.output is output1
@@ -362,38 +713,44 @@ def test_fast_decode_merge_direct_all_gather_layout_and_workspace_reuse(monkeypa
     assert output1.dtype == torch.bfloat16
     assert lse1.shape == (num_tokens, num_heads, 1)
     assert lse1.dtype == torch.float32
-    assert workspace.send.shape == (1, num_heads, num_tokens, head_dim + 4)
-    assert workspace.send.dtype == torch.bfloat16
-    assert workspace.recv.shape == (2, num_heads, num_tokens, head_dim + 4)
-    assert workspace.recv.dtype == torch.bfloat16
-    assert workspace.send.is_contiguous() and workspace.recv.is_contiguous()
+    assert workspace.send.shape == (1, row_elems)
+    assert workspace.recv.shape == (2, row_elems)
+    assert workspace.send.dtype == torch.bfloat16 and workspace.send.is_contiguous()
+    assert workspace.recv.dtype == torch.bfloat16 and workspace.recv.is_contiguous()
+    assert workspace.send_f32.shape == (1, row_elems // 2)
+    assert workspace.send_f32.dtype == torch.float32
+    assert workspace.recv_f32.shape == (2, row_elems // 2)
+    assert workspace.recv_f32.dtype == torch.float32
+    assert workspace.send_f32.data_ptr() == workspace.send.data_ptr()
+    assert workspace.recv_f32.data_ptr() == workspace.recv.data_ptr()
+    assert workspace.stream_id == 7070
+    assert workspace.grid == (min(total_rows, 64), 1, 1)
 
-    assert len(gather_calls) == 1
-    recv, send, group, async_op = gather_calls[0]
+    assert len(gathers) == 1
+    recv, send, group, async_op, work = gathers[0]
     assert recv is workspace.recv
     assert send is workspace.send
     assert group is pcp_group.device_group
-    assert async_op is False
+    assert async_op is True
+    assert work.wait_calls == 1
     pcp_group.all_gather.assert_not_called()
 
-    # Pack kernel positional argument order and constexprs.
+    # Pack kernel positional argument order: flat send + raw fp32 LSE.
     assert len(pack_kernel.normal_launches) == 1
     pack_grid, pack_args = pack_kernel.normal_launches[0]
-    assert pack_grid == (min(num_tokens * num_heads, 64), 1, 1)
+    assert pack_grid == (min(total_rows, 64), 1, 1)
     expected_pack = (
         attn_output,
         lse,
         workspace.send,
+        workspace.send_f32,
         *attn_output.stride(),
         lse.stride(0),
         lse.stride(1),
-        *workspace.send.stride(),
-        num_heads,
+        fast._send_lse_offset(num_tokens, num_heads, head_dim),
         head_dim,
         num_heads,
-        num_tokens * num_heads,
-        False,
-        4,
+        total_rows,
         fast._next_power_of_2(head_dim),
     )
     assert len(pack_args) == len(expected_pack)
@@ -403,23 +760,33 @@ def test_fast_decode_merge_direct_all_gather_layout_and_workspace_reuse(monkeypa
         else:
             assert actual == expected
 
-    # Combine kernel positional argument order and constexprs.
+    # Combine kernel positional argument order (no sink variant).
     assert len(combine_kernel.normal_launches) == 1
     combine_grid, combine_args = combine_kernel.normal_launches[0]
-    assert combine_grid == (min(num_tokens * num_heads, 64), 1, 1)
+    assert combine_grid == (min(total_rows, 64), 1, 1)
     expected_combine = (
         workspace.recv,
+        workspace.recv_f32,
         workspace.output,
         workspace.lse,
-        *workspace.recv.stride(),
+        workspace.recv,
+        workspace.recv,
+        0.0,
+        workspace.recv.stride(0),
+        workspace.recv_f32.stride(0),
+        fast._send_lse_offset(num_tokens, num_heads, head_dim),
         *workspace.output.stride(),
         workspace.lse.stride(0),
         workspace.lse.stride(1),
         head_dim,
         num_heads,
-        num_tokens * num_heads,
+        1,
+        total_rows,
         2,
         fast._next_power_of_2(head_dim),
+        False,
+        False,
+        1,
     )
     assert len(combine_args) == len(expected_combine)
     for actual, expected in zip(combine_args, expected_combine):
@@ -432,8 +799,8 @@ def test_fast_decode_merge_direct_all_gather_layout_and_workspace_reuse(monkeypa
     # launch and no new allocation.
     result2 = helper.merge(attn_output, lse, scatter_size=1, capturing=False, compiling=False)
     assert result2 is not None
-    output2, lse2 = result2
-    assert output2 is output1 and lse2 is lse1
+    output2, lse2, sink_fused2 = result2
+    assert output2 is output1 and lse2 is lse1 and sink_fused2 is False
     assert len(helper._workspaces) == 1
     assert len(pack_kernel.normal_launches) == 1
     assert len(combine_kernel.normal_launches) == 1
@@ -441,9 +808,10 @@ def test_fast_decode_merge_direct_all_gather_layout_and_workspace_reuse(monkeypa
     assert len(combine_kernel.runner_launches) == 1
     assert pack_kernel.runner_launches[0][2] == 7070
     assert combine_kernel.runner_launches[0][2] == 7070
-    assert len(gather_calls) == 2
-    assert gather_calls[1][0] is workspace.recv
-    assert gather_calls[1][1] is workspace.send
+    assert len(gathers) == 2
+    assert gathers[1][0] is workspace.recv
+    assert gathers[1][1] is workspace.send
+    assert gathers[1][4].wait_calls == 1
 
     # A new token count gets a separate workspace and specialization.
     larger_output, larger_lse = _make_fast_inputs(num_tokens + 1, num_heads, head_dim)
@@ -453,6 +821,104 @@ def test_fast_decode_merge_direct_all_gather_layout_and_workspace_reuse(monkeypa
     assert len(helper._workspaces) == 2
     assert len(pack_kernel.normal_launches) == 2
     assert len(combine_kernel.normal_launches) == 2
+
+
+def test_fast_decode_merge_out_destination_strides(monkeypatch):
+    helper, pcp_group, pack_kernel, combine_kernel, attn_output, lse = _setup_merge(monkeypatch)
+    monkeypatch.setattr(fast.dist, "all_gather_into_tensor", lambda *a, **k: _FakeWork())
+    num_tokens, num_heads, head_dim = attn_output.shape
+    destination = torch.empty(num_tokens + 3, num_heads, head_dim, dtype=torch.bfloat16)
+    out = destination[1 : 1 + num_tokens]
+    assert out.is_contiguous()
+
+    output, lse_out, sink_fused = helper.merge(
+        attn_output, lse, scatter_size=1, capturing=False, compiling=False, out=out
+    )
+    assert output is out and sink_fused is False
+    assert lse_out is not out
+    combine_args = combine_kernel.normal_launches[0][1]
+    # output ptr (index 2) and output strides (indices 10..12).
+    assert combine_args[2] is out
+    assert combine_args[10:13] == out.stride()
+    workspace = next(iter(helper._workspaces.values()))
+    assert workspace.output is not output
+
+    # An ineligible out (non-contiguous bf16) falls back to workspace output.
+    bad_out = torch.empty(num_tokens, num_heads, head_dim * 2, dtype=torch.bfloat16)[..., ::2]
+    output2, lse2, _ = helper.merge(
+        attn_output, lse, scatter_size=1, capturing=False, compiling=False, out=bad_out
+    )
+    assert output2 is workspace.output and lse2 is workspace.lse
+
+
+def test_fast_decode_merge_sink_fused_and_runner_separation(monkeypatch):
+    helper, pcp_group, pack_kernel, combine_kernel, attn_output, lse = _setup_merge(monkeypatch)
+    monkeypatch.setattr(fast.dist, "all_gather_into_tensor", lambda *a, **k: _FakeWork())
+    num_tokens, num_heads, head_dim = attn_output.shape
+    query, sink_key, scale, nkv = _sink_bundle(num_tokens, num_heads, 2, head_dim)
+    sink = (query, sink_key, scale, nkv)
+
+    output, lse_out, sink_fused = helper.merge(
+        attn_output, lse, scatter_size=1, capturing=False, compiling=False, sink=sink
+    )
+    assert sink_fused is True
+    assert output is next(iter(helper._workspaces.values())).output
+    assert len(combine_kernel.normal_launches) == 1
+    args = combine_kernel.normal_launches[0][1]
+    assert args[4] is query
+    assert args[5] is sink_key
+    assert args[6] == scale
+    assert args[17] == nkv
+    assert args[21:] == (True, False, num_heads // nkv)
+
+    assert helper._combine_runner is None
+    assert helper._sink_combine_runner is not None
+    sink_runner = helper._sink_combine_runner
+    assert sink_runner.cache_misses == 1
+
+    # Non-sink merge uses a separate runner and its own cached specialization.
+    output3, lse3, sink_fused3 = helper.merge(
+        attn_output, lse, scatter_size=1, capturing=False, compiling=False
+    )
+    assert sink_fused3 is False and output3 is output and lse3 is lse_out
+    assert helper._combine_runner is not None
+    assert helper._combine_runner is not sink_runner
+    assert helper._combine_runner.cache_misses == 1
+    assert len(combine_kernel.normal_launches) == 2
+
+    # Second sink merge hits the sink runner cache directly.
+    output4, _, sink_fused4 = helper.merge(
+        attn_output, lse, scatter_size=1, capturing=False, compiling=False, sink=sink
+    )
+    assert sink_fused4 is True and output4 is output
+    assert sink_runner.cache_misses == 1
+    sink_hits = [
+        launch for launch in combine_kernel.runner_launches
+    ]
+    assert len(sink_hits) >= 1
+
+
+def test_fast_decode_merge_ineligible_sink_falls_back_without_fusing(monkeypatch):
+    helper, pcp_group, pack_kernel, combine_kernel, attn_output, lse = _setup_merge(monkeypatch)
+    monkeypatch.setattr(fast.dist, "all_gather_into_tensor", lambda *a, **k: _FakeWork())
+    query, sink_key, scale, nkv = _sink_bundle()
+    bad_sink = (query.float(), sink_key, scale, nkv)
+    result = helper.merge(
+        attn_output, lse, scatter_size=1, capturing=False, compiling=False, sink=bad_sink
+    )
+    assert result is not None
+    _, _, sink_fused = result
+    assert sink_fused is False
+    args = combine_kernel.normal_launches[0][1]
+    assert args[4] is not query and args[5] is not sink_key
+    assert args[21:] == (False, False, 1)
+
+    # An ineligible shape still returns None before any collective even with sink.
+    gather = Mock(side_effect=AssertionError("no collective on eligibility failure"))
+    monkeypatch.setattr(fast.dist, "all_gather_into_tensor", gather)
+    bad_output = attn_output.float()
+    assert helper.merge(bad_output, lse, scatter_size=1, capturing=False, compiling=False, sink=_sink_bundle()) is None
+    gather.assert_not_called()
 
 
 def test_fast_decode_merge_returns_none_before_collective(monkeypatch):
@@ -470,6 +936,66 @@ def test_fast_decode_merge_returns_none_before_collective(monkeypatch):
     assert pack_kernel.normal_launches == []
     assert combine_kernel.normal_launches == []
     assert helper._workspaces == {}
+
+
+def test_fast_decode_merge_prepare_launch_finish_overlap_api(monkeypatch):
+    helper, pcp_group, pack_kernel, combine_kernel, attn_output, lse = _setup_merge(monkeypatch)
+    gathers = []
+
+    def fake_gather(recv, send, group=None, async_op=False):
+        work = _FakeWork("overlap")
+        gathers.append((recv, send, group, async_op, work))
+        return work
+
+    monkeypatch.setattr(fast.dist, "all_gather_into_tensor", fake_gather)
+    query, sink_key, scale, nkv = _sink_bundle()
+    sink = (query, sink_key, scale, nkv)
+
+    ws = helper.prepare(attn_output, lse, sink)
+    assert ws is not None
+    assert len(pack_kernel.normal_launches) == 1
+    assert gathers == []
+    work = helper.launch_all_gather_workspace(ws)
+    assert work is gathers[0][4]
+    assert gathers[0][3] is True
+    # Nothing waited or combined yet, so overlap can defer finish.
+    assert work.wait_calls == 0
+    assert combine_kernel.normal_launches == []
+
+    output, lse_out, sink_fused = helper.finish_workspace(ws, sink=sink, out=None)
+    assert sink_fused is True
+    assert work.wait_calls == 1
+    assert len(combine_kernel.normal_launches) == 1
+    assert output is ws.output and lse_out is ws.lse
+
+    # prepare() rejects ineligible inputs before any collective or pack.
+    assert helper.prepare(attn_output.float(), lse) is None
+    assert len(gathers) == 1
+    assert len(pack_kernel.normal_launches) == 1
+
+
+def test_fast_decode_merge_grid_and_device_props_cached_once(monkeypatch):
+    _patch_fast_environment(monkeypatch)
+    monkeypatch.setattr(fast, "_current_raw_stream", lambda device: 7070)
+    init_calls = []
+    core_calls = []
+    monkeypatch.setattr(fast, "init_device_properties_triton", lambda: init_calls.append(1))
+    monkeypatch.setattr(fast, "get_vectorcore_num", lambda: core_calls.append(1) or 64)
+    pack_kernel = _RecordingJIT()
+    combine_kernel = _RecordingJIT()
+    monkeypatch.setattr(fast, "_pack_dcp_output_fp32_lse_kernel", pack_kernel)
+    monkeypatch.setattr(fast, "_fused_dcp_lse_combine_fp32_lse_kernel", combine_kernel)
+    monkeypatch.setattr(fast.dist, "all_gather_into_tensor", lambda *a, **k: _FakeWork())
+    pcp_group = _make_pcp_group()
+    helper = fast.FastDcpDecodeMerge(pcp_group, 1, pcp_group.device_group)
+    attn_output, lse = _make_fast_inputs(2, 12, 128)
+
+    helper.merge(attn_output, lse, scatter_size=1, capturing=False, compiling=False)
+    helper.merge(attn_output, lse, scatter_size=1, capturing=False, compiling=False)
+    other_out, other_lse = _make_fast_inputs(1, 12, 128)
+    helper.merge(other_out, other_lse, scatter_size=1, capturing=False, compiling=False)
+    assert len(init_calls) == 1
+    assert len(core_calls) == 1
 
 
 def test_fast_decode_merge_a5_gate_and_disabled_flag(monkeypatch):

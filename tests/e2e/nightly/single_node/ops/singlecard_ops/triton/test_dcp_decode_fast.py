@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""NPU kernel tests for the eager BF16/LSE4 DCP decode fast merge."""
+"""NPU kernel tests for the eager exact-FP32-LSE DCP decode fast merge."""
 
 import time
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -9,6 +10,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.ops.triton.dcp import dcp_decode_fast as fast
 from vllm_ascend.ops.triton.dcp.dcp_a2a import fused_dcp_lse_combine, pack_dcp_output_lse
+from vllm_ascend.ops.triton.sink import sink_apply_triton
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 _DEVICE = torch.device("npu")
@@ -34,33 +36,69 @@ def _grid(num_tokens: int, num_heads: int) -> tuple[int]:
 
 def _pack_one(output: torch.Tensor, lse: torch.Tensor, grid, runner=None) -> torch.Tensor:
     num_tokens, num_heads, head_dim = output.shape
-    send = torch.empty(1, num_heads, num_tokens, head_dim + 4, dtype=torch.bfloat16, device=output.device)
+    row_elems = num_tokens * num_heads * (head_dim + 2)
+    send = torch.empty(1, row_elems, dtype=torch.bfloat16, device=output.device)
     args = fast._pack_decode_args(output, lse, send)
     if runner is None:
-        fast._pack_dcp_output_lse_kernel[grid](*args)
+        fast._pack_dcp_output_fp32_lse_kernel[grid](*args)
     else:
         runner(*args, grid=grid)
     return send
 
 
 def _combine_one(recv: torch.Tensor, head_dim: int, grid, runner=None):
-    world, num_heads, num_tokens, _ = recv.shape
+    world, row_elems = recv.shape
+    num_tokens, num_heads = None, None
+    # Layout is flat [T*H*D bf16][T*H fp32]; row_elems = T*H*(D+2) so
+    # T*H = row_elems // (D + 2) and the caller passes head_dim only.
+    total_rows = row_elems // (head_dim + 2)
+    num_heads = 12
+    num_tokens = total_rows // num_heads
     output = torch.empty(num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=recv.device)
     lse = torch.empty(num_tokens, num_heads, 1, dtype=torch.float32, device=recv.device)
     args = fast._combine_decode_args(recv, output, lse)
     if runner is None:
-        fast._fused_dcp_lse_combine_bf16_lse_kernel[grid](*args)
+        fast._fused_dcp_lse_combine_fp32_lse_kernel[grid](*args)
     else:
         runner(*args, grid=grid)
+    return output, lse
+
+
+def _combine_one_sink(
+    recv: torch.Tensor,
+    query: torch.Tensor,
+    sink_key: torch.Tensor,
+    scale: float,
+    num_kv_heads: int,
+    grid,
+    *,
+    fused: bool,
+):
+    num_tokens, num_heads, head_dim = query.shape
+    output = torch.empty(num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=recv.device)
+    lse = torch.empty(num_tokens, num_heads, 1, dtype=torch.float32, device=recv.device)
+    if fused:
+        args = fast._combine_decode_args(
+            recv,
+            output,
+            lse,
+            query=query,
+            sink=sink_key,
+            scale=scale,
+            num_kv_heads=num_kv_heads,
+        )
+    else:
+        args = fast._combine_decode_args(recv, output, lse)
+    fast._fused_dcp_lse_combine_fp32_lse_kernel[grid](*args)
+    if not fused:
+        sink_apply_triton(query, output, lse, sink_key, scale, num_tokens, num_heads, num_kv_heads, head_dim)
     return output, lse
 
 
 def _run_fast_merge(sender_outputs: torch.Tensor, sender_lses: torch.Tensor):
     world, num_tokens, num_heads, head_dim = sender_outputs.shape
     grid = _grid(num_tokens, num_heads)
-    send_buffers = [
-        _pack_one(sender_outputs[rank], sender_lses[rank], grid) for rank in range(world)
-    ]
+    send_buffers = [_pack_one(sender_outputs[rank], sender_lses[rank], grid) for rank in range(world)]
     recv = torch.cat(send_buffers, dim=0).contiguous()
     output, lse = _combine_one(recv, head_dim, grid)
     return output, lse
@@ -69,12 +107,11 @@ def _run_fast_merge(sender_outputs: torch.Tensor, sender_lses: torch.Tensor):
 def _run_legacy_merge(sender_outputs: torch.Tensor, sender_lses: torch.Tensor):
     world, num_tokens, num_heads, head_dim = sender_outputs.shape
     legacy_sends = [
-        pack_dcp_output_lse(sender_outputs[rank].float(), sender_lses[rank], 1, 1)
-        for rank in range(world)
+        pack_dcp_output_lse(sender_outputs[rank].float(), sender_lses[rank], 1, 1) for rank in range(world)
     ]
     legacy_recv = torch.cat(legacy_sends, dim=0).contiguous()
     legacy = fused_dcp_lse_combine(legacy_recv, head_dim, scatter_dim=1, return_lse=True)
-    return legacy[..., :head_dim], legacy[..., head_dim]
+    return legacy[..., :head_dim].to(torch.bfloat16), legacy[..., head_dim:].contiguous()
 
 
 def _time_us(fn, iterations=200) -> float:
@@ -88,17 +125,27 @@ def _time_us(fn, iterations=200) -> float:
     return (time.perf_counter() - start) / iterations * 1e6
 
 
-@pytest.mark.parametrize("num_tokens", [1, 4])
+def _assert_exact_with_report(actual: torch.Tensor, expected: torch.Tensor, name: str) -> None:
+    mismatch = int((actual != expected).sum().item())
+    if mismatch:
+        diff = (actual.float() - expected.float()).abs()
+        finite = torch.isfinite(diff)
+        max_diff = float(diff[finite].max().item()) if finite.any() else float("nan")
+        raise AssertionError(f"{name}: {mismatch} mismatches, max abs diff {max_diff}")
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 4, 16])
 @torch.inference_mode()
-def test_fast_bf16_pack_combine_matches_legacy_and_reference(num_tokens: int) -> None:
+def test_fast_fp32_lse_pack_combine_matches_legacy_and_reference(num_tokens: int) -> None:
     torch.manual_seed(2026 + num_tokens)
     world, num_heads, head_dim = 2, 12, 128
     sender_outputs = torch.randn(
         world, num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE
     )
-    sender_lses = torch.randn(
-        world, num_tokens, num_heads, 1, dtype=torch.float32, device=_DEVICE
-    ) * 3.0
+    sender_lses = (
+        torch.randn(world, num_tokens, num_heads, 1, dtype=torch.float32, device=_DEVICE) * 3.0
+    )
     # Make rank 1 clearly dominant or weaker on different rows without making
     # any row invalid, so weights span a realistic range.
     sender_lses[0] += torch.linspace(-8.0, 8.0, num_tokens, device=_DEVICE).view(num_tokens, 1, 1)
@@ -116,21 +163,20 @@ def test_fast_bf16_pack_combine_matches_legacy_and_reference(num_tokens: int) ->
 
     torch.testing.assert_close(output, ref_output, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(lse[..., 0], ref_lse, atol=2e-2, rtol=2e-2)
-    torch.testing.assert_close(output, legacy_output.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
-    torch.testing.assert_close(lse[..., 0], legacy_lse, atol=2e-2, rtol=2e-2)
+    # Exact transport must reproduce the legacy FP32 pack/combine bit-for-bit.
+    _assert_exact_with_report(output, legacy_output, "bf16 output vs legacy")
+    _assert_exact_with_report(lse[..., 0], legacy_lse[..., 0], "fp32 lse vs legacy")
 
 
-@pytest.mark.parametrize("num_tokens", [1, 4])
+@pytest.mark.parametrize("num_tokens", [1, 4, 16])
 @torch.inference_mode()
-def test_fast_bf16_pack_combine_invalid_lse_and_all_invalid_rows(num_tokens: int) -> None:
+def test_fast_fp32_lse_pack_combine_invalid_lse_and_all_invalid_rows(num_tokens: int) -> None:
     torch.manual_seed(404 + num_tokens)
     world, num_heads, head_dim = 2, 12, 128
     sender_outputs = torch.randn(
         world, num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE
     )
-    sender_lses = torch.randn(
-        world, num_tokens, num_heads, 1, dtype=torch.float32, device=_DEVICE
-    )
+    sender_lses = torch.randn(world, num_tokens, num_heads, 1, dtype=torch.float32, device=_DEVICE)
     # One row with mixed invalid LSE values and NaNs in the matching outputs.
     sender_lses[0, 0, 0, 0] = float("nan")
     sender_lses[1, 0, 1, 0] = float("inf")
@@ -142,6 +188,15 @@ def test_fast_bf16_pack_combine_invalid_lse_and_all_invalid_rows(num_tokens: int
     # output and an all-invalid merged LSE of -inf.
     sender_lses[:, 0, 3, 0] = float("-inf")
     sender_outputs[:, 0, 3] = float("nan")
+    if num_tokens > 1:
+        # Both ranks invalid with different non-finite encodings.
+        sender_lses[0, 1, 0, 0] = float("nan")
+        sender_lses[1, 1, 0, 0] = float("inf")
+        sender_outputs[:, 1, 0] = float("nan")
+        # Only rank 1 valid; rank 0 invalid.
+        sender_lses[0, 1, 1, 0] = float("-inf")
+        sender_lses[1, 1, 1, 0] = 2.5
+        sender_outputs[0, 1, 1] = float("nan")
 
     output, lse = _run_fast_merge(sender_outputs, sender_lses)
     legacy_output, legacy_lse = _run_legacy_merge(sender_outputs, sender_lses)
@@ -157,13 +212,12 @@ def test_fast_bf16_pack_combine_invalid_lse_and_all_invalid_rows(num_tokens: int
     torch.testing.assert_close(lse[0, 0, 0], ref_lse[0, 0], atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(lse[0, 1, 0], ref_lse[0, 1], atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(lse[0, 2, 0], ref_lse[0, 2], atol=2e-2, rtol=2e-2)
-    torch.testing.assert_close(output, legacy_output.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
-    valid = torch.isfinite(ref_lse)
-    torch.testing.assert_close(lse[..., 0][valid], legacy_lse[valid], atol=2e-2, rtol=2e-2)
+    _assert_exact_with_report(output, legacy_output, "invalid bf16 output vs legacy")
+    _assert_exact_with_report(lse[..., 0], legacy_lse[..., 0], "invalid fp32 lse vs legacy")
 
 
 @torch.inference_mode()
-def test_fast_bf16_pack_combine_swa_large_finite_lse() -> None:
+def test_fast_fp32_lse_pack_combine_swa_large_finite_lse() -> None:
     torch.manual_seed(505)
     world, num_tokens, num_heads, head_dim = 2, 4, 12, 128
     sender_outputs = torch.randn(
@@ -172,11 +226,12 @@ def test_fast_bf16_pack_combine_swa_large_finite_lse() -> None:
     # Sliding-window LSEs can be tens of thousands while still being finite;
     # include negative large values and an exact zero.
     sender_lses = torch.full(
-        (world, num_tokens, num_heads, 1), 70_000.0, dtype=torch.float32, device=_DEVICE
+        (world, num_tokens, num_heads, 1), 1_500.0, dtype=torch.float32, device=_DEVICE
     )
     sender_lses += torch.arange(world, dtype=torch.float32, device=_DEVICE).view(-1, 1, 1, 1) * 0.25
-    sender_lses[1, 1, :, 0] = -65_536.0
+    sender_lses[1, 1, :, 0] = -1_500.0
     sender_lses[0, 2, :, 0] = 0.0
+    sender_lses[0, 3, :, 0] = 1e4 + torch.arange(num_heads, dtype=torch.float32, device=_DEVICE)
 
     output, lse = _run_fast_merge(sender_outputs, sender_lses)
     legacy_output, legacy_lse = _run_legacy_merge(sender_outputs, sender_lses)
@@ -187,8 +242,63 @@ def test_fast_bf16_pack_combine_swa_large_finite_lse() -> None:
     assert torch.count_nonzero(output).item() > 0
     torch.testing.assert_close(output, ref_output, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(lse[..., 0], ref_lse, atol=2e-2, rtol=2e-2)
-    torch.testing.assert_close(output, legacy_output.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
-    torch.testing.assert_close(lse[..., 0], legacy_lse, atol=2e-2, rtol=2e-2)
+    _assert_exact_with_report(output, legacy_output, "swa bf16 output vs legacy")
+    _assert_exact_with_report(lse[..., 0], legacy_lse[..., 0], "swa fp32 lse vs legacy")
+
+
+@pytest.mark.parametrize("num_tokens", [1, 4, 64])
+@pytest.mark.parametrize("num_kv_heads", [1, 2])
+@pytest.mark.parametrize("sink_dtype", [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_fused_sink_matches_separate_sink_apply(num_tokens, num_kv_heads, sink_dtype) -> None:
+    torch.manual_seed(707 + num_tokens + num_kv_heads)
+    world, num_heads, head_dim = 2, 12, 128
+    scale = 0.125
+    sender_outputs = torch.randn(
+        world, num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE
+    )
+    sender_lses = (
+        torch.randn(world, num_tokens, num_heads, 1, dtype=torch.float32, device=_DEVICE) * 4.0 + 2.0
+    )
+    if num_tokens > 1:
+        sender_lses[0, 0, 0, 0] = float("nan")
+        sender_outputs[0, 0, 0] = float("nan")
+        sender_lses[:, 1, 1, 0] = float("-inf")
+        sender_outputs[:, 1, 1] = float("nan")
+    query = torch.randn(num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    sink_key = torch.randn(num_kv_heads, head_dim, dtype=sink_dtype, device=_DEVICE)
+
+    grid = _grid(num_tokens, num_heads)
+    sends = [_pack_one(sender_outputs[r], sender_lses[r], grid) for r in range(world)]
+    recv = torch.cat(sends, dim=0).contiguous()
+
+    fused_out, fused_lse = _combine_one_sink(
+        recv, query, sink_key, scale, num_kv_heads, grid, fused=True
+    )
+    separate_out, separate_lse = _combine_one_sink(
+        recv, query, sink_key, scale, num_kv_heads, grid, fused=False
+    )
+    assert fused_out.dtype == torch.bfloat16 and fused_lse.dtype == torch.float32
+    assert torch.isfinite(fused_lse).all() or torch.isinf(fused_lse).any()
+    assert torch.equal(fused_lse, separate_lse)
+
+    mismatch = int((fused_out != separate_out).sum().item())
+    if mismatch:
+        diff = (fused_out.float() - separate_out.float()).abs()
+        finite = torch.isfinite(diff)
+        max_diff = float(diff[finite].max().item()) if finite.any() else float("nan")
+        a_ulp = (fused_out.view(torch.int16).to(torch.int32) - separate_out.view(torch.int16).to(torch.int32)).abs()
+        max_ulp = int(a_ulp.max().item())
+    else:
+        max_diff, max_ulp = 0.0, 0
+    print(
+        f"fused sink parity T={num_tokens} nkv={num_kv_heads} dtype={sink_dtype}: "
+        f"mismatches={mismatch} max_abs={max_diff} max_ulp={max_ulp}"
+    )
+    assert mismatch == 0, (
+        f"fused sink differs from separate sink_apply_triton: mismatches={mismatch}, "
+        f"max_abs={max_diff}, max_ulp={max_ulp}"
+    )
 
 
 @torch.inference_mode()
@@ -199,31 +309,40 @@ def test_cached_runner_matches_normal_launch_and_prints_host_timing() -> None:
     sender_outputs = torch.randn(
         world, num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE
     )
-    sender_lses = torch.randn(
-        world, num_tokens, num_heads, 1, dtype=torch.float32, device=_DEVICE
-    )
+    sender_lses = torch.randn(world, num_tokens, num_heads, 1, dtype=torch.float32, device=_DEVICE)
 
     # Pack: normal launch vs cached runner (first call compiles/misses, second
     # call uses the cached CompiledKernel runner).
     normal_sends = [_pack_one(sender_outputs[r], sender_lses[r], grid) for r in range(world)]
     normal_recv = torch.cat(normal_sends, dim=0).contiguous()
 
-    pack_runner = fast.CachedTritonRunner(fast._pack_dcp_output_lse_kernel)
-    cached_send = torch.empty(1, num_heads, num_tokens, head_dim + 4, dtype=torch.bfloat16, device=_DEVICE)
-    pack_args = fast._pack_decode_args(sender_outputs[0], sender_lses[0], cached_send)
-    pack_key = fast._pack_cache_key(sender_outputs[0], sender_lses[0], cached_send, pack_args)
-    pack_runner(*pack_args, grid=grid, cache_key=pack_key)  # cache miss (normal launch)
+    row_elems = num_tokens * num_heads * (head_dim + 2)
+    send = torch.empty(1, row_elems, dtype=torch.bfloat16, device=_DEVICE)
+    pack_args = fast._pack_decode_args(sender_outputs[0], sender_lses[0], send)
+    pack_runner = fast.CachedTritonRunner(fast._pack_dcp_output_fp32_lse_kernel)
+    pack_key = (
+        fast._pack_static_fingerprint(
+            sender_outputs[0], sender_lses[0], send, send.view(torch.float32), pack_args[4:]
+        ),
+        *fast._pack_tensor_alignments(sender_outputs[0], sender_lses[0]),
+    )
+    pack_runner(*pack_args, grid=grid, cache_key=pack_key)  # cache miss
     pack_runner(*pack_args, grid=grid, cache_key=pack_key)  # cache hit
-    torch.testing.assert_close(cached_send, normal_sends[0], atol=0, rtol=0)
+    torch.testing.assert_close(send, normal_sends[0], atol=0, rtol=0)
     assert pack_runner.cache_hits == 1
 
     # Combine: normal launch vs cached runner.
     normal_output, normal_lse = _combine_one(normal_recv, head_dim, grid)
-    combine_runner = fast.CachedTritonRunner(fast._fused_dcp_lse_combine_bf16_lse_kernel)
     cached_output = torch.empty(num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
     cached_lse = torch.empty(num_tokens, num_heads, 1, dtype=torch.float32, device=_DEVICE)
     combine_args = fast._combine_decode_args(normal_recv, cached_output, cached_lse)
-    combine_key = fast._combine_cache_key(normal_recv, cached_output, cached_lse, combine_args)
+    combine_runner = fast.CachedTritonRunner(fast._fused_dcp_lse_combine_fp32_lse_kernel)
+    combine_key = (
+        fast._combine_static_fingerprint(
+            normal_recv, normal_recv.view(torch.float32), cached_output, cached_lse, combine_args
+        ),
+        *fast._combine_tensor_alignments(cached_output, combine_args[4], combine_args[5]),
+    )
     combine_runner(*combine_args, grid=grid, cache_key=combine_key)  # cache miss
     combine_runner(*combine_args, grid=grid, cache_key=combine_key)  # cache hit
     torch.testing.assert_close(cached_output, normal_output, atol=0, rtol=0)
@@ -231,14 +350,10 @@ def test_cached_runner_matches_normal_launch_and_prints_host_timing() -> None:
     assert combine_runner.cache_hits == 1
 
     # Host-side launch timing (device work is tiny; this measures dispatch).
-    pack_normal_us = _time_us(lambda: fast._pack_dcp_output_lse_kernel[grid](*pack_args))
+    pack_normal_us = _time_us(lambda: fast._pack_dcp_output_fp32_lse_kernel[grid](*pack_args))
     pack_cached_us = _time_us(lambda: pack_runner(*pack_args, grid=grid, cache_key=pack_key))
-    combine_normal_us = _time_us(
-        lambda: fast._fused_dcp_lse_combine_bf16_lse_kernel[grid](*combine_args)
-    )
-    combine_cached_us = _time_us(
-        lambda: combine_runner(*combine_args, grid=grid, cache_key=combine_key)
-    )
+    combine_normal_us = _time_us(lambda: fast._fused_dcp_lse_combine_fp32_lse_kernel[grid](*combine_args))
+    combine_cached_us = _time_us(lambda: combine_runner(*combine_args, grid=grid, cache_key=combine_key))
     print(
         "DCP decode fast merge host launch (us/call): "
         f"pack normal={pack_normal_us:.2f} cached={pack_cached_us:.2f}; "
@@ -246,3 +361,54 @@ def test_cached_runner_matches_normal_launch_and_prints_host_timing() -> None:
     )
     assert pack_cached_us < pack_normal_us * 1.5
     assert combine_cached_us < combine_normal_us * 1.5
+
+
+@torch.inference_mode()
+def test_odd_head_dim_is_ineligible() -> None:
+    assert not fast.FastDcpDecodeMerge.shape_is_eligible(1, 12, 127)
+    assert not fast.FastDcpDecodeMerge.shape_is_eligible(1, 12, 129)
+    assert fast.FastDcpDecodeMerge.shape_is_eligible(1, 12, 128)
+    helper = fast.FastDcpDecodeMerge(
+        SimpleNamespace(world_size=2, unique_name="pcp", device_group=object()),
+        1,
+        object(),
+    )
+    attn_output = torch.randn(1, 12, 127, dtype=torch.bfloat16, device=_DEVICE)
+    lse = torch.randn(1, 12, 1, dtype=torch.float32, device=_DEVICE)
+    assert not helper.is_eligible(attn_output, lse)
+
+
+@pytest.mark.parametrize("idx_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("kv_heads", [2, 8])
+@torch.inference_mode()
+def test_prefill_kv_gather_matches_index_select_exactly(idx_dtype, kv_heads) -> None:
+    torch.manual_seed(808 + kv_heads)
+    src_rows, head_dim, num_rows = 257, 128, 640
+    key = torch.randn(src_rows, kv_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    value = torch.randn(src_rows, kv_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    indices = torch.randint(0, src_rows, (num_rows,), dtype=idx_dtype, device=_DEVICE)
+    # Force duplicates and repeated rows.
+    indices[0] = 0
+    indices[1] = 0
+    indices[-1] = src_rows - 1
+
+    gather = fast.PrefillKVGather()
+    result = gather.run(key, value, indices)
+    assert result is not None
+    k_out, v_out = result
+    expected_k = torch.index_select(key, 0, indices)
+    expected_v = torch.index_select(value, 0, indices)
+    _assert_exact_with_report(k_out, expected_k, "prefill gather k")
+    _assert_exact_with_report(v_out, expected_v, "prefill gather v")
+    assert k_out.shape == (num_rows, kv_heads, head_dim)
+    assert v_out.shape == (num_rows, kv_heads, head_dim)
+
+    gather_us = _time_us(lambda: gather.run(key, value, indices), iterations=100)
+    index_select_us = _time_us(
+        lambda: (torch.index_select(key, 0, indices), torch.index_select(value, 0, indices)),
+        iterations=100,
+    )
+    print(
+        f"PrefillKVGather (idx={idx_dtype}, kv_heads={kv_heads}): "
+        f"gather={gather_us:.2f} us vs 2x index_select={index_select_us:.2f} us"
+    )

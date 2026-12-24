@@ -2,8 +2,10 @@
 
 import random
 import traceback
+from types import SimpleNamespace
 
 import torch
+import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch_npu
 from vllm.distributed.parallel_state import (
@@ -13,6 +15,7 @@ from vllm.distributed.parallel_state import (
 )
 
 from vllm_ascend.ops.triton.dcp import dcp_a2a, dcp_decode_fast
+from vllm_ascend.ops.triton.sink import sink_apply_triton
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.utils import enable_custom_op
 
@@ -32,9 +35,19 @@ def _reference_lse(lse: torch.Tensor) -> torch.Tensor:
     return torch.logsumexp(lse.masked_fill(~finite, float("-inf")), dim=0)
 
 
+def _assert_exact(actual: torch.Tensor, expected: torch.Tensor, what: str) -> None:
+    if not torch.equal(actual, expected):
+        diff = (actual.float() - expected.float()).abs()
+        finite = torch.isfinite(diff)
+        max_diff = float(diff[finite].max().item()) if finite.any() else float("nan")
+        mismatch = int((actual != expected).sum().item())
+        raise AssertionError(f"{what}: {mismatch} mismatches, max abs diff {max_diff}")
+
+
 @torch.inference_mode()
 def _worker(rank: int, world_size: int, port: int, result_queue: mp.SimpleQueue) -> None:
     dcp_group = None
+    decisions = {}
     try:
         torch_npu.npu.set_device(rank)
         init_device_properties_triton()
@@ -126,9 +139,9 @@ def _worker(rank: int, world_size: int, port: int, result_queue: mp.SimpleQueue)
             torch.testing.assert_close(combined, expected_combined, atol=1e-4, rtol=1e-4)
             torch.distributed.barrier(group=dcp_group.device_group)
 
-        # Eager fast BF16/LSE4 merge over the real 2-rank HCCL group, compared
-        # with the legacy FP32 PCP path and an independent reference.
-        for num_tokens in (1, 4):
+        # Eager fast exact-FP32-LSE merge over the real 2-rank HCCL group,
+        # compared with the legacy FP32 PCP path and an independent reference.
+        for num_tokens in (1, 4, 16):
             torch.manual_seed(9_000 + num_tokens)
             num_heads, head_dim = 12, 128
             sender_outputs = torch.randn(
@@ -154,6 +167,8 @@ def _worker(rank: int, world_size: int, port: int, result_queue: mp.SimpleQueue)
                 # Exercise invalid-LSE masking through a real collective too.
                 sender_lses[0, 0, 0, 0] = float("nan")
                 sender_outputs[0, 0, 0] = float("nan")
+                sender_lses[:, 1, 1, 0] = float("-inf")
+                sender_outputs[:, 1, 1] = float("nan")
 
             legacy = torch.ops.vllm.dcp_a2a_fused(
                 sender_outputs[rank].float(),
@@ -193,7 +208,8 @@ def _worker(rank: int, world_size: int, port: int, result_queue: mp.SimpleQueue)
                 compiling=False,
             )
             assert fast_result is not None
-            actual, actual_lse = fast_result
+            actual, actual_lse, sink_fused = fast_result
+            assert sink_fused is False
             assert actual.shape == (num_tokens, num_heads, head_dim)
             assert actual.dtype == torch.bfloat16 and actual.is_contiguous()
             assert actual_lse.shape == (num_tokens, num_heads, 1)
@@ -203,12 +219,15 @@ def _worker(rank: int, world_size: int, port: int, result_queue: mp.SimpleQueue)
             expected_lse = _reference_lse(sender_lses[..., 0])
             torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
             torch.testing.assert_close(actual_lse[..., 0], expected_lse, atol=2e-2, rtol=2e-2)
-            torch.testing.assert_close(
-                actual, legacy[..., :head_dim].to(torch.bfloat16), atol=2e-2, rtol=2e-2
-            )
-            torch.testing.assert_close(actual_lse[..., 0], legacy[..., head_dim], atol=2e-2, rtol=2e-2)
+            # Exact transport vs legacy FP32 pack/combine: BF16 output and
+            # FP32 merged LSE must be bit-identical, including invalid rows.
+            _assert_exact(actual, legacy[..., :head_dim].to(torch.bfloat16), "fast bf16 output vs legacy")
+            _assert_exact(actual_lse[..., 0], legacy[..., head_dim], "fast fp32 lse vs legacy")
 
             # Second merge reuses workspaces and cached launchers.
+            pack_runner = helper._pack_runner
+            combine_runner = helper._combine_runner
+            assert pack_runner is not None and combine_runner is not None
             fast_result2 = helper.merge(
                 sender_outputs[rank],
                 sender_lses[rank],
@@ -219,9 +238,136 @@ def _worker(rank: int, world_size: int, port: int, result_queue: mp.SimpleQueue)
             assert fast_result2 is not None
             torch.testing.assert_close(fast_result2[0], actual, atol=0, rtol=0)
             torch.testing.assert_close(fast_result2[1], actual_lse, atol=0, rtol=0)
+            assert helper._pack_runner is pack_runner
+            assert helper._combine_runner is combine_runner
+            assert len(helper._workspaces) == 1
             torch.distributed.barrier(group=dcp_group.device_group)
 
-        result_queue.put(None)
+        # Fused-sink vs separate sink parity, and symmetric sink decisions on
+        # both ranks (eligible -> fuse; ineligible -> both fall back).
+        torch.manual_seed(9_600)
+        num_tokens, num_heads, num_kv_heads, head_dim = 4, 12, 2, 128
+        scale = 0.125
+        sender_outputs = torch.randn(
+            world_size, num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device="npu"
+        )
+        sender_lses = torch.randn(world_size, num_tokens, num_heads, 1, dtype=torch.float32, device="npu") * 3.0
+        query = torch.randn(num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device="npu")
+        for sink_dtype in (torch.float32, torch.bfloat16):
+            torch.manual_seed(9_700 + (0 if sink_dtype == torch.float32 else 1))
+            sink_key = torch.randn(num_kv_heads, head_dim, dtype=sink_dtype, device="npu")
+            helper_sink = dcp_decode_fast.FastDcpDecodeMerge(dcp_group, 1, dcp_group.device_group)
+            fused_out, fused_lse, fused_flag = helper_sink.merge(
+                sender_outputs[rank],
+                sender_lses[rank],
+                scatter_size=1,
+                capturing=False,
+                compiling=False,
+                sink=(query, sink_key, scale, num_kv_heads),
+            )
+            decisions[f"fused_{sink_dtype}"] = fused_flag
+            assert fused_flag is True
+
+            helper_sep = dcp_decode_fast.FastDcpDecodeMerge(dcp_group, 1, dcp_group.device_group)
+            sep_out, sep_lse, sep_flag = helper_sep.merge(
+                sender_outputs[rank],
+                sender_lses[rank],
+                scatter_size=1,
+                capturing=False,
+                compiling=False,
+            )
+            assert sep_flag is False
+            assert torch.equal(fused_lse, sep_lse)
+            separate = sep_out.clone()
+            sink_apply_triton(
+                query,
+                separate,
+                sep_lse,
+                sink_key,
+                scale,
+                num_tokens,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+            )
+            _assert_exact(fused_out, separate, f"fused sink vs separate sink ({sink_dtype})")
+            # Sink output should also match the torch reference closely.
+            factor = torch.sigmoid(sep_lse.squeeze(-1) - (query * sink_key.float().repeat_interleave(
+                num_heads // num_kv_heads, dim=0
+            )).sum(-1) * scale)
+            ref = (sep_out.float() * factor.unsqueeze(-1)).to(torch.bfloat16)
+            torch.testing.assert_close(fused_out, ref, atol=5e-2, rtol=5e-2)
+            assert helper_sink._combine_runner is None
+            assert helper_sink._sink_combine_runner is not None
+            torch.distributed.barrier(group=dcp_group.device_group)
+
+        # Ineligible sink layout must fall back identically on both ranks.
+        helper_bad = dcp_decode_fast.FastDcpDecodeMerge(dcp_group, 1, dcp_group.device_group)
+        bad_out, bad_lse, bad_flag = helper_bad.merge(
+            sender_outputs[rank],
+            sender_lses[rank],
+            scatter_size=1,
+            capturing=False,
+            compiling=False,
+            sink=(query.float(), sink_key, scale, num_kv_heads),
+        )
+        decisions["ineligible_sink"] = bad_flag
+        assert bad_flag is False
+        assert bad_out.shape == (num_tokens, num_heads, head_dim)
+        torch.distributed.barrier(group=dcp_group.device_group)
+
+        # _CachedAllGather parity with dist.all_gather_into_tensor, including
+        # the fallback path (no device_group -> default process group).
+        row_elems = num_tokens * num_heads * (head_dim + 2)
+        send = torch.randn(1, row_elems, dtype=torch.bfloat16, device="npu")
+        recv_cached = torch.empty(world_size, row_elems, dtype=torch.bfloat16, device="npu")
+        recv_dist = torch.empty_like(recv_cached)
+        cached_gather = dcp_decode_fast._CachedAllGather(dcp_group.device_group)
+        cached_gather.run(recv_cached, send)
+        dist.all_gather_into_tensor(recv_dist, send, group=dcp_group.device_group)
+        torch.npu.synchronize()
+        _assert_exact(recv_cached, recv_dist, "cached allgather vs dist")
+
+        recv_fallback = torch.empty_like(recv_cached)
+        fallback_gather = dcp_decode_fast._CachedAllGather(None)
+        fallback_gather.run(recv_fallback, send)
+        torch.npu.synchronize()
+        _assert_exact(recv_fallback, recv_dist, "fallback allgather vs dist")
+        torch.distributed.barrier(group=dcp_group.device_group)
+
+        # Overlap API prepare/launch/finish on a second stream with events must
+        # match the serial merge exactly.
+        torch.manual_seed(9_800)
+        helper_overlap = dcp_decode_fast.FastDcpDecodeMerge(dcp_group, 1, dcp_group.device_group)
+        serial_out, serial_lse, _ = helper_overlap.merge(
+            sender_outputs[rank],
+            sender_lses[rank],
+            scatter_size=1,
+            capturing=False,
+            compiling=False,
+        )
+        assert serial_out is not None
+        main_stream = torch.npu.current_stream()
+        side_stream = torch.npu.Stream()
+        ready_main = main_stream.record_event()
+        with torch.npu.stream(side_stream):
+            side_stream.wait_event(ready_main)
+            ws = helper_overlap.prepare(sender_outputs[rank], sender_lses[rank], None)
+            assert ws is not None
+            work = helper_overlap.launch_all_gather_workspace(ws)
+            assert work is not None
+            overlap_out, overlap_lse, overlap_fused = helper_overlap.finish_workspace(ws, out=None)
+            side_done = side_stream.record_event()
+        main_stream.wait_event(side_done)
+        torch.npu.synchronize()
+        assert overlap_fused is False
+        _assert_exact(overlap_out, serial_out, "overlap api output vs serial")
+        _assert_exact(overlap_lse, serial_lse, "overlap api lse vs serial")
+        # Per-stream workspace separation: main and side streams each own one.
+        assert len(helper_overlap._workspaces) == 2
+        torch.distributed.barrier(group=dcp_group.device_group)
+
+        result_queue.put(decisions)
     except Exception:
         result_queue.put(traceback.format_exc())
     finally:
@@ -252,4 +398,10 @@ def test_registered_dcp_a2a_fused_multi_rank() -> None:
         process.join()
 
     assert all(process.exitcode == 0 for process in processes)
-    assert results == [None] * world_size, "\n".join(result for result in results if result is not None)
+    assert all(isinstance(result, dict) for result in results), "\n".join(
+        result for result in results if isinstance(result, str)
+    )
+    assert results[0] == results[1], f"asymmetric fast-path decisions across ranks: {results}"
+    assert results[0]["fused_torch.float32"] is True
+    assert results[0]["fused_torch.bfloat16"] is True
+    assert results[0]["ineligible_sink"] is False
