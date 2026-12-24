@@ -24,9 +24,12 @@ that a constant FIA ``pre_tokens`` cannot express; those combinations are
 rejected until the window-gather path lands.
 """
 
+import logging
+
 import torch
 import torch_npu
 
+from vllm_ascend import envs
 from vllm_ascend.attention.attention_v1 import AscendMetadata
 from vllm_ascend.attention.context_parallel.attention_cp import (
     AscendAttentionDCPImpl,
@@ -44,7 +47,22 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
 )
 from vllm_ascend.models.iquest_q1.attention import IQuestQ1AscendAttentionImpl
 from vllm_ascend.ops.triton.dcp.dcp_a2a import fused_dcp_lse_combine
+from vllm_ascend.ops.triton.dcp.dcp_decode_fast import (
+    FastDcpDecodeMerge,
+    FastSinkApply,
+    is_torch_compiling,
+)
 from vllm_ascend.utils import cp_chunkedprefill_comm_stream
+
+logger = logging.getLogger(__name__)
+
+
+def _extra_ctx_capturing() -> bool:
+    """Read the capture flag without requiring an active forward context."""
+    try:
+        return bool(getattr(_EXTRA_CTX, "capturing", False))
+    except Exception:
+        return False
 
 
 class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAttentionImpl):
@@ -63,6 +81,13 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         super().__init__(*args, **kwargs)
         self._validate_gqa_dcp()
         self._validate_swa_dcp()
+        # Read the fast-merge switch once per attention impl; 0 forces the
+        # legacy dcp_a2a_fused path.
+        self._dcp_fast_merge_enabled = bool(envs.VLLM_ASCEND_DCP_FAST_MERGE)
+        self._dcp_fast_merge = None
+        self._dcp_fast_sink = None
+        self._dcp_fast_merge_used_logged = False
+        self._dcp_fast_merge_fallback_logged = False
 
     # ------------------------------------------------------------------
     # Standalone-DCP topology checks
@@ -166,6 +191,112 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             group_name,
             pcp_name,
             defer_combine=True,
+        )
+
+    # ------------------------------------------------------------------
+    # Eager fast decode merge (stacked PCP+DCP, scatter_size == 1)
+    # ------------------------------------------------------------------
+    def _fast_merge_enabled(self) -> bool:
+        enabled = getattr(self, "_dcp_fast_merge_enabled", None)
+        if enabled is None:
+            enabled = bool(envs.VLLM_ASCEND_DCP_FAST_MERGE)
+            self._dcp_fast_merge_enabled = enabled
+        return enabled
+
+    def _note_fast_merge_decision(self, used: bool, reason: str) -> None:
+        attr = "_dcp_fast_merge_used_logged" if used else "_dcp_fast_merge_fallback_logged"
+        if getattr(self, attr, False):
+            return
+        setattr(self, attr, True)
+        if used:
+            logger.info("IQuest-Q1 DCP decode fast merge enabled (%s).", reason)
+        else:
+            logger.info(
+                "IQuest-Q1 DCP decode fast merge unavailable (%s); using legacy dcp_a2a_fused.",
+                reason,
+            )
+
+    def _get_fast_decode_merge(self, scatter_size: int, pcp_group) -> FastDcpDecodeMerge:
+        helper = getattr(self, "_dcp_fast_merge", None)
+        if helper is None:
+            helper = FastDcpDecodeMerge(
+                pcp_group,
+                scatter_size,
+                getattr(pcp_group, "device_group", None),
+                enabled=True,
+            )
+            self._dcp_fast_merge = helper
+        return helper
+
+    def _try_fast_decode_merge(self, attn_output: torch.Tensor, softmax_lse: torch.Tensor):
+        """Try the eager fast merge; return (output, lse) or None for legacy."""
+        if not self._fast_merge_enabled():
+            self._note_fast_merge_decision(False, "VLLM_ASCEND_DCP_FAST_MERGE=0")
+            return None
+        capturing = _extra_ctx_capturing()
+        if capturing:
+            self._note_fast_merge_decision(False, "graph capturing")
+            return None
+        if is_torch_compiling():
+            self._note_fast_merge_decision(False, "torch.compile")
+            return None
+        pcp_group = getattr(self, "pcp_group", None)
+        if pcp_group is None or getattr(pcp_group, "world_size", 1) <= 1:
+            self._note_fast_merge_decision(False, "no PCP group")
+            return None
+        if getattr(self, "dcp_size", None) is None:
+            self._note_fast_merge_decision(False, "missing DCP topology")
+            return None
+        try:
+            scatter_size, _, pcp_name = self._dcp_merge_groups()
+        except AttributeError:
+            self._note_fast_merge_decision(False, "DCP groups unavailable")
+            return None
+        if scatter_size != 1 or pcp_name is None:
+            self._note_fast_merge_decision(False, f"unsupported scatter_size={scatter_size}")
+            return None
+
+        helper = self._get_fast_decode_merge(scatter_size, pcp_group)
+        merged = helper.merge(
+            attn_output,
+            softmax_lse,
+            scatter_size=scatter_size,
+            capturing=capturing,
+            compiling=False,
+        )
+        if merged is None:
+            self._note_fast_merge_decision(
+                False,
+                f"unsupported inputs shape={tuple(attn_output.shape)} dtype={attn_output.dtype}",
+            )
+            return None
+        self._note_fast_merge_decision(True, f"PCP world_size={pcp_group.world_size}")
+        return merged
+
+    def _try_fast_sink(
+        self,
+        query: torch.Tensor,
+        attn_output: torch.Tensor,
+        lse: torch.Tensor,
+        num_tokens: int,
+    ) -> bool:
+        sink_key = getattr(self, "_sink_key", None)
+        if sink_key is None:
+            return False
+        launcher = getattr(self, "_dcp_fast_sink", None)
+        if launcher is None:
+            launcher = FastSinkApply()
+            self._dcp_fast_sink = launcher
+        return launcher.apply(
+            query,
+            attn_output,
+            lse,
+            sink_key,
+            self.scale,
+            num_tokens,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_size,
         )
 
     # ------------------------------------------------------------------
@@ -335,6 +466,12 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             num_heads,
         )
         if not use_split:
+            fast = self._try_fast_decode_merge(history_output, history_lse)
+            if fast is not None:
+                merged, merged_lse = fast
+                if not self._try_fast_sink(query, merged, merged_lse, merged.shape[0]):
+                    self._apply_sink_key(query, merged, merged_lse, merged.shape[0])
+                return merged
             merged, merged_lse = self._merge_dcp_output_and_lse(history_output, history_lse)
             self._apply_sink_key(query, merged, merged_lse, merged.shape[0])
             return merged

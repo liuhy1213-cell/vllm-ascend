@@ -87,6 +87,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # (safe for Ascend 910B/A3). Set to a positive value to override when
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
+    # Use the eager fast decode merge for stacked PCP+DCP IQuest-Q1 attention
+    # (cached Triton launchers, preallocated BF16/LSE4 workspaces and a direct
+    # PCP all-gather). Default: 1 (enabled). Valid values: 1 or 0; setting 0
+    # restores the legacy torch.ops.vllm.dcp_a2a_fused merge path. Not sensitive.
+    "VLLM_ASCEND_DCP_FAST_MERGE": lambda: _strict_binary_env("VLLM_ASCEND_DCP_FAST_MERGE", "1"),
 }
 
 # end-env-vars-definition

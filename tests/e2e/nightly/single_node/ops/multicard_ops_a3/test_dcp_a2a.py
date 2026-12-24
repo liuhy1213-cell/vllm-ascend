@@ -12,7 +12,7 @@ from vllm.distributed.parallel_state import (
     init_model_parallel_group,
 )
 
-from vllm_ascend.ops.triton.dcp import dcp_a2a
+from vllm_ascend.ops.triton.dcp import dcp_a2a, dcp_decode_fast
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.utils import enable_custom_op
 
@@ -25,6 +25,11 @@ def _reference_merge(output: torch.Tensor, lse: torch.Tensor) -> torch.Tensor:
     weights = torch.nan_to_num(torch.softmax(safe_lse, dim=0), nan=0.0)
     safe_output = torch.where(finite.unsqueeze(-1), output.float(), 0.0)
     return (safe_output * weights.unsqueeze(-1)).sum(0).to(output.dtype)
+
+
+def _reference_lse(lse: torch.Tensor) -> torch.Tensor:
+    finite = torch.isfinite(lse)
+    return torch.logsumexp(lse.masked_fill(~finite, float("-inf")), dim=0)
 
 
 @torch.inference_mode()
@@ -45,7 +50,7 @@ def _worker(rank: int, world_size: int, port: int, result_queue: mp.SimpleQueue)
             local_rank=rank,
             backend="hccl",
             group_name="dcp_a2a_test",
-            use_device_communicator=False,
+            use_device_communicator=True,
         )
 
         for scatter_dim in (0, 1):
@@ -121,6 +126,101 @@ def _worker(rank: int, world_size: int, port: int, result_queue: mp.SimpleQueue)
             torch.testing.assert_close(combined, expected_combined, atol=1e-4, rtol=1e-4)
             torch.distributed.barrier(group=dcp_group.device_group)
 
+        # Eager fast BF16/LSE4 merge over the real 2-rank HCCL group, compared
+        # with the legacy FP32 PCP path and an independent reference.
+        for num_tokens in (1, 4):
+            torch.manual_seed(9_000 + num_tokens)
+            num_heads, head_dim = 12, 128
+            sender_outputs = torch.randn(
+                world_size,
+                num_tokens,
+                num_heads,
+                head_dim,
+                dtype=torch.bfloat16,
+                device="npu",
+            )
+            sender_lses = (
+                torch.randn(
+                    world_size,
+                    num_tokens,
+                    num_heads,
+                    1,
+                    dtype=torch.float32,
+                    device="npu",
+                )
+                * 3.0
+            )
+            if num_tokens == 4:
+                # Exercise invalid-LSE masking through a real collective too.
+                sender_lses[0, 0, 0, 0] = float("nan")
+                sender_outputs[0, 0, 0] = float("nan")
+
+            legacy = torch.ops.vllm.dcp_a2a_fused(
+                sender_outputs[rank].float(),
+                sender_lses[rank].contiguous(),
+                1,
+                1,
+                dcp_group.unique_name,
+                dcp_group.unique_name,
+                return_lse=True,
+            )
+
+            helper = dcp_decode_fast.FastDcpDecodeMerge(
+                dcp_group,
+                1,
+                dcp_group.device_group,
+            )
+            if not dcp_decode_fast.is_950():
+                assert helper.merge(sender_outputs[rank], sender_lses[rank], scatter_size=1) is None
+                torch.distributed.barrier(group=dcp_group.device_group)
+                continue
+            # Capturing/compile fallback must return None before any collective.
+            assert (
+                helper.merge(
+                    sender_outputs[rank],
+                    sender_lses[rank],
+                    scatter_size=1,
+                    capturing=True,
+                    compiling=False,
+                )
+                is None
+            )
+            fast_result = helper.merge(
+                sender_outputs[rank],
+                sender_lses[rank],
+                scatter_size=1,
+                capturing=False,
+                compiling=False,
+            )
+            assert fast_result is not None
+            actual, actual_lse = fast_result
+            assert actual.shape == (num_tokens, num_heads, head_dim)
+            assert actual.dtype == torch.bfloat16 and actual.is_contiguous()
+            assert actual_lse.shape == (num_tokens, num_heads, 1)
+            assert actual_lse.dtype == torch.float32 and actual_lse.is_contiguous()
+
+            expected = _reference_merge(sender_outputs, sender_lses[..., 0])
+            expected_lse = _reference_lse(sender_lses[..., 0])
+            torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(actual_lse[..., 0], expected_lse, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(
+                actual, legacy[..., :head_dim].to(torch.bfloat16), atol=2e-2, rtol=2e-2
+            )
+            torch.testing.assert_close(actual_lse[..., 0], legacy[..., head_dim], atol=2e-2, rtol=2e-2)
+
+            # Second merge reuses workspaces and cached launchers.
+            fast_result2 = helper.merge(
+                sender_outputs[rank],
+                sender_lses[rank],
+                scatter_size=1,
+                capturing=False,
+                compiling=False,
+            )
+            assert fast_result2 is not None
+            torch.testing.assert_close(fast_result2[0], actual, atol=0, rtol=0)
+            torch.testing.assert_close(fast_result2[1], actual_lse, atol=0, rtol=0)
+            torch.distributed.barrier(group=dcp_group.device_group)
+
         result_queue.put(None)
     except Exception:
         result_queue.put(traceback.format_exc())
@@ -132,7 +232,9 @@ def _worker(rank: int, world_size: int, port: int, result_queue: mp.SimpleQueue)
 
 def test_registered_dcp_a2a_fused_multi_rank() -> None:
     world_size = 2
-    mp.set_start_method("fork", force=True)
+    # The shared e2e conftest initializes NPU device properties in the parent
+    # during collection, so forked children cannot re-initialize NPU.
+    mp.set_start_method("spawn", force=True)
     result_queue = mp.SimpleQueue()
     port = 29_501 + random.randint(0, 10_000)
     processes = [
