@@ -605,6 +605,8 @@ def test_prefill_kv_gather_argument_parity_and_reuse(monkeypatch, idx_dtype):
         "zero_src_rows",
         "kv_elems_bound",
         "row_bound",
+        "row_small_bound",
+        "kv_bytes_bound",
         "total_elems_bound",
         "not_a5",
         "non_tensor",
@@ -637,6 +639,10 @@ def test_prefill_kv_gather_rejections(monkeypatch, case):
         monkeypatch.setattr(fast, "_MAX_FAST_KV_ELEMS", 16)
     elif case == "row_bound":
         monkeypatch.setattr(fast, "_MAX_FAST_PREFILL_ROWS", 3)
+    elif case == "row_small_bound":
+        monkeypatch.setattr(fast, "_MAX_FAST_PREFILL_ROWS_SMALL", 3)
+    elif case == "kv_bytes_bound":
+        monkeypatch.setattr(fast, "_MAX_FAST_PREFILL_KV_BYTES", 100)
     elif case == "total_elems_bound":
         monkeypatch.setattr(fast, "_MAX_FAST_KV_TOTAL_ELEMS", 100)
     elif case == "not_a5":
@@ -655,6 +661,37 @@ def test_prefill_kv_gather_rejects_cpu_device_without_patching(monkeypatch):
     indices = torch.tensor([0, 1], dtype=torch.int64)
     assert not fast.PrefillKVGather.is_eligible(key, value, indices)
     assert fast.PrefillKVGather().run(key, value, indices) is None
+
+
+def test_prefill_kv_gather_small_row_and_kv_byte_budget_boundaries(monkeypatch):
+    _patch_prefill_env(monkeypatch)
+    monkeypatch.setattr(fast, "_current_raw_stream", lambda device: 9090)
+    kernel = _RecordingJIT()
+    monkeypatch.setattr(fast, "_gather_kv_rows_kernel", kernel)
+    assert fast._MAX_FAST_PREFILL_ROWS_SMALL == 4096
+    assert fast._MAX_FAST_PREFILL_KV_BYTES == 32 * 1024 * 1024
+
+    # 4096 rows * (8 * 128 elems) * 2 bytes * 2 (K+V) = 16 MiB: allowed.
+    key = torch.randn(8192, 8, 128, dtype=torch.bfloat16)
+    value = torch.randn(8192, 8, 128, dtype=torch.bfloat16)
+    idx_ok = torch.zeros(4096, dtype=torch.int64)
+    idx_over = torch.zeros(4097, dtype=torch.int64)
+    assert fast.PrefillKVGather.is_eligible(key, value, idx_ok)
+    assert not fast.PrefillKVGather.is_eligible(key, value, idx_over)
+    gather = fast.PrefillKVGather()
+    assert gather.run(key, value, idx_over) is None
+    assert kernel.normal_launches == []
+
+    # Byte budget at max kv_elems=2048: bf16 4096 rows is exactly 32 MiB
+    # (allowed); float32 doubles it to 64 MiB and must be rejected.
+    key_bf16 = torch.randn(4096, 16, 128, dtype=torch.bfloat16)
+    value_bf16 = torch.randn(4096, 16, 128, dtype=torch.bfloat16)
+    key_f32 = key_bf16.float()
+    value_f32 = value_bf16.float()
+    assert fast.PrefillKVGather.is_eligible(key_bf16, value_bf16, idx_ok)
+    assert not fast.PrefillKVGather.is_eligible(key_f32, value_f32, idx_ok)
+    assert gather.run(key_f32, value_f32, idx_ok) is None
+    assert kernel.normal_launches == []
 
 
 # ---------------------------------------------------------------------------
@@ -1133,3 +1170,68 @@ def test_fast_sink_rejects_cpu_tensors_without_patching(monkeypatch):
     launcher = fast.FastSinkApply()
     assert not launcher.apply(query, attn_output, lse, sink_key, 0.5, 2, 4, 2, 8)
     assert sink_kernel.normal_launches == []
+
+
+def test_fast_sink_eligibility_cached_per_signature(monkeypatch):
+    sink_kernel, query, attn_output, lse, sink_key = _setup_sink(monkeypatch)
+    launcher = fast.FastSinkApply()
+    calls = []
+    original = launcher.is_eligible
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    launcher.is_eligible = counting
+    assert launcher.apply(query, attn_output, lse, sink_key, 0.125, 2, 12, 2, 128)
+    assert launcher.apply(query, attn_output, lse, sink_key, 0.125, 2, 12, 2, 128)
+    assert len(calls) == 1
+
+    # Shape change invalidates the cached eligibility.
+    _, q2, o2, l2, s2 = _setup_sink(monkeypatch, num_tokens=1)
+    assert launcher.apply(q2, o2, l2, s2, 0.125, 1, 12, 2, 128)
+    assert len(calls) == 2
+
+    # Ineligible input is also cached and never launches.
+    bad = query.float()
+    assert not launcher.apply(bad, attn_output, lse, sink_key, 0.125, 2, 12, 2, 128)
+    assert not launcher.apply(bad, attn_output, lse, sink_key, 0.125, 2, 12, 2, 128)
+    assert len(calls) == 3
+
+
+def test_fast_sink_view_cache_small_rows_retained_and_large_rows_cleared(monkeypatch):
+    sink_kernel, query, attn_output, lse, sink_key = _setup_sink(monkeypatch)
+    launcher = fast.FastSinkApply()
+    num_tokens, num_heads, head_dim = query.shape
+    assert fast._SINK_VIEW_CACHE_MAX_ROWS == 4096
+    assert launcher.apply(query, attn_output, lse, sink_key, 0.125, num_tokens, num_heads, 2, head_dim)
+    assert launcher._query_source is query and launcher._q2d.shape == (24, 128)
+    assert launcher._out_source is attn_output and launcher._out2d.shape == (24, 128)
+    assert launcher._lse_source is lse and launcher._lse2d.shape == (2, 12)
+
+    # Small rows reuse the cached views.
+    assert launcher.apply(query, attn_output, lse, sink_key, 0.125, num_tokens, num_heads, 2, head_dim)
+    assert len(sink_kernel.normal_launches) == 1
+    assert len(sink_kernel.runner_launches) == 1
+
+    # Large prefill rows (> cap) must drop every cached view/source reference.
+    big_tokens = fast._SINK_VIEW_CACHE_MAX_ROWS // num_heads + 1
+    assert big_tokens * num_heads > fast._SINK_VIEW_CACHE_MAX_ROWS
+    big_q = torch.randn(big_tokens, num_heads, head_dim, dtype=torch.bfloat16)
+    big_out = torch.randn(big_tokens, num_heads, head_dim, dtype=torch.bfloat16)
+    big_lse = torch.randn(big_tokens, num_heads, 1, dtype=torch.float32)
+    assert launcher.apply(big_q, big_out, big_lse, sink_key, 0.125, big_tokens, num_heads, 2, head_dim)
+    assert launcher._query_source is None and launcher._q2d is None
+    assert launcher._out_source is None and launcher._out2d is None
+    assert launcher._lse_source is None and launcher._lse2d is None
+    grid, args = sink_kernel.normal_launches[-1]
+    assert args[0].shape == (big_tokens * num_heads, head_dim)
+    assert args[0].data_ptr() == big_q.data_ptr()
+    assert args[1].data_ptr() == big_out.data_ptr()
+    assert args[3].data_ptr() == big_lse.data_ptr()
+
+    # A subsequent small call repopulates the view cache normally.
+    assert launcher.apply(query, attn_output, lse, sink_key, 0.125, num_tokens, num_heads, 2, head_dim)
+    assert launcher._query_source is query
+    assert launcher._out_source is attn_output
+    assert launcher._lse_source is lse

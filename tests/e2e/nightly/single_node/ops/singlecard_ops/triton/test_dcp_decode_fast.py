@@ -380,10 +380,11 @@ def test_odd_head_dim_is_ineligible() -> None:
 
 @pytest.mark.parametrize("idx_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("kv_heads", [2, 8])
+@pytest.mark.parametrize("num_rows", [640, 4096])
 @torch.inference_mode()
-def test_prefill_kv_gather_matches_index_select_exactly(idx_dtype, kv_heads) -> None:
-    torch.manual_seed(808 + kv_heads)
-    src_rows, head_dim, num_rows = 257, 128, 640
+def test_prefill_kv_gather_matches_index_select_exactly(idx_dtype, kv_heads, num_rows) -> None:
+    torch.manual_seed(808 + kv_heads + num_rows)
+    src_rows, head_dim = num_rows * 2 + 17, 128
     key = torch.randn(src_rows, kv_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
     value = torch.randn(src_rows, kv_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
     indices = torch.randint(0, src_rows, (num_rows,), dtype=idx_dtype, device=_DEVICE)
@@ -403,12 +404,71 @@ def test_prefill_kv_gather_matches_index_select_exactly(idx_dtype, kv_heads) -> 
     assert k_out.shape == (num_rows, kv_heads, head_dim)
     assert v_out.shape == (num_rows, kv_heads, head_dim)
 
-    gather_us = _time_us(lambda: gather.run(key, value, indices), iterations=100)
+    iterations = 100 if num_rows <= 640 else 30
+    gather_us = _time_us(lambda: gather.run(key, value, indices), iterations=iterations)
     index_select_us = _time_us(
         lambda: (torch.index_select(key, 0, indices), torch.index_select(value, 0, indices)),
-        iterations=100,
+        iterations=iterations,
     )
     print(
-        f"PrefillKVGather (idx={idx_dtype}, kv_heads={kv_heads}): "
+        f"PrefillKVGather (idx={idx_dtype}, kv_heads={kv_heads}, rows={num_rows}): "
         f"gather={gather_us:.2f} us vs 2x index_select={index_select_us:.2f} us"
     )
+
+
+@torch.inference_mode()
+def test_prefill_kv_gather_rejects_over_budget_rows_and_bytes() -> None:
+    kv_heads, head_dim = 8, 128
+    src_rows = 9000
+    key = torch.randn(src_rows, kv_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    value = torch.randn(src_rows, kv_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    gather = fast.PrefillKVGather()
+    # Boundary: 4096 rows (16 MiB K+V) is eligible; one more row is not.
+    idx_ok = torch.zeros(fast._MAX_FAST_PREFILL_ROWS_SMALL, dtype=torch.int64, device=_DEVICE)
+    idx_over = torch.zeros(fast._MAX_FAST_PREFILL_ROWS_SMALL + 1, dtype=torch.int64, device=_DEVICE)
+    assert fast.PrefillKVGather.is_eligible(key, value, idx_ok)
+    assert not fast.PrefillKVGather.is_eligible(key, value, idx_over)
+    assert gather.run(key, value, idx_over) is None
+    # Byte budget at max kv_elems=2048: bf16 4096 rows is exactly 32 MiB
+    # (allowed); float32 doubles it to 64 MiB and must be rejected.
+    key_wide = torch.randn(4096 + 17, 16, 128, dtype=torch.bfloat16, device=_DEVICE)
+    value_wide = torch.randn(4096 + 17, 16, 128, dtype=torch.bfloat16, device=_DEVICE)
+    assert fast._MAX_FAST_KV_ELEMS == 2048
+    assert fast.PrefillKVGather.is_eligible(key_wide, value_wide, idx_ok)
+    key_wide_f32 = key_wide.float()
+    value_wide_f32 = value_wide.float()
+    assert not fast.PrefillKVGather.is_eligible(key_wide_f32, value_wide_f32, idx_ok)
+    assert gather.run(key_wide_f32, value_wide_f32, idx_ok) is None
+    # The 32K prefill shape (40,960 rows, 167.8 MiB) is always ineligible.
+    key32 = torch.randn(40960, kv_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    value32 = torch.randn(40960, kv_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    idx32 = torch.zeros(40960, dtype=torch.int64, device=_DEVICE)
+    assert not fast.PrefillKVGather.is_eligible(key32, value32, idx32)
+    assert gather.run(key32, value32, idx32) is None
+
+
+@pytest.mark.parametrize("num_tokens,expect_cached", [(2, True), (342, False)])
+@torch.inference_mode()
+def test_fast_sink_apply_view_cache_small_and_large_parity(num_tokens, expect_cached) -> None:
+    torch.manual_seed(1010 + num_tokens)
+    num_heads, num_kv_heads, head_dim = 12, 2, 128
+    scale = 0.125
+    query = torch.randn(num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    out = torch.randn(num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=_DEVICE)
+    lse = torch.randn(num_tokens, num_heads, 1, dtype=torch.float32, device=_DEVICE) * 2.0
+    sink_key = torch.randn(num_kv_heads, head_dim, dtype=torch.float32, device=_DEVICE)
+
+    ref_out = out.clone()
+    sink_apply_triton(query, ref_out, lse, sink_key, scale, num_tokens, num_heads, num_kv_heads, head_dim)
+
+    launcher = fast.FastSinkApply()
+    assert launcher.apply(query, out, lse, sink_key, scale, num_tokens, num_heads, num_kv_heads, head_dim)
+    _assert_exact_with_report(out, ref_out, "fast sink apply output")
+    if expect_cached:
+        assert num_tokens * num_heads <= fast._SINK_VIEW_CACHE_MAX_ROWS
+        assert launcher._query_source is query and launcher._out_source is out and launcher._lse_source is lse
+    else:
+        assert num_tokens * num_heads > fast._SINK_VIEW_CACHE_MAX_ROWS
+        assert launcher._query_source is None and launcher._q2d is None
+        assert launcher._out_source is None and launcher._out2d is None
+        assert launcher._lse_source is None and launcher._lse2d is None

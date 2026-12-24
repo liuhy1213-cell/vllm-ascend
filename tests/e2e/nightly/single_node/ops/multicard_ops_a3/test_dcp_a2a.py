@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import random
+import time
 import traceback
 from types import SimpleNamespace
 
@@ -367,9 +368,90 @@ def _worker(rank: int, world_size: int, port: int, result_queue: mp.SimpleQueue)
         assert len(helper_overlap._workspaces) == 2
         torch.distributed.barrier(group=dcp_group.device_group)
 
+        # Reordered overlap: decode prepare + launch_all_gather on the main
+        # stream, independent device compute on a second stream while the
+        # collective is in flight, then finish back on main. Must match the
+        # serial merge bit-for-bit.
+        torch.manual_seed(9_900)
+        helper_reorder = dcp_decode_fast.FastDcpDecodeMerge(dcp_group, 1, dcp_group.device_group)
+        reorder_out_in = sender_outputs[rank].clone()
+        reorder_lse_in = sender_lses[rank].clone()
+        serial_out2, serial_lse2, _ = helper_reorder.merge(
+            reorder_out_in,
+            reorder_lse_in,
+            scatter_size=1,
+            capturing=False,
+            compiling=False,
+        )
+        assert serial_out2 is not None
+        serial_out2_clone = serial_out2.clone()
+        serial_lse2_clone = serial_lse2.clone()
+        main_stream2 = torch.npu.current_stream()
+        work_stream = torch.npu.Stream()
+        ready_main2 = main_stream2.record_event()
+        ws2 = helper_reorder.prepare(reorder_out_in, reorder_lse_in, None)
+        assert ws2 is not None
+        work2 = helper_reorder.launch_all_gather_workspace(ws2)
+        assert work2 is not None
+        with torch.npu.stream(work_stream):
+            work_stream.wait_event(ready_main2)
+            independent = torch.randn(1024, 1024, dtype=torch.bfloat16, device="npu")
+            independent_sum = (independent * 2.0).sum()
+            work_done = work_stream.record_event()
+        overlap2_out, overlap2_lse, overlap2_fused = helper_reorder.finish_workspace(ws2, out=None)
+        main_stream2.wait_event(work_done)
+        torch.npu.synchronize()
+        assert overlap2_fused is False
+        assert bool(torch.isfinite(independent_sum).item())
+        _assert_exact(overlap2_out, serial_out2_clone, "reordered overlap output vs serial")
+        _assert_exact(overlap2_lse, serial_lse2_clone, "reordered overlap lse vs serial")
+        torch.distributed.barrier(group=dcp_group.device_group)
+
+        # Async start/finish must not block the host on HCCL; the device
+        # collective is ordered on the current stream, so a stream-ordered
+        # consumer after finish observes the delayed peer's data.
+        row_elems_delay = 16 * 12 * (128 + 2)
+        send_delay = torch.randn(1, row_elems_delay, dtype=torch.bfloat16, device="npu")
+        recv_delay = torch.empty(world_size, row_elems_delay, dtype=torch.bfloat16, device="npu")
+        expected_delay = torch.empty_like(recv_delay)
+        gather_delay = dcp_decode_fast._CachedAllGather(dcp_group.device_group)
+        # Warm up the collective and drain the device before creating skew.
+        gather_delay.run(recv_delay, send_delay)
+        torch.npu.synchronize()
+        send_delay.copy_(torch.randn_like(send_delay) * 3.0 + 1.0)
+        torch.npu.synchronize()
+        torch.distributed.barrier(group=dcp_group.device_group)
+        if rank == 1:
+            time.sleep(0.5)
+        t0 = time.perf_counter()
+        work_delay = gather_delay.start(recv_delay, send_delay)
+        start_elapsed = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        gather_delay.finish(work_delay)
+        finish_elapsed = time.perf_counter() - t1
+        stream_sum = recv_delay.float().sum()
+        torch.npu.synchronize()
+        consumer_elapsed = time.perf_counter() - t0
+        torch.distributed.all_gather_into_tensor(expected_delay, send_delay, group=dcp_group.device_group)
+        torch.npu.synchronize()
+        _assert_exact(recv_delay, expected_delay, "delayed cached allgather vs dist")
+        assert torch.equal(stream_sum, expected_delay.float().sum())
+        torch.distributed.barrier(group=dcp_group.device_group)
+        print(
+            f"[dcp_a2a rank{rank}] start={start_elapsed * 1e3:.3f}ms "
+            f"finish={finish_elapsed * 1e3:.3f}ms consumer={consumer_elapsed * 1e3:.1f}ms",
+            flush=True,
+        )
+        assert start_elapsed < 0.2, f"async start blocked host for {start_elapsed:.3f}s"
+        assert finish_elapsed < 0.2, f"async finish blocked host for {finish_elapsed:.3f}s"
+        if rank == 0:
+            assert consumer_elapsed >= 0.2, f"stream consumer ran before delayed peer: {consumer_elapsed:.3f}s"
+
         result_queue.put(decisions)
     except Exception:
-        result_queue.put(traceback.format_exc())
+        trace = traceback.format_exc()
+        print(trace, flush=True)
+        result_queue.put(trace)
     finally:
         if dcp_group is not None:
             dcp_group.destroy()

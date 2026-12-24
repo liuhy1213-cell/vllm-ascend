@@ -714,6 +714,8 @@ def _prefill_context(monkeypatch):
 
 def test_forward_prefill_current_kv_uses_cached_gather(monkeypatch):
     impl, metadata, query, key, value, prefill, fia_kwargs, fia_calls = _prefill_context(monkeypatch)
+    monkeypatch.setattr(dcp_attention, "_PREFILL_KV_GATHER_ENABLED", True)
+    monkeypatch.setattr(dcp_attention.PrefillKVGather, "is_eligible", staticmethod(lambda *args: True))
     k_out = torch.randn(4, 2, 128, dtype=torch.bfloat16)
     v_out = torch.randn(4, 2, 128, dtype=torch.bfloat16)
     gather = _FakePrefillGather((k_out, v_out))
@@ -730,6 +732,8 @@ def test_forward_prefill_current_kv_uses_cached_gather(monkeypatch):
 
 def test_forward_prefill_current_kv_falls_back_to_index_select(monkeypatch):
     impl, metadata, query, key, value, prefill, fia_kwargs, fia_calls = _prefill_context(monkeypatch)
+    monkeypatch.setattr(dcp_attention, "_PREFILL_KV_GATHER_ENABLED", True)
+    monkeypatch.setattr(dcp_attention.PrefillKVGather, "is_eligible", staticmethod(lambda *args: True))
     gather = _FakePrefillGather(None)
     impl._get_prefill_kv_gather = lambda: gather
     out, lse = impl._forward_prefill_current_kv(query, key, value, metadata)
@@ -750,6 +754,8 @@ def test_forward_prefill_current_kv_skips_gather_when_fast_disabled(monkeypatch)
     impl._forward_prefill_current_kv(query, key, value, metadata)
     impl._get_prefill_kv_gather.assert_not_called()
     assert torch.equal(fia_kwargs[0]["key"], torch.index_select(key, 0, prefill.pcp_current_kv_indices))
+    # The legacy path bypasses the per-step prefill metadata cache entirely.
+    assert getattr(metadata, "_dcp_prefill_fia_cache", None) is None
 
 
 def test_apply_prefill_sink_prefers_cached_launcher(monkeypatch):
@@ -966,18 +972,20 @@ def test_forward_mixed_overlap_ordering_and_streams(monkeypatch):
 
     impl._record_stream = lambda tensor, stream: record_stream_calls.append((tensor, stream.name))
     impl._dcp_all_gather_fragments = lambda q, dim: (q,)
+    impl._maybe_clear_prefill_fia_out_cache = lambda metadata: log.append(("maybe_clear_cache",))
 
     current_out = torch.randn(4, 12, 128, dtype=torch.bfloat16)
     current_lse = torch.randn(4, 12, 1, dtype=torch.float32)
 
-    def fake_prefill(query, key, value, metadata):
+    def fake_prefill(query, key, value, metadata, out=None):
+        assert out is None
         prefill_streams.append(current["stream"])
         log.append(("prefill_fia", current["stream"]))
         return current_out, current_lse
 
     impl._forward_prefill_current_kv = fake_prefill
 
-    def fake_prefill_sink(query, out, lse):
+    def fake_prefill_sink(query, out, lse, attn_metadata=None):
         log.append(("prefill_sink", current["stream"]))
         assert out is current_out
 
@@ -996,6 +1004,8 @@ def test_forward_mixed_overlap_ordering_and_streams(monkeypatch):
     class _FakeOverlapHelper:
         def __init__(self):
             self.prepare_calls = []
+            self.launch_calls = []
+            self.finish_calls = []
 
         def prepare(self, attn_output, softmax_lse, sink):
             log.append(("prepare", current["stream"], sink is not None))
@@ -1004,10 +1014,12 @@ def test_forward_mixed_overlap_ordering_and_streams(monkeypatch):
 
         def launch_all_gather_workspace(self, ws):
             log.append(("launch_all_gather", current["stream"], ws))
+            self.launch_calls.append(ws)
             return "work"
 
         def finish_workspace(self, ws, sink=None, out=None):
             log.append(("finish_workspace", current["stream"], out))
+            self.finish_calls.append((ws, sink, out))
             return merged, merged_lse, True
 
     helper = _FakeOverlapHelper()
@@ -1023,6 +1035,7 @@ def test_forward_mixed_overlap_ordering_and_streams(monkeypatch):
 
     output = _FakeOutput()
     metadata = _mixed_metadata()
+    metadata.attn_mask = torch.zeros(1, 1, dtype=torch.bool)
     query = torch.randn(5, 12, 128, dtype=torch.bfloat16)
     key = torch.randn(5, 2, 128, dtype=torch.bfloat16)
     value = torch.randn(5, 2, 128, dtype=torch.bfloat16)
@@ -1031,41 +1044,49 @@ def test_forward_mixed_overlap_ordering_and_streams(monkeypatch):
     assert result is output
 
     names = [entry[0] for entry in log]
-    assert names.index("main.record_event") < names.index("prefill_fia")
-    assert names.index("prefill_fia") < names.index("prefill_sink") < names.index("enter_side_stream")
-    assert names.index("enter_side_stream") < names.index("side.wait_event")
-    assert names.index("side.wait_event") < names.index("decode_fia")
+    assert names[0] == "maybe_clear_cache"
+    assert names.index("main.record_event") < names.index("decode_fia")
     assert names.index("decode_fia") < names.index("prepare") < names.index("launch_all_gather")
-    assert names.index("launch_all_gather") < names.index("finish_workspace") < names.index("side.record_event")
+    assert names.index("launch_all_gather") < names.index("enter_side_stream")
+    assert names.index("enter_side_stream") < names.index("side.wait_event")
+    assert names.index("side.wait_event") < names.index("prefill_fia")
+    assert names.index("prefill_fia") < names.index("prefill_sink") < names.index("side.record_event")
     assert names.index("side.record_event") < names.index("exit_side_stream")
-    assert names.index("exit_side_stream") < names.index("main.wait_event")
-    assert names.index("main.wait_event") < names.index("output_write")
+    assert names.index("exit_side_stream") < names.index("finish_workspace")
+    decode_write = next(i for i, entry in enumerate(log) if entry == ("output_write", None, 1))
+    prefill_write = next(i for i, entry in enumerate(log) if entry == ("output_write", 1, 5))
+    main_wait = names.index("main.wait_event")
+    assert names.index("finish_workspace") < decode_write < main_wait < prefill_write
 
-    # Event dependency: side waits the main boundary event recorded before
-    # prefill submission, and main waits the side completion event before writes.
+    # Event dependency: side waits the main boundary event recorded before the
+    # decode chain, and main waits the side completion event before writes.
     main_record = [e for e in log if e[0] == "main.record_event"]
     side_wait = [e for e in log if e[0] == "side.wait_event"]
     assert side_wait[0][1] == main_record[0][1]
     side_record = [e for e in log if e[0] == "side.record_event"]
-    main_wait = [e for e in log if e[0] == "main.wait_event"]
-    assert main_wait[0][1] == side_record[0][1]
+    main_wait_events = [e for e in log if e[0] == "main.wait_event"]
+    assert main_wait_events[0][1] == side_record[0][1]
 
-    # Work placement: prefill ops on main, decode chain on the side stream.
-    assert prefill_streams == ["main"]
-    assert decode_streams == ["side"]
+    # Work placement: decode chain (FIA/pack/all-gather/combine) on main,
+    # prefill current-KV + sink on the side stream; finish is deferred until
+    # after the side stream has been queued.
+    assert prefill_streams == ["side"]
+    assert decode_streams == ["main"]
     assert names.count("launch_all_gather") == 1
+    assert helper.finish_calls[0][2] is None
 
     # Output writes follow serial decode-then-prefill order and slices.
     writes = [e for e in log if e[0] == "output_write"]
     assert [(w[1], w[2]) for w in writes] == [(None, 1), (1, 5)]
     assert output.writes[0][2] is merged and output.writes[1][2] is current_out
 
-    # Side-stream inputs and main-stream consumers are recorded.
+    # Side-stream inputs (including pcp gather indices) and side-created
+    # prefill outputs consumed on main are recorded.
     recorded_side = {id(t) for t, s in record_stream_calls if s == "side"}
     recorded_main = {id(t) for t, s in record_stream_calls if s == "main"}
-    for tensor in (query, key, value):
+    for tensor in (query, key, value, metadata.attn_mask, metadata.prefill.pcp_current_kv_indices):
         assert id(tensor) in recorded_side
-    assert id(merged) in recorded_main and id(merged_lse) in recorded_main
+    assert id(current_out) in recorded_main and id(current_lse) in recorded_main
 
     # The sink bundle carries the decode query, sink key, scale and kv heads.
     _, _, sink_bundle = helper.prepare_calls[0]
@@ -1112,17 +1133,22 @@ def test_forward_mixed_overlap_non_fused_sink_and_legacy_merge_fallback(monkeypa
     monkeypatch.setattr(dcp_attention, "cp_decode_comm_stream", lambda: side_stream)
     impl._record_stream = lambda tensor, stream: None
     impl._dcp_all_gather_fragments = lambda q, dim: (q,)
+    impl._maybe_clear_prefill_fia_out_cache = lambda metadata: None
     impl._forward_prefill_current_kv = lambda *a, **k: (
-        torch.zeros(4, 12, 128, dtype=torch.bfloat16),
-        torch.zeros(4, 12, 1, dtype=torch.float32),
+        log.append(("prefill", current["stream"]))
+        or (
+            torch.zeros(4, 12, 128, dtype=torch.bfloat16),
+            torch.zeros(4, 12, 1, dtype=torch.float32),
+        )
     )
-    impl._apply_prefill_sink = lambda *a, **k: None
+    impl._apply_prefill_sink = lambda *a, **k: log.append(("prefill_sink", current["stream"]))
     decode_out = torch.randn(1, 12, 128, dtype=torch.bfloat16)
     decode_lse = torch.randn(1, 12, 1, dtype=torch.float32)
     impl._run_dcp_attention = lambda *a, **k: (decode_out, decode_lse)
 
-    # Case 1: helper declines (ws=None) -> legacy merge on the side stream, then
-    # cached sink is attempted and legacy sink is the fallback.
+    # Case 1: helper declines (ws=None) -> prefill still runs on the side
+    # stream, legacy merge + sink fallback run on main (no asymmetric second
+    # collective was started: launch_all_gather is never called).
     legacy_merged = torch.randn(1, 12, 128, dtype=torch.bfloat16)
     legacy_lse = torch.randn(1, 12, 1, dtype=torch.float32)
 
@@ -1130,6 +1156,9 @@ def test_forward_mixed_overlap_non_fused_sink_and_legacy_merge_fallback(monkeypa
         def prepare(self, *args):
             log.append("prepare_none")
             return None
+
+        def launch_all_gather_workspace(self, ws):
+            raise AssertionError("declined prepare must not start a collective")
 
     impl._get_fast_decode_merge = lambda scatter_size, pcp_group: _DeclineHelper()
     impl._merge_dcp_output_and_lse = lambda out, lse: log.append("legacy_merge") or (legacy_merged, legacy_lse)
@@ -1141,7 +1170,15 @@ def test_forward_mixed_overlap_non_fused_sink_and_legacy_merge_fallback(monkeypa
     value = torch.randn(5, 2, 128, dtype=torch.bfloat16)
     output = torch.zeros(5, 12, 128, dtype=torch.bfloat16)
     impl.forward_impl(query, key, value, (), _mixed_metadata(), output)
-    assert log == ["prepare_none", "legacy_merge", ("fast_sink", "side"), ("legacy_sink", "side")]
+    assert log == [
+        "prepare_none",
+        ("prefill", "side"),
+        ("prefill_sink", "side"),
+        "legacy_merge",
+        ("fast_sink", "main"),
+        ("legacy_sink", "main"),
+    ]
+    assert torch.equal(output[:1], legacy_merged)
 
     # Case 2: helper fuses without sink; decoded output is copied to the slice.
     log.clear()
@@ -1163,6 +1200,7 @@ def test_forward_mixed_overlap_non_fused_sink_and_legacy_merge_fallback(monkeypa
     impl._apply_sink_key = Mock(side_effect=AssertionError("fused sink must skip legacy sink"))
     output2 = torch.zeros(5, 12, 128, dtype=torch.bfloat16)
     impl.forward_impl(query, key, value, (), _mixed_metadata(), output2)
+    assert log == [("prefill", "side"), ("prefill_sink", "side")]
     assert torch.equal(output2[:1], fused_out)
 
 
@@ -1451,3 +1489,440 @@ def test_run_dcp_attention_fast_disabled_uses_provider(monkeypatch):
     output, lse = impl._run_dcp_attention(query, key, value, metadata, dcp_attention.CPKVScope.FULL, 12)
     assert output.shape == (1, 12, 128) and lse.shape == (1, 12, 1)
     assert resolved == [{None: metadata}]
+
+
+# ---------------------------------------------------------------------------
+# Round-2: prefill .out token/memory guards, metadata cache and overlap
+# ---------------------------------------------------------------------------
+
+
+def test_prefill_fia_out_cache_clear_and_stats(monkeypatch):
+    monkeypatch.setattr(dcp_attention, "_MAX_PREFILL_FIA_OUT_WORKSPACE_BYTES", 100)
+    monkeypatch.setattr(dcp_attention, "_MAX_PREFILL_FIA_OUT_LSE_BYTES", 100)
+    cache = dcp_attention._PrefillFiaOutCache()
+    assert cache.stats() == {
+        "workspaces": 0,
+        "workspace_bytes": 0,
+        "lse": 0,
+        "lse_bytes": 0,
+        "total_bytes": 0,
+    }
+    assert cache.clear() == 0
+    ws = cache.workspace(("a",), lambda: torch.empty(60, dtype=torch.uint8))
+    lse = cache.lse_buffer(("b",), (1, 12, 1), torch.device("cpu"))
+    assert ws is not None and lse is not None
+    assert cache.has_workspace(("a",)) and not cache.has_workspace(("z",))
+    stats = cache.stats()
+    assert stats["workspaces"] == 1 and stats["workspace_bytes"] == 60
+    assert stats["lse"] == 1 and stats["lse_bytes"] == 48
+    assert stats["total_bytes"] == 108 and cache.total_bytes() == 108
+    assert cache.clear() == 108
+    assert cache.stats()["total_bytes"] == 0 and cache.total_bytes() == 0
+
+
+def test_prefill_fia_out_token_guard_skips_and_clears_cache(monkeypatch, caplog):
+    (
+        impl,
+        metadata,
+        query,
+        key,
+        value,
+        fia_op,
+        cache,
+        expected_out,
+        expected_lse,
+        create_calls,
+        out_calls,
+    ) = _prefill_fia_out_setup(monkeypatch)
+    assert dcp_attention._MAX_PREFILL_FIA_OUT_TOKENS == 4096
+    dest = torch.empty(4, 12, 128, dtype=torch.bfloat16)
+    out, _ = impl._forward_prefill_current_kv(query, key, value, metadata, out=dest)
+    assert out is dest
+    assert cache.stats()["workspaces"] == 1 and cache.total_bytes() > 0
+
+    # Lower the guard so the 4-row local query counts as a large prefill.
+    monkeypatch.setattr(dcp_attention, "_MAX_PREFILL_FIA_OUT_TOKENS", 2)
+    with caplog.at_level("INFO", logger=dcp_attention.logger.name):
+        dest2 = torch.empty(4, 12, 128, dtype=torch.bfloat16)
+        out2, lse2 = impl._forward_prefill_current_kv(query, key, value, metadata, out=dest2)
+    assert out2 is not dest2
+    assert torch.equal(out2, expected_out) and torch.equal(lse2, expected_lse)
+    assert len(out_calls) == 1
+    assert len(fia_op.calls) == 1
+    assert cache.total_bytes() == 0 and cache.stats()["workspaces"] == 0
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("prefill FIA .out skipped" in message for message in messages)
+    assert any("cleared prefill FIA .out cache" in message for message in messages)
+
+    # A rebuilt per-step entry with the lower guard marks the step as too large
+    # and skips .out before any workspace creation.
+    metadata._dcp_prefill_fia_cache.clear()
+    out3, lse3 = impl._forward_prefill_current_kv(query, key, value, metadata, out=dest)
+    assert out3 is not dest
+    assert torch.equal(out3, expected_out) and torch.equal(lse3, expected_lse)
+    assert cache.total_bytes() == 0
+    assert len(create_calls) == 1 and len(out_calls) == 1
+    assert len(fia_op.calls) == 2
+
+
+def test_prefill_fia_out_low_free_memory_skips_and_clears(monkeypatch, caplog):
+    (
+        impl,
+        metadata,
+        query,
+        key,
+        value,
+        fia_op,
+        cache,
+        expected_out,
+        expected_lse,
+        create_calls,
+        out_calls,
+    ) = _prefill_fia_out_setup(monkeypatch)
+    assert dcp_attention._PREFILL_FIA_OUT_MIN_FREE_BYTES == 4 * 1024 * 1024 * 1024
+    dest = torch.empty(4, 12, 128, dtype=torch.bfloat16)
+    out, _ = impl._forward_prefill_current_kv(query, key, value, metadata, out=dest)
+    assert out is dest and len(out_calls) == 1
+
+    # Drop the cached workspace so the next call probes free HBM on a miss.
+    workspace_key = next(iter(cache._workspaces))
+    cache.drop_workspace(workspace_key)
+    probes = []
+    monkeypatch.setattr(
+        dcp_attention,
+        "_npu_free_memory_bytes",
+        lambda device=None: probes.append(device) or 1024,
+    )
+    with caplog.at_level("INFO", logger=dcp_attention.logger.name):
+        dest2 = torch.empty(4, 12, 128, dtype=torch.bfloat16)
+        out2, lse2 = impl._forward_prefill_current_kv(query, key, value, metadata, out=dest2)
+    assert out2 is not dest2
+    assert torch.equal(out2, expected_out) and torch.equal(lse2, expected_lse)
+    assert len(probes) == 1
+    assert cache.total_bytes() == 0
+    assert len(create_calls) == 1  # no new workspace created under low free HBM
+    assert len(out_calls) == 1
+    assert len(fia_op.calls) == 1
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("prefill FIA .out skipped" in message for message in messages)
+    assert any("cleared prefill FIA .out cache" in message for message in messages)
+
+
+def test_prefill_fia_out_free_memory_probe_only_on_cache_miss(monkeypatch):
+    (
+        impl,
+        metadata,
+        query,
+        key,
+        value,
+        fia_op,
+        cache,
+        expected_out,
+        expected_lse,
+        create_calls,
+        out_calls,
+    ) = _prefill_fia_out_setup(monkeypatch)
+    probes = []
+    monkeypatch.setattr(
+        dcp_attention,
+        "_npu_free_memory_bytes",
+        lambda device=None: probes.append(device) or dcp_attention._PREFILL_FIA_OUT_MIN_FREE_BYTES,
+    )
+    dest = torch.empty(4, 12, 128, dtype=torch.bfloat16)
+    dest2 = torch.empty(4, 12, 128, dtype=torch.bfloat16)
+    out, _ = impl._forward_prefill_current_kv(query, key, value, metadata, out=dest)
+    out2, lse2 = impl._forward_prefill_current_kv(query, key, value, metadata, out=dest2)
+    assert out is dest and out2 is dest2 and lse2 is not None
+    assert len(probes) == 1
+
+
+def test_forward_impl_large_prefill_step_clears_prefill_fia_out_cache(monkeypatch):
+    _patch_overlap_env(monkeypatch)
+    impl = _overlap_impl()
+    impl.sliding_window = None
+    cache = dcp_attention._PrefillFiaOutCache()
+    monkeypatch.setattr(dcp_attention, "_PREFILL_FIA_OUT_CACHE", cache)
+    assert cache.workspace(("a",), lambda: torch.empty(64, dtype=torch.uint8)) is not None
+    assert cache.total_bytes() == 64
+    # 4 local prefill rows > limit 2 simulates a large (32K/needle) step.
+    monkeypatch.setattr(dcp_attention, "_MAX_PREFILL_FIA_OUT_TOKENS", 2)
+    metadata = AscendAttentionDCPMetadata(
+        num_decodes=0,
+        num_prefills=1,
+        num_decode_tokens=0,
+        num_actual_tokens=4,
+        prefill=SimpleNamespace(
+            actual_seq_lengths_q=[4],
+            chunked_context=None,
+            pcp_current_kv_indices=None,
+            pcp_actual_seq_lengths_kv=None,
+            block_tables=None,
+        ),
+        causal=True,
+        attn_mask=None,
+    )
+    impl._forward_prefill_current_kv = lambda q, k, v, m, out=None: (
+        torch.zeros(4, 12, 128, dtype=torch.bfloat16),
+        torch.zeros(4, 12, 1, dtype=torch.float32),
+    )
+    impl._apply_prefill_sink = lambda *a, **k: None
+    query = torch.randn(4, 12, 128, dtype=torch.bfloat16)
+    key = torch.randn(6, 2, 128, dtype=torch.bfloat16)
+    value = torch.randn(6, 2, 128, dtype=torch.bfloat16)
+    output = torch.zeros(4, 12, 128, dtype=torch.bfloat16)
+    impl.forward_impl(query, key, value, (), metadata, output)
+    assert cache.total_bytes() == 0
+
+
+def test_maybe_clear_prefill_fia_out_cache_uses_local_prefill_tokens(monkeypatch):
+    impl = _overlap_impl()
+    cache = dcp_attention._PrefillFiaOutCache()
+    monkeypatch.setattr(dcp_attention, "_PREFILL_FIA_OUT_CACHE", cache)
+    monkeypatch.setattr(dcp_attention, "_MAX_PREFILL_FIA_OUT_TOKENS", 4096)
+    assert cache.workspace(("a",), lambda: torch.empty(64, dtype=torch.uint8)) is not None
+    # Exactly 4096 local prefill tokens keep the cache.
+    small = SimpleNamespace(num_actual_tokens=4097, num_decode_tokens=1)
+    impl._maybe_clear_prefill_fia_out_cache(small)
+    assert cache.total_bytes() == 64
+    # 4097 local prefill tokens clear it before the step.
+    large = SimpleNamespace(num_actual_tokens=4098, num_decode_tokens=1)
+    impl._maybe_clear_prefill_fia_out_cache(large)
+    assert cache.total_bytes() == 0
+
+
+def test_prefill_fia_workspace_key_covers_token_and_length_dims(monkeypatch):
+    (
+        impl,
+        metadata,
+        query,
+        key,
+        value,
+        fia_op,
+        cache,
+        expected_out,
+        expected_lse,
+        create_calls,
+        out_calls,
+    ) = _prefill_fia_out_setup(monkeypatch)
+    local_query = torch.randn(4, 12, 128, dtype=torch.bfloat16)
+    k = torch.randn(6, 2, 128, dtype=torch.bfloat16)
+    v = torch.randn(6, 2, 128, dtype=torch.bfloat16)
+    fia_kwargs = {
+        "num_heads": 12,
+        "num_key_value_heads": 2,
+        "input_layout": "TND",
+        "scale": 0.125,
+        "antiquant_mode": 0,
+        "antiquant_scale": None,
+        "softmax_lse_flag": True,
+        "actual_seq_lengths": [4],
+        "actual_seq_lengths_kv": [6],
+        "atten_mask": None,
+        "sparse_mode": 3,
+    }
+    base_key = impl._prefill_fia_workspace_key(local_query, k, v, fia_kwargs, 5151)
+    # Local query row count is part of the key.
+    local_q2 = torch.randn(5, 12, 128, dtype=torch.bfloat16)
+    assert impl._prefill_fia_workspace_key(local_q2, k, v, fia_kwargs, 5151) != base_key
+    # KV row counts are part of the key.
+    k2 = torch.randn(7, 2, 128, dtype=torch.bfloat16)
+    v2 = torch.randn(7, 2, 128, dtype=torch.bfloat16)
+    assert impl._prefill_fia_workspace_key(local_query, k2, v2, fia_kwargs, 5151) != base_key
+    # Actual sequence length digests are part of the key.
+    assert impl._prefill_fia_workspace_key(
+        local_query, k, v, dict(fia_kwargs, actual_seq_lengths_kv=[7]), 5151
+    ) != base_key
+    assert impl._prefill_fia_workspace_key(
+        local_query, k, v, dict(fia_kwargs, actual_seq_lengths=[4, 1]), 5151
+    ) != base_key
+    # Stream id and mask shape are part of the key.
+    assert impl._prefill_fia_workspace_key(local_query, k, v, fia_kwargs, 9090) != base_key
+    mask = torch.zeros(8, 8, dtype=torch.int8)
+    assert impl._prefill_fia_workspace_key(
+        local_query, k, v, dict(fia_kwargs, atten_mask=mask), 5151
+    ) != base_key
+
+    # Different KV row counts allocate distinct workspaces instead of reusing.
+    dest1 = torch.empty_like(local_query)
+    dest2 = torch.empty_like(local_query)
+    dest3 = torch.empty_like(local_query)
+    assert impl._run_prefill_fia_out(local_query, k, v, fia_kwargs, dest1) is not None
+    assert impl._run_prefill_fia_out(local_query, k2, v2, fia_kwargs, dest2) is not None
+    assert impl._run_prefill_fia_out(
+        local_query, k, v, dict(fia_kwargs, actual_seq_lengths_kv=[7]), dest3
+    ) is not None
+    assert len(create_calls) == 3
+    assert len(cache._workspaces) == 3
+    assert len(set(cache._workspaces.keys())) == 3
+
+
+def _copy_prefill_impl(impl):
+    other = _dcp_impl(sliding_window=impl.sliding_window, dcp_size=impl.dcp_size)
+    for name in ("pcp_enabled", "num_heads", "num_kv_heads", "head_size", "scale", "_dcp_fast_merge_enabled"):
+        setattr(other, name, getattr(impl, name))
+    return other
+
+
+def test_prefill_fia_metadata_cache_reused_across_layers_and_invalidated(monkeypatch):
+    impl, metadata, query, key, value, prefill, fia_kwargs, fia_calls = _prefill_context(monkeypatch)
+    builds = []
+    original_build = impl._build_prefill_fia_entry
+
+    def counting_build(*args, **kwargs):
+        builds.append(1)
+        return original_build(*args, **kwargs)
+
+    impl._build_prefill_fia_entry = counting_build
+    stream = {"id": 777}
+    monkeypatch.setattr(dcp_attention, "_current_raw_stream", lambda device: stream["id"])
+
+    impl._forward_prefill_current_kv(query, key, value, metadata)
+    impl._forward_prefill_current_kv(query, key, value, metadata)
+    assert len(builds) == 1
+    assert len(fia_calls) == 4
+    cache = metadata._dcp_prefill_fia_cache
+    assert len(cache) == 1
+    entry = next(iter(cache.values()))
+    assert entry["fia_kwargs"]["actual_seq_lengths"] == [4]
+    assert entry["fia_kwargs"]["actual_seq_lengths_kv"] == [4]
+    assert entry["use_fast_gather"] is False  # index_select measured 2x faster
+    assert entry["tokens_exceeded"] is False
+
+    # Another layer impl sharing the metadata object reuses the cached entry.
+    impl2 = _copy_prefill_impl(impl)
+    builds2 = []
+    original_build2 = impl2._build_prefill_fia_entry
+
+    def counting_build2(*args, **kwargs):
+        builds2.append(1)
+        return original_build2(*args, **kwargs)
+
+    impl2._build_prefill_fia_entry = counting_build2
+    impl2._forward_prefill_current_kv(query, key, value, metadata)
+    assert builds2 == []
+
+    # Stream change invalidates.
+    stream["id"] = 778
+    impl._forward_prefill_current_kv(query, key, value, metadata)
+    assert len(builds) == 2
+    # Mask change invalidates.
+    metadata.attn_mask = torch.zeros(1, 1, dtype=torch.bool)
+    impl._forward_prefill_current_kv(query, key, value, metadata)
+    assert len(builds) == 3
+    # Sequence length change invalidates.
+    prefill.actual_seq_lengths_q = [5]
+    prefill.pcp_actual_seq_lengths_kv = [5]
+    impl._forward_prefill_current_kv(query, key, value, metadata)
+    assert len(builds) == 4
+    assert fia_kwargs[-1]["actual_seq_lengths"] == [5]
+    # Sliding-window change invalidates and updates the FIA window kwargs.
+    impl.sliding_window = 4096
+    impl._forward_prefill_current_kv(query, key, value, metadata)
+    assert len(builds) == 5
+    assert fia_kwargs[-1]["sparse_mode"] == 4
+    assert fia_kwargs[-1]["pre_tokens"] == 4095
+    assert fia_kwargs[-1]["atten_mask"] is metadata.attn_mask
+
+    # Fast merge disabled keeps the original uncached path.
+    builds_before = len(builds)
+    impl._dcp_fast_merge_enabled = False
+    impl.sliding_window = None
+    impl._forward_prefill_current_kv(query, key, value, metadata)
+    assert len(builds) == builds_before
+    assert len(fia_calls) == 16
+
+
+def test_overlap_eligibility_cached_and_logged_once(monkeypatch, caplog):
+    _patch_overlap_env(monkeypatch)
+    impl = _overlap_impl()
+    query = torch.randn(5, 12, 128, dtype=torch.bfloat16)
+    metadata = _mixed_metadata()
+    evals = []
+    original_eval = impl._evaluate_overlap_mixed_batch
+
+    def counting_eval(*args, **kwargs):
+        evals.append(1)
+        return original_eval(*args, **kwargs)
+
+    impl._evaluate_overlap_mixed_batch = counting_eval
+    with caplog.at_level("INFO", logger=dcp_attention.logger.name):
+        assert impl._should_overlap_mixed_batch(metadata, query) is True
+        assert impl._should_overlap_mixed_batch(metadata, query) is True
+        assert len(evals) == 1
+        active_logs = [r for r in caplog.records if "overlap active" in r.getMessage()]
+        assert len(active_logs) == 1
+
+        # A second layer impl sharing metadata hits the cached decision.
+        impl2 = _overlap_impl()
+        evals2 = []
+        original_eval2 = impl2._evaluate_overlap_mixed_batch
+
+        def counting_eval2(*args, **kwargs):
+            evals2.append(1)
+            return original_eval2(*args, **kwargs)
+
+        impl2._evaluate_overlap_mixed_batch = counting_eval2
+        assert impl2._should_overlap_mixed_batch(metadata, query) is True
+        assert evals2 == []
+
+        # A new metadata object recomputes.
+        metadata2 = _mixed_metadata()
+        assert impl._should_overlap_mixed_batch(metadata2, query) is True
+        assert len(evals) == 2
+
+        # Unsupported shape/dtype is rejected and logged once per impl.
+        bad_query = query.float()
+        assert impl._should_overlap_mixed_batch(metadata, bad_query) is False
+        assert impl._should_overlap_mixed_batch(metadata, bad_query) is False
+        rejected_logs = [r for r in caplog.records if "overlap unavailable" in r.getMessage()]
+        assert len(rejected_logs) == 1
+        assert "unsupported query dtype" in rejected_logs[0].getMessage()
+
+        # Fast-decode shape gate uses the same cached path.
+        too_long = torch.randn(20, 12, 128, dtype=torch.bfloat16)
+        long_metadata = _mixed_metadata(decode_q=tuple(range(1, 18)))
+        assert impl._should_overlap_mixed_batch(long_metadata, too_long) is False
+        assert impl._should_overlap_mixed_batch(long_metadata, too_long) is False
+
+
+def test_apply_prefill_sink_uses_cached_eligibility(monkeypatch):
+    impl = _overlap_impl()
+    impl._sink_key = torch.randn(2, 128, dtype=torch.float32)
+    query = torch.randn(4, 12, 128, dtype=torch.bfloat16)
+    out = torch.randn(4, 12, 128, dtype=torch.bfloat16)
+    lse = torch.randn(4, 12, 1, dtype=torch.float32)
+    metadata = SimpleNamespace()
+    eligible_calls = []
+    monkeypatch.setattr(
+        dcp_attention.FastSinkApply,
+        "is_eligible",
+        staticmethod(lambda *a, **k: eligible_calls.append(1) or False),
+    )
+    impl._apply_sink_key = Mock()
+    impl._try_fast_sink = Mock(side_effect=AssertionError("ineligible sink must not call fast sink"))
+    impl._apply_prefill_sink(query, out, lse, metadata)
+    impl._apply_prefill_sink(query, out, lse, metadata)
+    assert len(eligible_calls) == 1
+    assert impl._apply_sink_key.call_count == 2
+
+    # A layout signature change invalidates the cached eligibility.
+    lse2 = torch.randn(4, 12, 2, dtype=torch.float32)
+    impl._apply_prefill_sink(query, out, lse2, metadata)
+    assert len(eligible_calls) == 2
+
+    # Eligible decision is cached and still routes to the fast sink each call.
+    metadata2 = SimpleNamespace()
+    eligible_calls.clear()
+    monkeypatch.setattr(
+        dcp_attention.FastSinkApply,
+        "is_eligible",
+        staticmethod(lambda *a, **k: eligible_calls.append(1) or True),
+    )
+    fast_calls = []
+    impl._try_fast_sink = lambda *a: fast_calls.append(1) or True
+    impl._apply_sink_key.reset_mock()
+    impl._apply_prefill_sink(query, out, lse, metadata2)
+    impl._apply_prefill_sink(query, out, lse, metadata2)
+    assert len(eligible_calls) == 1
+    assert len(fast_calls) == 2
+    impl._apply_sink_key.assert_not_called()

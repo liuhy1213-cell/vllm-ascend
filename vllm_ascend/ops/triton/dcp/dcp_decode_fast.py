@@ -43,10 +43,19 @@ _MAX_FAST_HEAD_DIM = 2048
 _POINTER_ALIGNMENT = 16
 # Static combine-key cache entries kept per workspace (no-out / out / sink).
 _COMBINE_STATIC_KEY_LIMIT = 8
-# Prefill PCP K/V gather kernel tile and eligibility bounds.
+# Prefill PCP K/V gather kernel tile and eligibility bounds. Large prefills
+# (32K prompt -> 40,960 local rows, 167.8 MB for K+V) fall back to two
+# ``torch.index_select`` calls so the transient gather buffer stays small
+# while prefill MoE runs.
 _MAX_FAST_PREFILL_ROWS = 1 << 20
+_MAX_FAST_PREFILL_ROWS_SMALL = 4096
+_MAX_FAST_PREFILL_KV_BYTES = 32 * 1024 * 1024
 _MAX_FAST_KV_ELEMS = 2048
 _MAX_FAST_KV_TOTAL_ELEMS = 1 << 30
+# Rows up to this bound may keep the 2D view/source cache in FastSinkApply;
+# larger prefills rebuild views locally so layer query/output/LSE tensors are
+# never pinned across MoE.
+_SINK_VIEW_CACHE_MAX_ROWS = 4096
 
 
 def is_torch_compiling() -> bool:
@@ -811,9 +820,14 @@ class PrefillKVGather:
         kv_elems = int(kv_heads) * int(head_dim)
         if num_rows <= 0 or num_rows > _MAX_FAST_PREFILL_ROWS:
             return False
+        if num_rows > _MAX_FAST_PREFILL_ROWS_SMALL:
+            return False
         if src_rows <= 0 or kv_elems <= 0 or kv_elems > _MAX_FAST_KV_ELEMS:
             return False
         if num_rows * kv_elems > _MAX_FAST_KV_TOTAL_ELEMS:
+            return False
+        kv_bytes = num_rows * kv_elems * int(key.element_size()) * 2
+        if kv_bytes > _MAX_FAST_PREFILL_KV_BYTES:
             return False
         return True
 
@@ -1293,6 +1307,8 @@ class FastSinkApply:
         self._runner: CachedTritonRunner | None = None
         self._layout_sig = None
         self._sink_static_key = None
+        self._elig_sig = None
+        self._elig_result = False
         self._query_source = None
         self._q2d = None
         self._out_source = None
@@ -1301,6 +1317,15 @@ class FastSinkApply:
         self._lse2d = None
         self._direct_runner = None
         self._direct_key = None
+
+    def _clear_view_cache(self) -> None:
+        """Drop cached views and their source tensor references."""
+        self._query_source = None
+        self._q2d = None
+        self._out_source = None
+        self._out2d = None
+        self._lse_source = None
+        self._lse2d = None
 
     @staticmethod
     def is_eligible(
@@ -1360,41 +1385,68 @@ class FastSinkApply:
         num_kv_heads,
         head_dim,
     ) -> bool:
-        if not self.is_eligible(
-            query,
-            attn_output,
-            lse,
-            sink_key,
-            scale,
+        def _fingerprint(tensor):
+            return _stable_tensor_fingerprint(tensor) if isinstance(tensor, torch.Tensor) else None
+
+        elig_sig = (
+            _fingerprint(query),
+            _fingerprint(attn_output),
+            _fingerprint(lse),
+            _fingerprint(sink_key),
             num_tokens,
             num_heads,
             num_kv_heads,
             head_dim,
-        ):
+            (type(scale).__name__, scale) if isinstance(scale, (bool, int, float)) else (type(scale).__name__, repr(scale)),
+        )
+        if self._elig_sig == elig_sig:
+            eligible = self._elig_result
+        else:
+            eligible = self.is_eligible(
+                query,
+                attn_output,
+                lse,
+                sink_key,
+                scale,
+                num_tokens,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+            )
+            self._elig_sig = elig_sig
+            self._elig_result = eligible
+        if not eligible:
             return False
         num_rows = num_tokens * num_heads
         if self._runner is None:
             self._runner = CachedTritonRunner(_triton_sink_apply)
         expected_2d = (num_rows, head_dim)
-        if query is self._query_source and self._q2d is not None and self._q2d.shape == expected_2d:
-            q2d = self._q2d
-        else:
-            q2d = query.view(num_rows, head_dim)
-            self._query_source = query
-            self._q2d = q2d
-        if attn_output is self._out_source and self._out2d is not None and self._out2d.shape == expected_2d:
-            out2d = self._out2d
-        else:
-            out2d = attn_output.view(num_rows, head_dim)
-            self._out_source = attn_output
-            self._out2d = out2d
         expected_lse_shape = (num_tokens, num_heads)
-        if lse is self._lse_source and self._lse2d is not None and self._lse2d.shape == expected_lse_shape:
-            lse2d = self._lse2d
+        if num_rows <= _SINK_VIEW_CACHE_MAX_ROWS:
+            if query is self._query_source and self._q2d is not None and self._q2d.shape == expected_2d:
+                q2d = self._q2d
+            else:
+                q2d = query.view(num_rows, head_dim)
+                self._query_source = query
+                self._q2d = q2d
+            if attn_output is self._out_source and self._out2d is not None and self._out2d.shape == expected_2d:
+                out2d = self._out2d
+            else:
+                out2d = attn_output.view(num_rows, head_dim)
+                self._out_source = attn_output
+                self._out2d = out2d
+            if lse is self._lse_source and self._lse2d is not None and self._lse2d.shape == expected_lse_shape:
+                lse2d = self._lse2d
+            else:
+                lse2d = lse.view(num_tokens, num_heads)
+                self._lse_source = lse
+                self._lse2d = lse2d
         else:
+            # Large prefill: never retain views/sources across layers/MoE.
+            q2d = query.view(num_rows, head_dim)
+            out2d = attn_output.view(num_rows, head_dim)
             lse2d = lse.view(num_tokens, num_heads)
-            self._lse_source = lse
-            self._lse2d = lse2d
+            self._clear_view_cache()
         grid = (triton.cdiv(num_rows, _SINK_BLOCK_ROWS), 1, 1)
         args_tail = (
             float(scale),
