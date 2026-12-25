@@ -35,8 +35,17 @@ vllm-ascend ``UpdatableGraph`` mechanism.  The FIA v2 call is registered as an
 from the live attention metadata before every replay, and the sink correction
 is captured as regular graph ops on the task's output buffers.  The LSE is
 requested explicitly (``return_softmax_lse=True``) because the ``.out`` variant
-only fills the LSE buffer when the flag is set.  Chunked-prefill phase split
-and context parallelism remain unsupported.
+only fills the LSE buffer when the flag is set.
+
+Prefill context parallelism (PCP) is supported by this bf16 sink backend: PCP
+partitions prefill tokens into tail-aligned fragments, so the FIA LSE used by
+the sink correction is complete per fragment and no cross-rank LSE merge is
+needed.  Decode context parallelism (DCP) is provided by the
+``IQuestQ1AscendAttentionDCPImpl`` specialization in ``attention_dcp.py``: it
+merges the per-shard partial output/LSE across DCP ranks first and applies the
+sink with the merged LSE.  The C8-MXFP8/QFA backend has its own DCP
+specialization (``attention_c8_mxfp_dcp.py``, standalone DCP) while keeping
+the replicated-cache PCP path.
 """
 
 import torch
@@ -53,6 +62,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionState,
     FIAV2ParamProvider,
 )
+from vllm_ascend.attention.utils import enable_dcp
 from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
@@ -70,6 +80,11 @@ class IQuestQ1AscendAttentionImpl(AscendAttentionBackendImpl):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # AscendAttentionBackendImpl gates PCP on ``type(self) is
+        # AscendAttentionBackendImpl`` so that derived backends opt in
+        # explicitly. This sink-aware subclass keeps the canonical PCP data
+        # path (gather -> cache write -> local-query FIA), so opt in here.
+        self.pcp_enabled = self.vllm_config.parallel_config.prefill_context_parallel_size > 1
         self._sink_key: torch.Tensor | None = None
 
     @property
@@ -292,15 +307,31 @@ class IQuestQ1AscendAttentionBackend(AscendAttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type["IQuestQ1AscendAttentionImpl"]:
+        if enable_dcp():
+            from vllm_ascend.models.iquest_q1.attention_dcp import IQuestQ1AscendAttentionDCPImpl
+
+            return IQuestQ1AscendAttentionDCPImpl
         return IQuestQ1AscendAttentionImpl
 
     @staticmethod
     def get_builder_cls() -> type[AscendAttentionMetadataBuilder]:
+        if enable_dcp():
+            from vllm_ascend.attention.context_parallel.attention_cp import (
+                AscendAttentionDCPMetadataBuilder,
+            )
+
+            return AscendAttentionDCPMetadataBuilder
         return AscendAttentionMetadataBuilder
 
     @classmethod
     def supports_pcp(cls) -> bool:
-        return False
+        # The bf16 sink path inherits AscendAttentionBackendImpl.forward, which
+        # performs the PCP K/V gather and cache write before this impl's FIA
+        # call. PCP keeps every rank-local fragment tail-aligned with its own
+        # (prefix + chunk) sequence length, so the per-token LSE returned by FIA
+        # is already the complete softmax denominator and the sink correction
+        # stays exact without a cross-rank LSE merge (that is DCP's contract).
+        return True
 
     @classmethod
     def uses_fia_v2(cls) -> bool:

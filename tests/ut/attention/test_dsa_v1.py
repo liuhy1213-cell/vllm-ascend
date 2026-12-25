@@ -985,7 +985,9 @@ def test_build_classifies_short_speculative_extends_as_decodes(
     req_metadata = MagicMock()
     builder.build_req_metadata = MagicMock(return_value=req_metadata)
     builder.build_req_metadata_for_drafting = MagicMock(return_value=req_metadata)
-    builder.spec_slot_mapping = [torch.zeros((16, 2), dtype=torch.int32)]
+    builder.spec_slot_mapping = [
+        torch.zeros((16, *builder.slot_mapping.shape[1:]), dtype=torch.int32)
+    ]
     rope_buffer = torch.ones(14)
     shared_metadata: dict[str, Any] = {}
 
@@ -1001,7 +1003,9 @@ def test_build_classifies_short_speculative_extends_as_decodes(
         patch(
             "vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan",
             return_value=_mock_dsa_kv_plan(
-                format_dsa_slot_mapping=torch.zeros((14, 2), dtype=torch.int32),
+                format_dsa_slot_mapping=torch.zeros(
+                    (14, *builder.slot_mapping.shape[1:]), dtype=torch.int32
+                ),
             ),
         ),
         patch(
@@ -1074,7 +1078,9 @@ def test_build_matches_rope_positions_to_graph_mode(full_graph_mode: bool, expec
         patch(
             "vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan",
             return_value=_mock_dsa_kv_plan(
-                format_dsa_slot_mapping=torch.zeros((16, 2), dtype=torch.int32),
+                format_dsa_slot_mapping=torch.zeros(
+                    (16, *builder.slot_mapping.shape[1:]), dtype=torch.int32
+                ),
             ),
         ),
         patch(
@@ -1186,7 +1192,14 @@ def test_build_draft_req_metadata_plans_shared_visible_kv(deferred: bool, seq_le
 def test_build_reuses_batched_slot_values_in_persistent_buffer():
     builder = _make_builder(compressor_ratio=1)
     count = 3
-    expected = torch.tensor([[4, 7], [-1, -1], [8, 0]], dtype=torch.int32)
+    # The plan decides the slot layout: flat physical slots on A5, otherwise
+    # [token, block_offset] pairs.
+    slot_tail = builder.slot_mapping.shape[1:]
+    expected = (
+        torch.tensor([[4, 7], [-1, -1], [8, 0]], dtype=torch.int32)
+        if slot_tail
+        else torch.tensor([4, -1, 8], dtype=torch.int32)
+    )
     pointer = builder.slot_mapping.data_ptr()
     lengths = torch.tensor([10], dtype=torch.int32)
     common = SimpleNamespace(
@@ -1214,7 +1227,8 @@ def test_build_reuses_batched_slot_values_in_persistent_buffer():
     assert builder.slot_mapping.data_ptr() == pointer
     torch.testing.assert_close(builder.slot_mapping[:count], expected, rtol=0, atol=0)
     expected.zero_()
-    assert builder.slot_mapping[0, 0] == 4
+    first = builder.slot_mapping[0, 0] if slot_tail else builder.slot_mapping[0]
+    assert first == 4
 
 
 def test_build_req_metadata_preserves_zero_max_sequence_lengths():

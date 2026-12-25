@@ -13,7 +13,12 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState, FIAV2ParamProvider
+from vllm_ascend.attention.attention_v1 import (
+    AscendAttentionBackend,
+    AscendAttentionBackendImpl,
+    AscendAttentionState,
+    FIAV2ParamProvider,
+)
 from vllm_ascend.models.iquest_q1.attention import (
     SWA_INT_MAX,
     IQuestQ1AscendAttentionBackend,
@@ -31,6 +36,24 @@ HEAD_SIZE = 8
 SCALE = 0.25
 NUM_TOKENS = 4
 ATTENTION_MODULE = "vllm_ascend.models.iquest_q1.attention"
+
+
+def test_backend_declares_pcp_support():
+    """PCP cannot start unless the layer backend advertises it."""
+    assert IQuestQ1AscendAttentionBackend.supports_pcp() is True
+
+
+@pytest.mark.parametrize("pcp_size,expected", [(1, False), (2, True)])
+def test_impl_opts_into_pcp(monkeypatch, pcp_size, expected):
+    """The sink impl must re-open the PCP gate the base class keeps for itself."""
+    fake_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size)
+    )
+    monkeypatch.setattr(AscendAttentionBackendImpl, "__init__", lambda self, *args, **kwargs: None)
+    impl = IQuestQ1AscendAttentionImpl.__new__(IQuestQ1AscendAttentionImpl)
+    impl.vllm_config = fake_config
+    IQuestQ1AscendAttentionImpl.__init__(impl)
+    assert impl.pcp_enabled is expected
 
 
 def _make_impl(sliding_window=None):

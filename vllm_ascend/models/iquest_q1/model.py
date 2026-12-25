@@ -122,6 +122,16 @@ def _use_sequence_parallel(vllm_config) -> bool:
     parallel = vllm_config.parallel_config
     if parallel.tensor_parallel_size <= 1:
         return False
+    if parallel.prefill_context_parallel_size > 1:
+        # PCP already partitions prefill tokens across ranks (including the
+        # TP ranks that form the local fragment). Running FlashComm1 SP on the
+        # PCP-local batch would shard it a second time and break the
+        # expanded-slot-mapping contract the PCP cache gather relies on.
+        logger.warning_once(
+            "IQuest-Q1 FlashComm1 sequence parallelism is disabled because "
+            "prefill context parallelism (PCP) is enabled."
+        )
+        return False
     if not getattr(parallel, "use_sequence_parallel_moe", False):
         return False
     return _flashcomm_enabled(vllm_config)

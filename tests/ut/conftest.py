@@ -27,10 +27,18 @@ run on CPU via mocks.
 """
 
 import importlib.util
+import os
 import subprocess
 import sys
 import types
 from unittest.mock import MagicMock
+
+# NPU hosts still run the CPU UTs through the torch_npu mock path. Force it
+# explicitly there: hiding npu-smi is not enough because torch autoloads the
+# real torch_npu extension and conflicts with the mock modules.
+_force_cpu_mock = os.environ.get("VLLM_ASCEND_UT_CPU_MOCK", "").strip().lower() in ("1", "true", "yes")
+if _force_cpu_mock:
+    os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 
 try:
     # Note: do not import torch here for cpu env, which will lead to circle import error.
@@ -39,7 +47,9 @@ try:
 except (subprocess.CalledProcessError, FileNotFoundError):
     _npu_available = False
 
-if not _npu_available:
+_cpu_mock = (not _npu_available) or _force_cpu_mock
+
+if _cpu_mock:
     triton_runtime = MagicMock()
     triton_runtime.driver.active.utils.get_device_properties.return_value = {
         "num_aic": 8,
@@ -224,7 +234,7 @@ from vllm_ascend.utils import (  # noqa: E402
 )
 
 # Mock torch_npu AFTER vllm_ascend import to avoid circular import in accelerate
-if not _npu_available:
+if _cpu_mock:
     sys.modules["torch_npu"].npu.current_device = MagicMock(return_value="cpu")
     sys.modules["torch_npu._inductor"] = MagicMock()
     sys.modules["torch_npu"]._npu_flash_attention = MagicMock()  # type: ignore[attr-defined]
@@ -243,7 +253,32 @@ if not _npu_available:
     sys.modules["torch_npu"].npu_moe_token_unpermute = MagicMock()  # type: ignore[attr-defined]
     sys.modules["torch_npu"].npu_moe_init_routing_v2 = MagicMock()  # type: ignore[attr-defined]
     sys.modules["torch_npu"].npu_quant_matmul = MagicMock()  # type: ignore[attr-defined]
-    sys.modules["torch_npu"].npu_rms_norm = MagicMock()  # type: ignore[attr-defined]
+    def _cpu_rms_norm(x, gamma, eps):
+        """Torch fallback for torch_npu.npu_rms_norm.
+
+        A bare MagicMock returns a MagicMock tensor, which then breaks real
+        module forwards that feed the result into torch ops (e.g. the MTP
+        draft head). Match the device op's (normed, rstd) contract.
+        """
+        # Use the same fp32 reference math the fused op follows, so bit-exact
+        # comparisons in the model tests hold on CPU.
+        normed = torch.nn.functional.rms_norm(
+            x.float(), (x.shape[-1],), gamma.float(), eps
+        ).to(x.dtype)
+        return normed, None
+
+    def _cpu_add_rms_norm(x, residual, gamma, eps):
+        """Torch fallback for torch_npu.npu_add_rms_norm -> (normed, rstd, summed)."""
+        summed = x + residual
+        normed, _ = _cpu_rms_norm(summed, gamma, eps)
+        return normed, None, summed
+
+    sys.modules["torch_npu"].npu_rms_norm = MagicMock(  # type: ignore[attr-defined]
+        side_effect=_cpu_rms_norm
+    )
+    sys.modules["torch_npu"].npu_add_rms_norm = MagicMock(  # type: ignore[attr-defined]
+        side_effect=_cpu_add_rms_norm
+    )
     sys.modules["torch_npu"].npu_interleave_rope = MagicMock()  # type: ignore[attr-defined]
     sys.modules["torch_npu"].npu_dynamic_block_quant = MagicMock()  # type: ignore[attr-defined]
     sys.modules["torch_npu"].npu_dynamic_quant = MagicMock(  # type: ignore[attr-defined]
@@ -272,7 +307,7 @@ adapt_patch(True)
 # register Ascend CustomOp here because uts will use this
 register_ascend_customop()
 
-if not _npu_available:
+if _cpu_mock:
     import torch
 
     from tests.ut.helpers.golden_copy_and_expand import npu_copy_and_expand_eagle_inputs_stub

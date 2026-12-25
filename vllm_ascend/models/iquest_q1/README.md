@@ -59,7 +59,14 @@ context parallelism remain unsupported).
 
 ## v0 scope / limitations
 
-- No quantization (bf16 only), no LoRA weights, no context parallelism.
+- No quantization (bf16 only), no LoRA weights.
+- Prefill context parallelism (PCP) is supported on the bf16 sink path (the
+  learned sink only rescales the softmax denominator, and PCP fragments are
+  tail-aligned so each fragment's LSE is complete). Decode context parallelism
+  (DCP) is supported on the bf16 path through `attention_dcp.py` and on the
+  C8-MXFP8/QFA path through `attention_c8_mxfp_dcp.py` (standalone DCP only);
+  both merge partial output/LSE before applying the sink. SWA layers currently
+  require single-token decode and (for QFA) a prefill without sharded history.
 
 ## Running
 
