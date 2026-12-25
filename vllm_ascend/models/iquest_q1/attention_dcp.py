@@ -1965,6 +1965,8 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         decode,
         query_lens,
     ) -> tuple[bool, str]:
+        if not bool(envs.VLLM_ASCEND_DCP_MIXED_OVERLAP):
+            return False, "VLLM_ASCEND_DCP_MIXED_OVERLAP=0"
         if not self._fast_merge_enabled():
             return False, "VLLM_ASCEND_DCP_FAST_MERGE=0"
         if _extra_ctx_capturing():
@@ -2044,6 +2046,7 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         except Exception:
             merge_groups = None
         return (
+            bool(envs.VLLM_ASCEND_DCP_MIXED_OVERLAP),
             self._fast_merge_enabled(),
             _extra_ctx_capturing(),
             is_torch_compiling(),

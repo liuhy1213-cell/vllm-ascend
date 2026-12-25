@@ -827,7 +827,8 @@ def _overlap_impl():
     return impl
 
 
-def _patch_overlap_env(monkeypatch, *, capturing=False, compiling=False):
+def _patch_overlap_env(monkeypatch, *, capturing=False, compiling=False, overlap=1):
+    monkeypatch.setattr(dcp_attention.envs, "VLLM_ASCEND_DCP_MIXED_OVERLAP", overlap)
     monkeypatch.setattr(dcp_attention, "is_torch_compiling", lambda: compiling)
     monkeypatch.setattr(
         dcp_attention,
@@ -887,6 +888,14 @@ def test_overlap_eligibility_baseline_and_rejections(monkeypatch):
     assert impl._should_overlap_mixed_batch(metadata, torch.randn(5, 12, 256, dtype=torch.bfloat16)[..., ::2]) is False
     long_query = torch.randn(20, 12, 128, dtype=torch.bfloat16)
     assert impl._should_overlap_mixed_batch(_mixed_metadata(decode_q=tuple(range(1, 18))), long_query) is False
+
+
+def test_overlap_rejected_when_env_disabled(monkeypatch):
+    _patch_overlap_env(monkeypatch, overlap=0)
+    impl = _overlap_impl()
+    metadata = _mixed_metadata()
+    query = torch.randn(5, 12, 128, dtype=torch.bfloat16)
+    assert impl._should_overlap_mixed_batch(metadata, query) is False
 
 
 def test_overlap_rejected_when_key_cache_missing(monkeypatch):
