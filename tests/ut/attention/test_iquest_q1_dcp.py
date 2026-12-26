@@ -2949,3 +2949,66 @@ def test_forward_prefill_current_kv_fia_v2_failure_falls_back_to_v1_and_disables
     assert out2 is dest2 and torch.equal(lse2, expected_lse)
     assert len(v2_out_calls) == 1
     assert len(v1_out_calls) == 2
+
+
+def test_combined_kv_gather_reshape_and_cache_pcp(monkeypatch):
+    _patch_overlap_env(monkeypatch)
+    monkeypatch.setattr(dcp_attention.envs, "VLLM_ASCEND_DCP_COMBINED_KV_GATHER", 1)
+    impl = _overlap_impl()
+    impl.is_pcp_decode_sharded = False
+
+    class _FakePcpGroup:
+        world_size = 2
+
+        def all_gather(self, tensor, dim=0):
+            assert dim == 0
+            return torch.cat((tensor, tensor + 10), dim=0)
+
+    impl.pcp_group = _FakePcpGroup()
+    captured = {}
+
+    def fake_reshape_and_cache(query, key, value, kv_cache, attn_metadata, output):
+        captured["key"] = key.clone()
+        captured["value"] = value.clone()
+        captured["slot_mapping"] = attn_metadata.slot_mapping.clone()
+        captured["num_actual_tokens"] = attn_metadata.num_actual_tokens
+
+    impl.reshape_and_cache = fake_reshape_and_cache
+
+    key = torch.arange(2 * 2 * 4, dtype=torch.float32).reshape(2, 2, 4)
+    value = key + 100
+    slots = torch.tensor([10, 11, 20, 21], dtype=torch.int64)
+
+    def make_meta(num_decode_tokens):
+        return SimpleNamespace(
+            slot_mapping=slots.clone(),
+            pcp_local_num_input_tokens=2,
+            num_decode_tokens=num_decode_tokens,
+            num_actual_tokens=7,
+        )
+
+    # Pure prefill (num_decode=0): one combined all_gather, all slots preserved.
+    meta = make_meta(0)
+    out_q, cache_key, cache_value, out = impl._reshape_and_cache_pcp(
+        torch.empty(1), key, value, (torch.empty(1), torch.empty(1)), meta, torch.empty(1)
+    )
+    assert out_q.shape == (1,) and out.shape == (1,)
+    expected_key = torch.cat((key[:2], key[:2] + 10), dim=0)
+    expected_value = torch.cat((value[:2], value[:2] + 10), dim=0)
+    assert torch.equal(cache_key, expected_key)
+    assert torch.equal(cache_value, expected_value)
+    assert torch.equal(captured["slot_mapping"], slots)
+    assert captured["num_actual_tokens"] == 4
+    assert meta.num_actual_tokens == 7
+    assert torch.equal(meta.slot_mapping, slots)
+
+    # Replicated decode prefix (num_decode=1): local row 0 kept first, prefill
+    # rows gathered across pcp ranks in rank-major order with matching slots.
+    meta = make_meta(1)
+    impl._reshape_and_cache_pcp(
+        torch.empty(1), key, value, (torch.empty(1), torch.empty(1)), meta, torch.empty(1)
+    )
+    assert torch.equal(captured["key"], torch.cat((key[:1], key[1:2], key[1:2] + 10), dim=0))
+    assert torch.equal(captured["value"], torch.cat((value[:1], value[1:2], value[1:2] + 10), dim=0))
+    assert torch.equal(captured["slot_mapping"], torch.tensor([10, 11, 21], dtype=torch.int64))
+    assert meta.num_actual_tokens == 7

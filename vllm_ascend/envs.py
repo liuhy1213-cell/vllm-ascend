@@ -105,6 +105,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # the merge collective with prefill attention. Default: 0 (off; the
     # VLLM_ASCEND_DCP_MIXED_OVERLAP switch selects the legacy two-stream path).
     "VLLM_ASCEND_DCP_MIXED_COMM_OVERLAP": lambda: _strict_binary_env("VLLM_ASCEND_DCP_MIXED_COMM_OVERLAP", "0"),
+    # Experimental DCP prefill path: gather K and V from the PCP group with a
+    # single combined all_gather (instead of one collective per tensor) in
+    # _reshape_and_cache_pcp. Default: 0 (off; base vllm helper used).
+    "VLLM_ASCEND_DCP_COMBINED_KV_GATHER": lambda: _strict_binary_env("VLLM_ASCEND_DCP_COMBINED_KV_GATHER", "0"),
 }
 
 # end-env-vars-definition

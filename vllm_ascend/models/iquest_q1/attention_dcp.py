@@ -38,6 +38,7 @@ from vllm_ascend.attention.context_parallel.attention_cp import (
 )
 from vllm_ascend.attention.context_parallel.common_cp import (
     CPKVScope,
+    get_pcp_num_replicated_tokens,
     use_history_current_split_decode,
 )
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -370,6 +371,80 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
     # ------------------------------------------------------------------
     # Standalone-DCP topology checks
     # ------------------------------------------------------------------
+    def _reshape_and_cache_pcp(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendMetadata,
+        output: torch.Tensor,
+    ):
+        """Gather PCP-local prefill K/V and write them to the KV cache.
+
+        Default delegates to the base implementation (two PCP all-gathers,
+        one for K and one for V). With VLLM_ASCEND_DCP_COMBINED_KV_GATHER=1
+        K and V are concatenated on the head dimension and gathered in one
+        collective, then sliced back into contiguous tensors; decode prefix
+        and slot-mapping handling mirror vllm's _gather_prefill_cache_inputs.
+        """
+        if not bool(envs.VLLM_ASCEND_DCP_COMBINED_KV_GATHER):
+            return super()._reshape_and_cache_pcp(query, key, value, kv_cache, attn_metadata, output)
+        if len(kv_cache) <= 1:
+            return query, key, value, output
+        expanded_slot_mapping = attn_metadata.slot_mapping
+        local_num_input_tokens = attn_metadata.pcp_local_num_input_tokens
+        assert local_num_input_tokens is not None, "PCP GQA metadata must be finalized before execution."
+        if key.shape[0] < local_num_input_tokens:
+            raise RuntimeError(
+                f"PCP GQA input is shorter than the rank-local padded batch: {key.shape[0]} < {local_num_input_tokens}."
+            )
+        local_num_actual_tokens = attn_metadata.num_actual_tokens
+        num_decode = get_pcp_num_replicated_tokens(
+            attn_metadata.num_decode_tokens,
+            getattr(self, "is_pcp_decode_sharded", False),
+        )
+        if num_decode > local_num_input_tokens:
+            num_decode = local_num_input_tokens
+        key_local = key[:local_num_input_tokens]
+        value_local = value[:local_num_input_tokens]
+        if num_decode == local_num_input_tokens:
+            cache_key, cache_value = key_local, value_local
+            cache_slot_mapping = expanded_slot_mapping[:num_decode]
+        else:
+            pcp_group = getattr(self, "pcp_group", None)
+            pcp_size = int(getattr(pcp_group, "world_size", 1))
+            prefill_key = key_local[num_decode:]
+            prefill_value = value_local[num_decode:]
+            together = torch.cat((prefill_key, prefill_value), dim=-1)
+            gathered = pcp_group.all_gather(together.contiguous(), dim=0)
+            head_dim = int(key_local.shape[-1])
+            gathered_key = gathered[..., :head_dim].contiguous()
+            gathered_value = gathered[..., head_dim:].contiguous()
+            gathered_slot_mapping = expanded_slot_mapping[: pcp_size * local_num_input_tokens]
+            if num_decode == 0:
+                cache_key = gathered_key
+                cache_value = gathered_value
+                cache_slot_mapping = gathered_slot_mapping
+            else:
+                cache_key = torch.cat((key_local[:num_decode], gathered_key), dim=0)
+                cache_value = torch.cat((value_local[:num_decode], gathered_value), dim=0)
+                rank_slot_mappings = gathered_slot_mapping.view(pcp_size, local_num_input_tokens)
+                cache_slot_mapping = torch.cat(
+                    (
+                        rank_slot_mappings[0, :num_decode],
+                        rank_slot_mappings[:, num_decode:].flatten(),
+                    )
+                )
+        try:
+            attn_metadata.slot_mapping = cache_slot_mapping
+            attn_metadata.num_actual_tokens = cache_key.shape[0]
+            self.reshape_and_cache(query, cache_key, cache_value, kv_cache, attn_metadata, output)
+        finally:
+            attn_metadata.slot_mapping = expanded_slot_mapping
+            attn_metadata.num_actual_tokens = local_num_actual_tokens
+        return query, cache_key, cache_value, output
+
     def _validate_gqa_dcp(self) -> None:
         """Apply the GQA head-sharding rule for standalone DCP.
 
