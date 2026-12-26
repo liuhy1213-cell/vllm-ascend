@@ -1942,11 +1942,18 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             if getattr(self, "_dcp_overlap_used_logged", False):
                 return
             self._dcp_overlap_used_logged = True
-            logger.warning(
-                "IQuest-Q1 DCP mixed decode+prefill overlap active (%s): decode merge all-gather "
-                "on main stream, prefill on side stream.",
-                reason,
-            )
+            if bool(envs.VLLM_ASCEND_DCP_MIXED_COMM_OVERLAP) and not bool(envs.VLLM_ASCEND_DCP_MIXED_OVERLAP):
+                logger.warning(
+                    "IQuest-Q1 DCP mixed decode+prefill comm-overlap active (%s): decode/prefill FIA "
+                    "on main stream, merge all-gather on comm stream.",
+                    reason,
+                )
+            else:
+                logger.warning(
+                    "IQuest-Q1 DCP mixed decode+prefill overlap active (%s): decode merge all-gather "
+                    "on main stream, prefill on side stream.",
+                    reason,
+                )
         else:
             if getattr(self, "_dcp_overlap_rejected_logged", False):
                 return
@@ -1965,8 +1972,10 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         decode,
         query_lens,
     ) -> tuple[bool, str]:
-        if not bool(envs.VLLM_ASCEND_DCP_MIXED_OVERLAP):
-            return False, "VLLM_ASCEND_DCP_MIXED_OVERLAP=0"
+        overlap_enabled = bool(envs.VLLM_ASCEND_DCP_MIXED_OVERLAP)
+        comm_overlap_enabled = bool(envs.VLLM_ASCEND_DCP_MIXED_COMM_OVERLAP)
+        if not (overlap_enabled or comm_overlap_enabled):
+            return False, "VLLM_ASCEND_DCP_MIXED_OVERLAP=0 and VLLM_ASCEND_DCP_MIXED_COMM_OVERLAP=0"
         if not self._fast_merge_enabled():
             return False, "VLLM_ASCEND_DCP_FAST_MERGE=0"
         if _extra_ctx_capturing():
@@ -2047,6 +2056,7 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             merge_groups = None
         return (
             bool(envs.VLLM_ASCEND_DCP_MIXED_OVERLAP),
+            bool(envs.VLLM_ASCEND_DCP_MIXED_COMM_OVERLAP),
             self._fast_merge_enabled(),
             _extra_ctx_capturing(),
             is_torch_compiling(),
@@ -2234,6 +2244,138 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             output[num_decode_tokens : num_decode_tokens + current_output.shape[0]] = current_output
         return output
 
+    def _forward_mixed_comm_overlap(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AscendAttentionDCPMetadata,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        """Mixed decode+prefill with a single compute stream (main).
+
+        Decode FIA/pack and prefill current-KV attention both run on the main
+        stream, avoiding two compute streams competing on the NPU. Only the
+        PCP merge all-gather is moved to cp_decode_comm_stream(), event-linked
+        after the decode FIA/pack and before the decode combine, so it still
+        overlaps the prefill attention.
+        """
+        prefill = attn_metadata.prefill
+        decode = attn_metadata.decode
+        assert prefill is not None and decode is not None and decode.actual_seq_lengths_q is not None
+        self._maybe_clear_prefill_fia_out_cache(attn_metadata)
+        num_decode_tokens = attn_metadata.num_decode_tokens
+        decode_query_end = decode.actual_seq_lengths_q[-1]
+        decode_query = query[:decode_query_end].contiguous()
+        main_stream = torch.npu.current_stream()
+        comm_stream = cp_decode_comm_stream()
+
+        sink_key = getattr(self, "_sink_key", None)
+        sink_bundle = (decode_query, sink_key, self.scale, self.num_kv_heads) if sink_key is not None else None
+
+        # Direct prefill output is only safe when the decode and prefill slices
+        # of the caller output are disjoint (decode_query_end <= num_decode_tokens).
+        prefill_out = None
+        if (
+            isinstance(output, torch.Tensor)
+            and output.ndim == 3
+            and output.dtype == torch.bfloat16
+            and output.is_contiguous()
+            and decode_query_end <= num_decode_tokens
+        ):
+            local_tokens = attn_metadata.num_actual_tokens - num_decode_tokens
+            if local_tokens > 0 and num_decode_tokens + local_tokens <= output.shape[0]:
+                candidate = output[num_decode_tokens : num_decode_tokens + local_tokens]
+                if candidate.dtype == torch.bfloat16 and candidate.is_contiguous():
+                    prefill_out = candidate
+
+        # Decode DCP chain: FIA / pack on the main stream.
+        (history_query,) = self._dcp_all_gather_fragments(decode_query, dim=1)
+        num_heads = history_query.shape[1]
+        assert self.key_cache is not None and self.value_cache is not None
+        k_cache = self.key_cache.view(self.key_cache.shape[0], self.key_cache.shape[1], -1)
+        v_cache = self.value_cache.view(self.value_cache.shape[0], self.value_cache.shape[1], -1)
+        helper = self._get_fast_decode_merge(1, self.pcp_group)
+        ws = None
+        history_output = None
+        history_lse = None
+        prepare_dest = getattr(helper, "prepare_attention_destination", None)
+        if callable(prepare_dest):
+            ws = self._try_direct_decode_fia_out(
+                history_query,
+                k_cache,
+                v_cache,
+                attn_metadata,
+                CPKVScope.FULL,
+                num_heads,
+                helper,
+                sink_bundle,
+            )
+            if ws is not None:
+                self._note_fast_merge_decision(True, f"PCP world_size={self.pcp_group.world_size}")
+        if ws is None:
+            history_output, history_lse = self._run_dcp_attention(
+                history_query,
+                k_cache,
+                v_cache,
+                attn_metadata,
+                CPKVScope.FULL,
+                num_heads,
+            )
+            ws = helper.prepare(history_output, history_lse, sink_bundle)
+        if ws is None:
+            # No async workspace: fall back to the legacy serial decode-then-prefill order.
+            merged, merged_lse = self._merge_dcp_output_and_lse(history_output, history_lse)
+            self._apply_sink_key(decode_query, merged, merged_lse, merged.shape[0])
+            output[:decode_query_end] = merged
+            current_output, current_lse = self._forward_prefill_current_kv(
+                query, key, value, attn_metadata, out=prefill_out
+            )
+            local_query = query[num_decode_tokens : attn_metadata.num_actual_tokens]
+            self._apply_prefill_sink(local_query, current_output, current_lse, attn_metadata)
+            if current_output is not prefill_out:
+                self._record_stream(current_output, main_stream)
+            self._record_stream(current_lse, main_stream)
+            if current_output is not prefill_out:
+                output[num_decode_tokens : num_decode_tokens + current_output.shape[0]] = current_output
+            return output
+
+        # Launch only the merge all-gather on the comm stream, after the send
+        # buffer written on main is visible to it.
+        send_ready = main_stream.record_event()
+        with torch_npu.npu.stream(comm_stream):
+            comm_stream.wait_event(send_ready)
+            for tensor in (getattr(ws, "send", None), getattr(ws, "recv", None)):
+                if isinstance(tensor, torch.Tensor):
+                    self._record_stream(tensor, comm_stream)
+            helper.launch_all_gather_workspace(ws)
+            gather_done = comm_stream.record_event()
+
+        # Prefill current-KV + sink on the main compute stream while the merge
+        # all-gather is in flight on the comm stream.
+        current_output, current_lse = self._forward_prefill_current_kv(
+            query, key, value, attn_metadata, out=prefill_out
+        )
+        local_query = query[num_decode_tokens : attn_metadata.num_actual_tokens]
+        self._apply_prefill_sink(local_query, current_output, current_lse, attn_metadata)
+
+        # Back on main: wait for the comm-stream all-gather, then complete the
+        # decode merge (combine + fused sink) and write both output slices.
+        main_stream.wait_event(gather_done)
+        merged, merged_lse, sink_fused = helper.finish_workspace(ws, sink=sink_bundle, out=None)
+        if not sink_fused:
+            if not self._try_fast_sink(decode_query, merged, merged_lse, merged.shape[0]):
+                self._apply_sink_key(decode_query, merged, merged_lse, merged.shape[0])
+        output[:decode_query_end] = merged
+
+        written_direct = prefill_out is not None and current_output is prefill_out
+        if not written_direct:
+            self._record_stream(current_output, main_stream)
+        self._record_stream(current_lse, main_stream)
+        if not written_direct:
+            output[num_decode_tokens : num_decode_tokens + current_output.shape[0]] = current_output
+        return output
+
     def forward_impl(
         self,
         query: torch.Tensor,
@@ -2250,6 +2392,8 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             and attn_metadata.num_prefills > 0
             and self._should_overlap_mixed_batch(attn_metadata, query)
         ):
+            if bool(envs.VLLM_ASCEND_DCP_MIXED_COMM_OVERLAP):
+                return self._forward_mixed_comm_overlap(query, key, value, attn_metadata, output)
             return self._forward_mixed_overlap(query, key, value, attn_metadata, output)
         if attn_metadata.num_decodes > 0:
             assert attn_metadata.decode is not None and attn_metadata.decode.actual_seq_lengths_q is not None

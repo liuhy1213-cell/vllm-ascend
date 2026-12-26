@@ -98,6 +98,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     # ranks) and slow the mixed step (291 ms vs 218 ms for serial/fused).
     # Default: 0 (serial decode-then-prefill); 1 restores the overlap path.
     "VLLM_ASCEND_DCP_MIXED_OVERLAP": lambda: _strict_binary_env("VLLM_ASCEND_DCP_MIXED_OVERLAP", "0"),
+    # Experimental mixed decode+prefill schedule: keep decode FIA/pack and
+    # prefill current-KV attention on the main compute stream, and run only the
+    # PCP merge all-gather on cp_decode_comm_stream() (event-linked with main).
+    # Avoids two compute streams contending on the NPU while still overlapping
+    # the merge collective with prefill attention. Default: 0 (off; the
+    # VLLM_ASCEND_DCP_MIXED_OVERLAP switch selects the legacy two-stream path).
+    "VLLM_ASCEND_DCP_MIXED_COMM_OVERLAP": lambda: _strict_binary_env("VLLM_ASCEND_DCP_MIXED_COMM_OVERLAP", "0"),
 }
 
 # end-env-vars-definition

@@ -827,8 +827,9 @@ def _overlap_impl():
     return impl
 
 
-def _patch_overlap_env(monkeypatch, *, capturing=False, compiling=False, overlap=1):
+def _patch_overlap_env(monkeypatch, *, capturing=False, compiling=False, overlap=1, comm_overlap=0):
     monkeypatch.setattr(dcp_attention.envs, "VLLM_ASCEND_DCP_MIXED_OVERLAP", overlap)
+    monkeypatch.setattr(dcp_attention.envs, "VLLM_ASCEND_DCP_MIXED_COMM_OVERLAP", comm_overlap)
     monkeypatch.setattr(dcp_attention, "is_torch_compiling", lambda: compiling)
     monkeypatch.setattr(
         dcp_attention,
@@ -896,6 +897,268 @@ def test_overlap_rejected_when_env_disabled(monkeypatch):
     metadata = _mixed_metadata()
     query = torch.randn(5, 12, 128, dtype=torch.bfloat16)
     assert impl._should_overlap_mixed_batch(metadata, query) is False
+
+
+def test_overlap_eligibility_comm_overlap_flag(monkeypatch):
+    # overlap=0, comm_overlap=1 still selects the mixed fast path.
+    _patch_overlap_env(monkeypatch, overlap=0, comm_overlap=1)
+    impl = _overlap_impl()
+    metadata = _mixed_metadata()
+    query = torch.randn(5, 12, 128, dtype=torch.bfloat16)
+    assert impl._should_overlap_mixed_batch(metadata, query) is True
+
+    # Both flags off rejects.
+    _patch_overlap_env(monkeypatch, overlap=0, comm_overlap=0)
+    impl2 = _overlap_impl()
+    assert impl2._should_overlap_mixed_batch(metadata, query) is False
+
+
+def test_forward_mixed_comm_overlap_ordering_and_streams(monkeypatch):
+    _patch_overlap_env(monkeypatch, overlap=0, comm_overlap=1)
+    impl = _overlap_impl()
+    impl._sink_key = torch.randn(2, 128, dtype=torch.float32)
+    log = []
+    current = {"stream": "main"}
+    prefill_streams = []
+    decode_streams = []
+    launch_streams = []
+    finish_streams = []
+    record_stream_calls = []
+
+    class _FakeEvent:
+        def __init__(self, name):
+            self.name = name
+
+    class _FakeStream:
+        def __init__(self, name):
+            self.name = name
+
+        def record_event(self):
+            ev = _FakeEvent(f"{self.name}_event_{len(log)}")
+            log.append((f"{self.name}.record_event", ev.name))
+            return ev
+
+        def wait_event(self, event):
+            log.append((f"{self.name}.wait_event", event.name))
+
+    main_stream = _FakeStream("main")
+    comm_stream = _FakeStream("comm")
+    events = {"send_ready": None, "gather_done": None}
+
+    class _CommStreamCtx:
+        def __enter__(self):
+            current["stream"] = "comm"
+            log.append(("enter_comm_stream",))
+            return comm_stream
+
+        def __exit__(self, *args):
+            current["stream"] = "main"
+            log.append(("exit_comm_stream",))
+            return False
+
+    def fake_stream(stream):
+        assert stream is comm_stream
+        return _CommStreamCtx()
+
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: main_stream), raising=False)
+    monkeypatch.setattr(dcp_attention, "torch_npu", SimpleNamespace(npu=SimpleNamespace(stream=fake_stream)))
+    monkeypatch.setattr(dcp_attention, "cp_decode_comm_stream", lambda: comm_stream)
+
+    impl._record_stream = lambda tensor, stream: record_stream_calls.append((tensor, stream.name))
+    impl._dcp_all_gather_fragments = lambda q, dim: (q,)
+    impl._maybe_clear_prefill_fia_out_cache = lambda metadata: log.append(("maybe_clear_cache",))
+
+    current_out = torch.randn(4, 12, 128, dtype=torch.bfloat16)
+    current_lse = torch.randn(4, 12, 1, dtype=torch.float32)
+
+    def fake_prefill(query, key, value, metadata, out=None):
+        assert out is None
+        prefill_streams.append(current["stream"])
+        log.append(("prefill_fia", current["stream"]))
+        return current_out, current_lse
+
+    impl._forward_prefill_current_kv = fake_prefill
+
+    def fake_prefill_sink(query, out, lse, attn_metadata=None):
+        log.append(("prefill_sink", current["stream"]))
+        assert out is current_out
+
+    impl._apply_prefill_sink = fake_prefill_sink
+    history_output = torch.randn(1, 12, 128, dtype=torch.bfloat16)
+    history_lse = torch.randn(1, 12, 1, dtype=torch.float32)
+    merged = torch.randn(1, 12, 128, dtype=torch.bfloat16)
+    merged_lse = torch.randn(1, 12, 1, dtype=torch.float32)
+
+    def fake_run_dcp(query, key, value, metadata, kind, num_heads):
+        decode_streams.append(current["stream"])
+        log.append(("decode_fia", current["stream"], kind.value))
+        return history_output, history_lse
+
+    impl._run_dcp_attention = fake_run_dcp
+    impl._try_fast_sink = Mock(side_effect=AssertionError("sink is fused in this case"))
+
+    class _FakeCommHelper:
+        def __init__(self):
+            self.prepare_calls = []
+            self.ws = SimpleNamespace(
+                send=torch.empty(1, 12, 1, 130, dtype=torch.bfloat16),
+                recv=torch.empty(2, 12, 1, 130, dtype=torch.bfloat16),
+            )
+
+        def prepare(self, attn_output, softmax_lse, sink):
+            log.append(("prepare", current["stream"], sink is not None))
+            self.prepare_calls.append((attn_output, softmax_lse, sink))
+            return self.ws
+
+        def launch_all_gather_workspace(self, ws):
+            launch_streams.append(current["stream"])
+            log.append(("launch_all_gather", current["stream"], ws is self.ws))
+            return "work"
+
+        def finish_workspace(self, ws, sink=None, out=None):
+            finish_streams.append(current["stream"])
+            log.append(("finish_workspace", current["stream"], out))
+            return merged, merged_lse, True
+
+    helper = _FakeCommHelper()
+    impl._get_fast_decode_merge = lambda scatter_size, pcp_group: helper
+
+    class _FakeOutput:
+        def __init__(self):
+            self.writes = []
+
+        def __setitem__(self, key, value):
+            self.writes.append((key.start, key.stop, value))
+            log.append(("output_write", key.start, key.stop))
+
+    output = _FakeOutput()
+    metadata = _mixed_metadata()
+    metadata.attn_mask = torch.zeros(1, 1, dtype=torch.bool)
+    query = torch.randn(5, 12, 128, dtype=torch.bfloat16)
+    key = torch.randn(5, 2, 128, dtype=torch.bfloat16)
+    value = torch.randn(5, 2, 128, dtype=torch.bfloat16)
+
+    result = impl.forward_impl(query, key, value, (), metadata, output)
+    assert result is output
+
+    names = [entry[0] for entry in log]
+    assert names[0] == "maybe_clear_cache"
+    assert names.index("decode_fia") < names.index("prepare") < names.index("enter_comm_stream")
+    assert names.index("enter_comm_stream") < names.index("launch_all_gather")
+    assert names.index("launch_all_gather") < names.index("comm.record_event")
+    assert names.index("comm.record_event") < names.index("exit_comm_stream")
+    assert names.index("exit_comm_stream") < names.index("prefill_fia")
+    assert names.index("prefill_fia") < names.index("prefill_sink") < names.index("main.wait_event")
+    assert names.index("main.wait_event") < names.index("finish_workspace")
+    decode_write = next(i for i, entry in enumerate(log) if entry == ("output_write", None, 1))
+    prefill_write = next(i for i, entry in enumerate(log) if entry == ("output_write", 1, 5))
+    assert names.index("finish_workspace") < decode_write < prefill_write
+
+    # Single compute stream: decode FIA and prefill attention both on main.
+    assert decode_streams == ["main"]
+    assert prefill_streams == ["main"]
+    # Only the merge all-gather runs on the comm stream; finish/combine on main.
+    assert launch_streams == ["comm"]
+    assert finish_streams == ["main"]
+
+    # Event chain: send_ready main->comm, gather_done comm->main.
+    main_record = [e for e in log if e[0] == "main.record_event"]
+    comm_wait = [e for e in log if e[0] == "comm.wait_event"]
+    comm_record = [e for e in log if e[0] == "comm.record_event"]
+    main_wait = [e for e in log if e[0] == "main.wait_event"]
+    assert main_record and comm_wait and comm_record and main_wait
+    assert comm_wait[0][1] == main_record[0][1]
+    assert main_wait[0][1] == comm_record[0][1]
+
+    # Comm stream records the workspace send/recv buffers; main records prefill outputs.
+    recorded_comm = {id(t) for t, s in record_stream_calls if s == "comm"}
+    recorded_main = {id(t) for t, s in record_stream_calls if s == "main"}
+    assert id(helper.ws.send) in recorded_comm and id(helper.ws.recv) in recorded_comm
+    assert id(current_out) in recorded_main and id(current_lse) in recorded_main
+
+    # Sink bundle carries the decode query, sink key, scale and kv heads.
+    _, _, sink_bundle = helper.prepare_calls[0]
+    assert sink_bundle is not None
+    assert sink_bundle[1] is impl._sink_key
+    assert sink_bundle[2] == impl.scale
+    assert sink_bundle[3] == impl.num_kv_heads
+
+
+def test_forward_mixed_comm_overlap_legacy_fallback_when_no_workspace(monkeypatch):
+    _patch_overlap_env(monkeypatch, overlap=0, comm_overlap=1)
+    impl = _overlap_impl()
+    impl._sink_key = torch.randn(2, 128, dtype=torch.float32)
+    log = []
+    current = {"stream": "main"}
+
+    class _FakeStream:
+        def __init__(self, name):
+            self.name = name
+
+        def record_event(self):
+            return object()
+
+        def wait_event(self, event):
+            pass
+
+    main_stream = _FakeStream("main")
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: main_stream), raising=False)
+    monkeypatch.setattr(dcp_attention, "torch_npu", SimpleNamespace(npu=SimpleNamespace(stream=lambda s: None)))
+    monkeypatch.setattr(dcp_attention, "cp_decode_comm_stream", lambda: _FakeStream("comm"))
+    impl._record_stream = lambda tensor, stream: None
+    impl._dcp_all_gather_fragments = lambda q, dim: (q,)
+    impl._maybe_clear_prefill_fia_out_cache = lambda metadata: None
+    history_output = torch.randn(1, 12, 128, dtype=torch.bfloat16)
+    history_lse = torch.randn(1, 12, 1, dtype=torch.float32)
+    merged = torch.randn(1, 12, 128, dtype=torch.bfloat16)
+    merged_lse = torch.randn(1, 12, 1, dtype=torch.float32)
+    impl._run_dcp_attention = lambda *a, **k: log.append(("decode_fia", current["stream"])) or (
+        history_output,
+        history_lse,
+    )
+
+    class _NullHelper:
+        def prepare(self, attn_output, softmax_lse, sink):
+            log.append(("prepare", current["stream"]))
+            return None
+
+    impl._get_fast_decode_merge = lambda scatter_size, pcp_group: _NullHelper()
+    impl._merge_dcp_output_and_lse = lambda out, lse: log.append(("legacy_merge", current["stream"])) or (
+        merged,
+        merged_lse,
+    )
+    impl._apply_sink_key = lambda q, out, lse, n: log.append(("decode_sink", current["stream"]))
+    current_out = torch.randn(4, 12, 128, dtype=torch.bfloat16)
+    current_lse = torch.randn(4, 12, 1, dtype=torch.float32)
+    impl._forward_prefill_current_kv = lambda *a, **k: log.append(("prefill_fia", current["stream"])) or (
+        current_out,
+        current_lse,
+    )
+    impl._apply_prefill_sink = lambda *a, **k: log.append(("prefill_sink", current["stream"]))
+
+    class _FakeOutput:
+        def __setitem__(self, key, value):
+            log.append(("output_write", key.start, key.stop))
+
+    output = _FakeOutput()
+    metadata = _mixed_metadata()
+    metadata.attn_mask = torch.zeros(1, 1, dtype=torch.bool)
+    query = torch.randn(5, 12, 128, dtype=torch.bfloat16)
+    key = torch.randn(5, 2, 128, dtype=torch.bfloat16)
+    value = torch.randn(5, 2, 128, dtype=torch.bfloat16)
+    assert impl.forward_impl(query, key, value, (), metadata, output) is output
+    events = [e for e in log if e[0] != "output_write"]
+    assert [e[0] for e in events] == [
+        "decode_fia",
+        "prepare",
+        "legacy_merge",
+        "decode_sink",
+        "prefill_fia",
+        "prefill_sink",
+    ]
+    assert all(e[1] == "main" for e in events)
+    writes = [e for e in log if e[0] == "output_write"]
+    assert [(w[1], w[2]) for w in writes] == [(None, 1), (1, 5)]
 
 
 def test_overlap_rejected_when_key_cache_missing(monkeypatch):
