@@ -68,6 +68,7 @@ _PREFILL_META_CACHE_LIMIT = 8
 # max workspace is ~34 MB for SWA and ~204 MB for full attention on 950DT;
 # one cached buffer per sparse mode/stream keeps the peak bounded while all
 # layers of a step share it on the serialized prefill stream.
+_MIXED_FUSED_MAX_HISTORY = 4096
 _MAX_PREFILL_FIA_OUT_WORKSPACE_BYTES = 384 * 1024 * 1024
 _MAX_PREFILL_FIA_OUT_LSE_BYTES = 64 * 1024 * 1024
 # The shared .out workspace/LSE caches (~237 MB for SWA + full) must not be
@@ -2451,6 +2452,409 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             output[num_decode_tokens : num_decode_tokens + current_output.shape[0]] = current_output
         return output
 
+    def _mixed_fused_eligible(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        attn_metadata: AscendAttentionDCPMetadata,
+    ) -> tuple[bool, str]:
+        """Symmetric pre-collective eligibility for the mixed fused path."""
+        if not bool(envs.VLLM_ASCEND_DCP_MIXED_FUSED):
+            return False, "VLLM_ASCEND_DCP_MIXED_FUSED=0"
+        if _extra_ctx_capturing():
+            return False, "graph capturing"
+        if is_torch_compiling():
+            return False, "torch.compile"
+        if key is None or value is None:
+            return False, "missing current key/value"
+        if not all(isinstance(t, torch.Tensor) for t in (query, key, value)):
+            return False, "non-tensor query/key/value"
+        if query.ndim != 3 or key.ndim != 3 or value.ndim != 3:
+            return False, "expected 3D query/key/value"
+        if not (query.is_contiguous() and key.is_contiguous() and value.is_contiguous()):
+            return False, "non-contiguous query/key/value"
+        if query.device != key.device or key.device != value.device:
+            return False, "query/key/value device mismatch"
+        if query.dtype != key.dtype or key.dtype != value.dtype:
+            return False, f"dtype mismatch q={query.dtype} k={key.dtype} v={value.dtype}"
+        if query.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            return False, f"unsupported dtype {query.dtype}"
+        if key.shape[1:] != value.shape[1:]:
+            return False, "key/value head shape mismatch"
+        if int(query.shape[1]) != int(getattr(self, "num_heads", 0)) or int(key.shape[1]) != int(
+            getattr(self, "num_kv_heads", 0)
+        ) or int(query.shape[2]) != int(getattr(self, "head_size", 0)):
+            return False, "query/key shape does not match impl heads/head_size"
+        if not getattr(self, "pcp_enabled", False):
+            return False, "PCP disabled"
+        pcp_group = getattr(self, "pcp_group", None)
+        if pcp_group is None or getattr(pcp_group, "world_size", 1) <= 1:
+            return False, "no PCP group"
+        try:
+            scatter_size, _, pcp_name = self._cached_merge_groups()
+        except AttributeError:
+            return False, "DCP groups unavailable"
+        if scatter_size != 1 or pcp_name is None:
+            return False, f"unsupported scatter_size={scatter_size}"
+        if getattr(attn_metadata, "num_decodes", 0) <= 0 or getattr(attn_metadata, "num_prefills", 0) <= 0:
+            return False, "not a mixed batch"
+        prefill = getattr(attn_metadata, "prefill", None)
+        decode = getattr(attn_metadata, "decode", None)
+        if prefill is None or decode is None:
+            return False, "missing prefill/decode metadata"
+        if getattr(prefill, "chunked_context", None) is not None:
+            return False, "chunked prefill history"
+        if getattr(prefill, "actual_seq_lengths_q", None) is None or getattr(decode, "actual_seq_lengths_q", None) is None:
+            return False, "missing seq lengths"
+        decode_query_end = int(decode.actual_seq_lengths_q[-1])
+        num_decode_tokens = int(getattr(attn_metadata, "num_decode_tokens", 0))
+        if decode_query_end != num_decode_tokens:
+            return False, f"decode padding mismatch ({decode_query_end} != {num_decode_tokens})"
+        try:
+            use_split = use_history_current_split_decode(
+                attn_metadata,
+                is_draft_model=getattr(_EXTRA_CTX, "is_draft_model", False),
+                is_draft_model_prefill=getattr(_EXTRA_CTX, "is_draft_model_prefill", False),
+                use_spec_decode=getattr(getattr(self, "vllm_config", None), "speculative_config", None) is not None,
+            )
+        except Exception:
+            return False, "split decode check failed"
+        if use_split:
+            return False, "split decode / MTP"
+        decode_q_ends = list(decode.actual_seq_lengths_q)
+        if len(decode_q_ends) <= 0 or any(int(e) <= int(p) for p, e in zip([0] + decode_q_ends[:-1], decode_q_ends)):
+            return False, "invalid decode actual_seq_lengths_q"
+        if not bool(getattr(attn_metadata, "causal", True)):
+            return False, "non-causal mixed fused unsupported"
+        seq_lens_list = getattr(decode, "seq_lens_list", None)
+        hist_full_lens = None
+        if seq_lens_list is not None and len(seq_lens_list) >= len(decode_q_ends):
+            hist_full_lens = []
+            prev = 0
+            for i, end in enumerate(decode_q_ends):
+                q_len = int(end) - prev
+                prev = int(end)
+                hist_full_lens.append(max(0, int(seq_lens_list[i]) - q_len))
+        elif getattr(decode, "cp_history_seq_len", None) is not None:
+            dcp_size = max(1, int(getattr(self, "dcp_size", 1)))
+            hist_full_lens = [int(x) * dcp_size for x in decode.cp_history_seq_len]
+        hist_max = max(hist_full_lens) if hist_full_lens else 0
+        if hist_max > _MIXED_FUSED_MAX_HISTORY:
+            return False, f"decode history {hist_max} > {_MIXED_FUSED_MAX_HISTORY}"
+        mask = getattr(attn_metadata, "attn_mask", None)
+        if mask is not None and (not isinstance(mask, torch.Tensor) or not mask.is_contiguous()):
+            return False, "invalid/non-contiguous attn_mask"
+        sliding = getattr(self, "sliding_window", None)
+        if sliding is not None:
+            if not isinstance(mask, torch.Tensor):
+                return False, "SWA mixed fused requires a contiguous attn_mask"
+            if hist_max > int(sliding):
+                return False, f"decode history {hist_max} > sliding_window {sliding}"
+        sink_key = getattr(self, "_sink_key", None)
+        if sink_key is not None:
+            if not isinstance(sink_key, torch.Tensor) or not sink_key.is_contiguous():
+                return False, "invalid/non-contiguous sink_key"
+            if tuple(sink_key.shape) != (int(self.num_kv_heads), int(self.head_size)):
+                return False, f"sink_key shape {tuple(sink_key.shape)} mismatch"
+            if sink_key.device != query.device:
+                return False, "sink_key device mismatch"
+        return True, f"PCP world_size={pcp_group.world_size}"
+
+    @staticmethod
+    def _mixed_fused_dcp_local_len(full_len: int, rank: int, dcp_size: int, interleave: int) -> int:
+        s = max(1, int(interleave))
+        d = max(1, int(dcp_size))
+        base = (full_len // s // d) * s
+        rem = max(0, min(s, full_len - base * d - rank * s))
+        return base + rem
+
+    def _mixed_fused_cache_flat(self, cache: torch.Tensor):
+        if cache is None or cache.ndim < 3:
+            return None
+        blocks = int(cache.shape[0])
+        block_size = int(cache.shape[1])
+        if cache.ndim == 4:
+            kv_heads = int(cache.shape[2])
+            head_dim = int(cache.shape[3])
+            flat = cache.reshape(blocks * block_size, kv_heads, head_dim)
+        else:
+            kv_heads = int(getattr(self, "num_kv_heads", 0))
+            if kv_heads <= 0 or int(cache.shape[2]) % kv_heads != 0:
+                return None
+            head_dim = int(cache.shape[2]) // kv_heads
+            flat = cache.reshape(blocks * block_size, kv_heads, head_dim)
+        return flat, block_size
+
+    def _gather_decode_history_dense(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AscendAttentionDCPMetadata,
+    ):
+        """Gather full dense decode K/V (history interleaved across DCP + current token).
+
+        Reads paged cache rows for this rank via decode.block_tables, pads each
+        request's local shard rows to a rank-symmetric length, exchanges them
+        with pcp_group.all_gather, reconstructs the full history in DCP
+        interleave order, and appends this step's decode query K/V rows.
+        Returns (keys [Tkv, kv_heads, head_dim], values, kv_cum_lens) or None
+        before any collective when metadata/layout is unsupported.
+        """
+        decode = getattr(attn_metadata, "decode", None)
+        prefill = getattr(attn_metadata, "prefill", None)
+        if decode is None or prefill is None:
+            return None
+        block_tables = getattr(decode, "block_tables", None)
+        local_lens = getattr(decode, "cp_history_seq_len", None)
+        seq_lens_list = getattr(decode, "seq_lens_list", None)
+        q_ends = getattr(decode, "actual_seq_lengths_q", None)
+        if block_tables is None or local_lens is None or q_ends is None:
+            return None
+        pcp_group = getattr(self, "pcp_group", None)
+        if pcp_group is None or getattr(pcp_group, "world_size", 0) <= 1:
+            return None
+        if not isinstance(key, torch.Tensor) or not isinstance(value, torch.Tensor):
+            return None
+        if not key.is_contiguous() or not value.is_contiguous():
+            return None
+        if key.device != value.device or key.dtype != value.dtype or key.shape[1:] != value.shape[1:]:
+            return None
+        key_cache = getattr(self, "key_cache", None)
+        value_cache = getattr(self, "value_cache", None)
+        if not isinstance(key_cache, torch.Tensor) or not isinstance(value_cache, torch.Tensor):
+            return None
+        if key_cache.shape != value_cache.shape or key_cache.device != value_cache.device:
+            return None
+        if key_cache.dtype != value_cache.dtype or key_cache.dtype != key.dtype or key_cache.device != key.device:
+            return None
+        if not key_cache.is_contiguous() or not value_cache.is_contiguous():
+            return None
+        flat_k = self._mixed_fused_cache_flat(key_cache)
+        flat_v = self._mixed_fused_cache_flat(value_cache)
+        if flat_k is None or flat_v is None:
+            return None
+        key_flat, block_size = flat_k
+        value_flat, block_size_v = flat_v
+        if block_size <= 0 or block_size != block_size_v or key_flat.shape != value_flat.shape:
+            return None
+        kv_heads_cache, head_dim_cache = int(key_flat.shape[1]), int(key_flat.shape[2])
+        if int(getattr(self, "num_kv_heads", 0)) != kv_heads_cache or int(getattr(self, "head_size", 0)) != head_dim_cache:
+            return None
+        if key.shape[1] != kv_heads_cache or key.shape[2] != head_dim_cache:
+            return None
+        num_cache_blocks = int(key_cache.shape[0])
+        dcp_size = int(getattr(self, "dcp_size", pcp_group.world_size))
+        if dcp_size != int(pcp_group.world_size):
+            return None
+        dcp_rank = int(getattr(self, "dcp_rank", 0))
+        if dcp_rank < 0 or dcp_rank >= dcp_size:
+            return None
+        parallel_config = getattr(getattr(self, "vllm_config", None), "parallel_config", None)
+        interleave = int(getattr(parallel_config, "cp_kv_cache_interleave_size", 1) or 1)
+        if interleave != 1:
+            # Only interleave=1 is wired in the validation/FA path so far.
+            return None
+        if isinstance(block_tables, torch.Tensor):
+            bt_cpu = block_tables.detach().to("cpu").tolist()
+        else:
+            bt_cpu = [list(row) for row in block_tables]
+        num_decodes = len(q_ends)
+        if len(local_lens) < num_decodes or len(bt_cpu) < num_decodes:
+            return None
+        q_lens = []
+        prev = 0
+        for end in q_ends:
+            q_lens.append(int(end) - prev)
+            prev = int(end)
+        decode_total = int(q_ends[-1])
+        if key.shape[0] < decode_total or value.shape[0] < decode_total:
+            return None
+        # Validate history metadata and build padded local rows before any collective.
+        full_lens = []
+        max_local = []
+        for i in range(num_decodes):
+            q_len = q_lens[i]
+            if seq_lens_list is not None and i < len(seq_lens_list):
+                full_seq = int(seq_lens_list[i])
+            else:
+                # Without full seq lens we cannot derive the peer's history length.
+                return None
+            hist_full = max(0, full_seq - q_len)
+            local_meta = int(local_lens[i])
+            local_formula = self._mixed_fused_dcp_local_len(hist_full, dcp_rank, dcp_size, interleave)
+            if local_meta != local_formula:
+                return None
+            full_lens.append(hist_full)
+            max_local.append(max(self._mixed_fused_dcp_local_len(hist_full, r, dcp_size, interleave) for r in range(dcp_size)))
+        total_pad = int(sum(max_local))
+        if total_pad <= 0:
+            return None
+        kv_heads = int(key_flat.shape[1])
+        head_dim = int(key_flat.shape[2])
+        pad_k = key_flat.new_zeros((total_pad, kv_heads, head_dim))
+        pad_v = value_flat.new_zeros((total_pad, kv_heads, head_dim))
+        offsets = []
+        off = 0
+        for i in range(num_decodes):
+            offsets.append(off)
+            local_len = int(local_lens[i])
+            if local_len > 0:
+                row = bt_cpu[i]
+                num_blocks = len(row)
+                if num_blocks <= 0 or local_len > num_blocks * block_size:
+                    return None
+                if min(row) < 0 or max(row) >= num_cache_blocks:
+                    return None
+                pos = torch.arange(local_len, device=key_flat.device)
+                block_idx = (pos // block_size).to(torch.long)
+                if int(block_idx.max().item()) >= num_blocks:
+                    return None
+                blocks = torch.as_tensor(row, dtype=torch.long, device=key_flat.device).index_select(0, block_idx)
+                slots = blocks * block_size + (pos % block_size)
+                if int(slots.min().item()) < 0 or int(slots.max().item()) >= int(key_flat.shape[0]):
+                    return None
+                pad_k[off : off + local_len] = key_flat.index_select(0, slots)
+                pad_v[off : off + local_len] = value_flat.index_select(0, slots)
+            off += max_local[i]
+        gathered_k = pcp_group.all_gather(pad_k, dim=0)
+        gathered_v = pcp_group.all_gather(pad_v, dim=0)
+        gathered_k = gathered_k.reshape(dcp_size, total_pad, kv_heads, head_dim)
+        gathered_v = gathered_v.reshape(dcp_size, total_pad, kv_heads, head_dim)
+        all_k = []
+        all_v = []
+        cur_prev = 0
+        for i in range(num_decodes):
+            hist_full = full_lens[i]
+            if hist_full > 0:
+                pos = torch.arange(hist_full, device=gathered_k.device)
+                group = pos // interleave
+                rank_for_pos = (group % dcp_size).to(torch.long)
+                local_idx = (group // dcp_size) * interleave + (pos % interleave)
+                gather_idx = rank_for_pos * total_pad + offsets[i] + local_idx
+                all_k.append(gathered_k.reshape(dcp_size * total_pad, kv_heads, head_dim).index_select(0, gather_idx))
+                all_v.append(gathered_v.reshape(dcp_size * total_pad, kv_heads, head_dim).index_select(0, gather_idx))
+            q_len = q_lens[i]
+            if q_len > 0:
+                # Current decode query K/V rows (first decode_total rows of key/value).
+                all_k.append(key[cur_prev : cur_prev + q_len])
+                all_v.append(value[cur_prev : cur_prev + q_len])
+            cur_prev += q_len
+        if not all_k or cur_prev != decode_total:
+            return None
+        dense_key = torch.cat(all_k, dim=0)
+        dense_value = torch.cat(all_v, dim=0)
+        kv_cum = []
+        running = 0
+        for i in range(num_decodes):
+            running += full_lens[i] + q_lens[i]
+            kv_cum.append(running)
+        return dense_key, dense_value, kv_cum
+
+    def _run_mixed_fused_dense_attention(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        query_lens: list[int],
+        kv_lens: list[int],
+        attn_metadata: AscendAttentionDCPMetadata,
+    ):
+        """Run the single dense FIA call for combined decode+prefill tokens."""
+        causal = bool(getattr(attn_metadata, "causal", True))
+        mask = getattr(attn_metadata, "attn_mask", None)
+        window = self._swa_window_kwargs(is_current=True, causal=causal)
+        fia_kwargs = {
+            "num_heads": self.num_heads,
+            "num_key_value_heads": self.num_kv_heads,
+            "input_layout": "TND",
+            "scale": self.scale,
+            "antiquant_mode": 0,
+            "antiquant_scale": None,
+            "softmax_lse_flag": True,
+            "actual_seq_lengths": query_lens,
+            "actual_seq_lengths_kv": kv_lens,
+        }
+        if window:
+            fia_kwargs["atten_mask"] = mask
+            fia_kwargs.update(window)
+        else:
+            fia_kwargs["atten_mask"] = mask if causal else None
+            fia_kwargs["sparse_mode"] = 3 if causal else 0
+        out, lse = torch_npu.npu_fused_infer_attention_score(query, key, value, **fia_kwargs)
+        return out.view_as(query), lse
+
+    def _forward_mixed_fused(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AscendAttentionDCPMetadata,
+        output: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """CPU-verifiable skeleton for c4 mixed decode+prefill fused attention.
+
+        Combines decode queries + prefill queries into ONE dense FIA call and
+        applies one sink pass. Paged decode-history rows are gathered via
+        _gather_decode_history_dense with DCP interleave across the PCP pair;
+        unsupported layouts/metadata return None before any collective and
+        fall back to the existing path. Eligibility is symmetric and env
+        VLLM_ASCEND_DCP_MIXED_FUSED defaults to 0.
+        """
+        eligible, reason = self._mixed_fused_eligible(query, key, value, attn_metadata)
+        if not eligible:
+            return None
+        decode = attn_metadata.decode
+        prefill = attn_metadata.prefill
+        assert decode is not None and prefill is not None
+        decode_lens_cum = list(decode.actual_seq_lengths_q)
+        decode_total = int(decode_lens_cum[-1])
+        num_decode_tokens = int(attn_metadata.num_decode_tokens)
+        if not isinstance(output, torch.Tensor) or not output.is_contiguous():
+            return None
+        if output.ndim != 3 or output.dtype != query.dtype or output.device != query.device:
+            return None
+        if tuple(output.shape[1:]) != tuple(query.shape[1:]):
+            return None
+        prefill_q_ends = list(prefill.actual_seq_lengths_q)
+        if not prefill_q_ends or any(int(e) <= int(p) for p, e in zip([0] + prefill_q_ends[:-1], prefill_q_ends)):
+            return None
+        prefill_expected = int(attn_metadata.num_actual_tokens) - num_decode_tokens
+        if int(prefill_q_ends[-1]) != prefill_expected or int(attn_metadata.num_actual_tokens) > int(output.shape[0]):
+            return None
+        if int(query.shape[0]) < int(attn_metadata.num_actual_tokens):
+            return None
+        prefill_query = query[num_decode_tokens : attn_metadata.num_actual_tokens].contiguous()
+        decode_query = query[:decode_total].contiguous()
+        gathered = self._gather_decode_history_dense(key, value, attn_metadata)
+        if gathered is None:
+            return None
+        decode_key, decode_value, decode_kv_cum = gathered
+        if self.pcp_enabled:
+            assert prefill.pcp_current_kv_indices is not None and prefill.pcp_actual_seq_lengths_kv is not None
+            prefill_key, prefill_value = self._gather_prefill_kv(key, value, prefill.pcp_current_kv_indices)
+            prefill_kv_cum = list(prefill.pcp_actual_seq_lengths_kv)
+        else:
+            prefill_key = key[num_decode_tokens : attn_metadata.num_actual_tokens].contiguous()
+            prefill_value = value[num_decode_tokens : attn_metadata.num_actual_tokens].contiguous()
+            prefill_kv_cum = list(prefill.actual_seq_lengths_q)
+        prefill_kv_total = int(decode_kv_cum[-1])
+        fused_query = torch.cat((decode_query, prefill_query), dim=0)
+        fused_key = torch.cat((decode_key, prefill_key), dim=0)
+        fused_value = torch.cat((decode_value, prefill_value), dim=0)
+        fused_q_lens = decode_lens_cum + [decode_total + int(x) for x in prefill.actual_seq_lengths_q]
+        fused_kv_lens = list(decode_kv_cum) + [prefill_kv_total + int(x) for x in prefill_kv_cum]
+        fused_out, fused_lse = self._run_mixed_fused_dense_attention(
+            fused_query, fused_key, fused_value, fused_q_lens, fused_kv_lens, attn_metadata
+        )
+        if fused_out is None:
+            return None
+        self._apply_prefill_sink(fused_query, fused_out, fused_lse, attn_metadata)
+        output[:decode_total] = fused_out[:decode_total]
+        prefill_count = int(fused_out.shape[0]) - decode_total
+        output[num_decode_tokens : num_decode_tokens + prefill_count] = fused_out[decode_total:]
+        return output
+
     def forward_impl(
         self,
         query: torch.Tensor,
@@ -2462,6 +2866,14 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
     ) -> torch.Tensor:
         assert isinstance(attn_metadata, AscendAttentionDCPMetadata)
         num_decode_tokens = attn_metadata.num_decode_tokens
+        if (
+            attn_metadata.num_decodes > 0
+            and attn_metadata.num_prefills > 0
+            and bool(envs.VLLM_ASCEND_DCP_MIXED_FUSED)
+        ):
+            fused_result = self._forward_mixed_fused(query, key, value, attn_metadata, output)
+            if fused_result is not None:
+                return fused_result
         if (
             attn_metadata.num_decodes > 0
             and attn_metadata.num_prefills > 0

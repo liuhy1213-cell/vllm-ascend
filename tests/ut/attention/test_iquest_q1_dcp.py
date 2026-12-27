@@ -827,9 +827,10 @@ def _overlap_impl():
     return impl
 
 
-def _patch_overlap_env(monkeypatch, *, capturing=False, compiling=False, overlap=1, comm_overlap=0):
+def _patch_overlap_env(monkeypatch, *, capturing=False, compiling=False, overlap=1, comm_overlap=0, fused=0):
     monkeypatch.setattr(dcp_attention.envs, "VLLM_ASCEND_DCP_MIXED_OVERLAP", overlap)
     monkeypatch.setattr(dcp_attention.envs, "VLLM_ASCEND_DCP_MIXED_COMM_OVERLAP", comm_overlap)
+    monkeypatch.setattr(dcp_attention.envs, "VLLM_ASCEND_DCP_MIXED_FUSED", fused)
     monkeypatch.setattr(dcp_attention, "is_torch_compiling", lambda: compiling)
     monkeypatch.setattr(
         dcp_attention,
@@ -3012,3 +3013,429 @@ def test_combined_kv_gather_reshape_and_cache_pcp(monkeypatch):
     assert torch.equal(captured["value"], torch.cat((value[:1], value[1:2], value[1:2] + 10), dim=0))
     assert torch.equal(captured["slot_mapping"], torch.tensor([10, 11, 21], dtype=torch.int64))
     assert meta.num_actual_tokens == 7
+
+
+def test_mixed_fused_default_off_bit_equivalent_and_on_branch(monkeypatch):
+    # default fused=0: existing serial mixed path runs, no new branch call.
+    _patch_overlap_env(monkeypatch, overlap=0, comm_overlap=0, fused=0)
+    impl = _overlap_impl()
+    calls = []
+    dec = torch.arange(1 * 12 * 128, dtype=torch.float32).reshape(1, 12, 128).to(torch.bfloat16)
+    pre = torch.arange(4 * 12 * 128, dtype=torch.float32).reshape(4, 12, 128).to(torch.bfloat16)
+    lse = torch.zeros(4, 12, 1, dtype=torch.float32)
+
+    def fake_decode(query, attn_metadata, *a, **k):
+        calls.append("decode")
+        return dec
+
+    def fake_prefill(query, key, value, attn_metadata, out=None):
+        calls.append("prefill")
+        return pre, lse
+
+    impl._forward_decode_dcp = fake_decode
+    impl._forward_prefill_current_kv = fake_prefill
+    impl._apply_prefill_sink = lambda *a, **k: calls.append("sink")
+    impl._forward_mixed_fused = Mock(side_effect=AssertionError("fused must not run when env=0"))
+    output0 = torch.zeros(5, 12, 128, dtype=torch.bfloat16)
+    metadata = _mixed_metadata()
+    query = torch.zeros(5, 12, 128, dtype=torch.bfloat16)
+    key = torch.zeros(5, 2, 128, dtype=torch.bfloat16)
+    value = torch.zeros(5, 2, 128, dtype=torch.bfloat16)
+    assert impl.forward_impl(query, key, value, (), metadata, output0) is output0
+    assert calls == ["decode", "prefill", "sink"]
+    assert torch.equal(output0[:1], dec)
+    assert torch.equal(output0[1:5], pre)
+
+    # fused=1: new branch is entered; scaffold returns None and falls back to
+    # the same existing path with bit-identical output.
+    _patch_overlap_env(monkeypatch, overlap=0, comm_overlap=0, fused=1)
+    impl2 = _overlap_impl()
+    calls2 = []
+    impl2._forward_decode_dcp = lambda query, attn_metadata, *a, **k: calls2.append("decode") or dec
+    impl2._forward_prefill_current_kv = lambda query, key, value, attn_metadata, out=None: (
+        calls2.append("prefill") or (pre, lse)
+    )
+    impl2._apply_prefill_sink = lambda *a, **k: calls2.append("sink")
+    orig_fused = impl2._forward_mixed_fused
+    impl2._forward_mixed_fused = Mock(wraps=orig_fused)
+    output1 = torch.zeros(5, 12, 128, dtype=torch.bfloat16)
+    assert impl2.forward_impl(query, key, value, (), metadata, output1) is output1
+    assert impl2._forward_mixed_fused.call_count == 1
+    assert calls2 == ["decode", "prefill", "sink"]
+    assert torch.equal(output1, output0)
+
+
+def test_mixed_fused_env_default_is_zero(monkeypatch):
+    # Real env accessor defaults to 0 when the env var is unset.
+    monkeypatch.delenv("VLLM_ASCEND_DCP_MIXED_FUSED", raising=False)
+    assert bool(dcp_attention.envs.VLLM_ASCEND_DCP_MIXED_FUSED) is False
+
+
+def test_mixed_fused_dense_numerical_equivalence_rel_l2(monkeypatch):
+    _patch_overlap_env(monkeypatch, overlap=0, comm_overlap=0, fused=1)
+    impl = _overlap_impl()
+    impl.pcp_enabled = True
+    impl.dcp_size = 2
+    impl._sink_key = torch.randn(2, 128, dtype=torch.float32)
+    head_dim, num_heads, num_kv_heads, group = 128, 12, 2, 6
+    scale = 0.125
+    torch.manual_seed(0)
+
+    def ref_attention(q, k, v, q_lens, kv_lens):
+        # q: [Tq,H,D], k/v: [Tk,Hkv,D]; q_lens/kv_lens are cumulative ends.
+        outs, lses = [], []
+        q_prev = kv_prev = 0
+        for q_end, kv_end in zip(q_lens, kv_lens):
+            qs = q[q_prev:q_end]
+            ks = k[kv_prev:kv_end].repeat_interleave(group, dim=1)
+            vs = v[kv_prev:kv_end].repeat_interleave(group, dim=1)
+            qlen, kvlen = q_end - q_prev, kv_end - kv_prev
+            scores = torch.einsum("thd,shd->hts", qs, ks) * scale
+            qi = torch.arange(qlen).view(1, qlen, 1)
+            ki = torch.arange(kvlen).view(1, 1, kvlen)
+            valid = ki <= (kvlen - qlen + qi)
+            scores = scores.masked_fill(~valid, float("-inf"))
+            lse = torch.logsumexp(scores, dim=-1).transpose(0, 1)  # [qlen, h]
+            probs = torch.softmax(scores, dim=-1)
+            out = torch.einsum("hts,shd->thd", probs, vs)
+            outs.append(out)
+            lses.append(lse)
+            q_prev, kv_prev = q_end, kv_end
+        return torch.cat(outs, dim=0), torch.cat(lses, dim=0).unsqueeze(-1)  # lse: [T,h,1]
+
+    def ref_sink(query, out, lse, attn_metadata=None):
+        sk = impl._sink_key.repeat_interleave(group, dim=0)
+        sink_logit = torch.einsum("thd,hd->th", query, sk).unsqueeze(-1) * scale
+        denom = 1.0 + torch.exp(sink_logit - lse)
+        out.copy_(out / denom)
+        return out
+
+    impl._apply_prefill_sink = ref_sink
+    impl._run_mixed_fused_dense_attention = lambda q, k, v, ql, kvl, meta: ref_attention(q, k, v, ql, kvl)
+
+    # decode history (excluding current token) + current token = H_full tokens.
+    hist_len = 7
+    hist_key = torch.randn(hist_len, num_kv_heads, head_dim)
+    hist_value = torch.randn(hist_len, num_kv_heads, head_dim)
+    cur_decode_key = torch.randn(1, num_kv_heads, head_dim)
+    cur_decode_value = torch.randn(1, num_kv_heads, head_dim)
+    decode_key = torch.cat((hist_key, cur_decode_key), dim=0)  # [H_full,2,D]
+    decode_value = torch.cat((hist_value, cur_decode_value), dim=0)
+    H_full = hist_len + 1
+    impl._gather_decode_history_dense = lambda key, value, meta: (decode_key, decode_value, [H_full])
+
+    metadata = _mixed_metadata()
+    metadata.prefill.pcp_current_kv_indices = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+    query = torch.randn(5, num_heads, head_dim)
+    key = torch.randn(5, num_kv_heads, head_dim)
+    value = torch.randn(5, num_kv_heads, head_dim)
+    output = torch.zeros_like(query)
+    assert impl.forward_impl(query, key, value, (), metadata, output) is output
+
+    # Unfused reference: decode over full history, prefill over its own K/V, sink each separately.
+    dec_q = query[:1]
+    pre_q = query[1:5]
+    pre_k = key[1:5]
+    pre_v = value[1:5]
+    ref_dec, ref_dec_lse = ref_attention(dec_q, decode_key, decode_value, [1], [H_full])
+    ref_sink(dec_q, ref_dec, ref_dec_lse)
+    ref_pre, ref_pre_lse = ref_attention(pre_q, pre_k, pre_v, [4], [4])
+    ref_sink(pre_q, ref_pre, ref_pre_lse)
+    fused_dec = output[:1]
+    fused_pre = output[1:5]
+    rel_dec = torch.linalg.norm(fused_dec - ref_dec) / torch.linalg.norm(ref_dec)
+    rel_pre = torch.linalg.norm(fused_pre - ref_pre) / torch.linalg.norm(ref_pre)
+    assert rel_dec <= 1e-3, rel_dec
+    assert rel_pre <= 1e-3, rel_pre
+    # Sink applied once to the combined fused output (not bypassed).
+    raw_dec, _ = ref_attention(dec_q, decode_key, decode_value, [1], [H_full])
+    assert not torch.allclose(fused_dec, raw_dec, atol=1e-4)
+
+
+def test_mixed_fused_stub_history_falls_back_to_serial(monkeypatch):
+    _patch_overlap_env(monkeypatch, overlap=0, comm_overlap=0, fused=1)
+    impl = _overlap_impl()
+    impl.pcp_enabled = True
+    impl.dcp_size = 2
+    impl._sink_key = torch.randn(2, 128, dtype=torch.float32)
+    calls = []
+    impl._forward_decode_dcp = lambda q, meta, *a, **k: calls.append("decode") or torch.zeros(1, 12, 128, dtype=torch.bfloat16)
+    impl._forward_prefill_current_kv = lambda q, key, value, meta, out=None: (
+        calls.append("prefill") or torch.zeros(4, 12, 128, dtype=torch.bfloat16),
+        torch.zeros(4, 12, 1, dtype=torch.float32),
+    )
+    impl._apply_prefill_sink = lambda *a, **k: calls.append("sink")
+    metadata = _mixed_metadata()
+    query = torch.zeros(5, 12, 128, dtype=torch.bfloat16)
+    key = torch.zeros(5, 2, 128, dtype=torch.bfloat16)
+    value = torch.zeros(5, 2, 128, dtype=torch.bfloat16)
+    output = torch.zeros(5, 12, 128, dtype=torch.bfloat16)
+    assert impl.forward_impl(query, key, value, (), metadata, output) is output
+    assert calls == ["decode", "prefill", "sink"]
+
+
+def test_gather_decode_history_dense_pcp_interleave_and_fused_equivalence(monkeypatch):
+    _patch_overlap_env(monkeypatch, overlap=0, comm_overlap=0, fused=1)
+    impl = _overlap_impl()
+    torch.manual_seed(7)
+    num_heads, num_kv_heads, head_dim = 2, 1, 4
+    impl.num_heads = num_heads
+    impl.num_kv_heads = num_kv_heads
+    impl.head_size = head_dim
+    impl.scale = 0.5
+    impl.pcp_enabled = True
+    impl.dcp_size = 2
+    impl.dcp_rank = 0
+    impl._sink_key = torch.randn(num_kv_heads, head_dim)
+    impl.vllm_config = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1),
+    )
+
+    block_size, num_blocks = 4, 4
+    key_cache = torch.zeros(num_blocks, block_size, num_kv_heads, head_dim)
+    value_cache = torch.zeros(num_blocks, block_size, num_kv_heads, head_dim)
+    hist_full = 7  # rank0 local=4 (even positions), rank1 local=3 (odd positions)
+    hist_k = torch.randn(hist_full, num_kv_heads, head_dim)
+    hist_v = torch.randn(hist_full, num_kv_heads, head_dim)
+    # rank0 cache slots (block 0, pos 0..3) hold even global history rows.
+    key_cache[0, :4, :, :] = hist_k[0::2]
+    value_cache[0, :4, :, :] = hist_v[0::2]
+    # rank1 padded local rows: 3 odd rows + one pad row (4 rows total).
+    peer_k_pad = torch.zeros(4, num_kv_heads, head_dim)
+    peer_v_pad = torch.zeros(4, num_kv_heads, head_dim)
+    peer_k_pad[:3] = hist_k[1::2]
+    peer_v_pad[:3] = hist_v[1::2]
+    impl.key_cache = key_cache
+    impl.value_cache = value_cache
+
+    ag_calls = []
+
+    def fake_all_gather(tensor, dim=0):
+        assert dim == 0
+        ag_calls.append(tuple(tensor.shape))
+        peer = peer_k_pad if (len(ag_calls) % 2 == 1) else peer_v_pad
+        assert tensor.shape == peer.shape
+        return torch.cat((tensor, peer), dim=0)
+
+    impl.pcp_group = SimpleNamespace(
+        world_size=2,
+        unique_name="pcp",
+        device_group=object(),
+        all_gather=fake_all_gather,
+    )
+
+    cur_decode_k = torch.randn(1, num_kv_heads, head_dim)
+    cur_decode_v = torch.randn(1, num_kv_heads, head_dim)
+    prefill_k = torch.randn(4, num_kv_heads, head_dim)
+    prefill_v = torch.randn(4, num_kv_heads, head_dim)
+    key = torch.cat((cur_decode_k, prefill_k), dim=0)
+    value = torch.cat((cur_decode_v, prefill_v), dim=0)
+
+    metadata = _mixed_metadata()
+    metadata.prefill.pcp_current_kv_indices = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+    metadata.prefill.pcp_actual_seq_lengths_kv = [4]
+    metadata.prefill.actual_seq_lengths_q = [4]
+    metadata.decode.actual_seq_lengths_q = [1]
+    metadata.decode.block_tables = torch.tensor([[0, 1]], dtype=torch.int64)
+    metadata.decode.seq_lens_list = [hist_full + 1]
+    metadata.decode.cp_history_seq_len = [4]
+    metadata.num_decode_tokens = 1
+    metadata.num_actual_tokens = 5
+
+    dense_k, dense_v, kv_cum = impl._gather_decode_history_dense(key, value, metadata)
+    assert kv_cum == [hist_full + 1]
+    expected_k = torch.cat((hist_k, cur_decode_k), dim=0)
+    expected_v = torch.cat((hist_v, cur_decode_v), dim=0)
+    assert torch.equal(dense_k, expected_k)
+    assert torch.equal(dense_v, expected_v)
+    assert len(ag_calls) == 2  # K and V all_gather
+
+    # Fused forward using the real history gather path; compare with unfused
+    # reference attention (decode over full history, prefill over current K/V).
+    group = num_heads // num_kv_heads
+
+    def ref_attention(q, k, v, q_lens, kv_lens):
+        outs, lses = [], []
+        q_prev = kv_prev = 0
+        for q_end, kv_end in zip(q_lens, kv_lens):
+            qs = q[q_prev:q_end]
+            ks = k[kv_prev:kv_end].repeat_interleave(group, dim=1)
+            vs = v[kv_prev:kv_end].repeat_interleave(group, dim=1)
+            qlen, kvlen = q_end - q_prev, kv_end - kv_prev
+            scores = torch.einsum("thd,shd->hts", qs, ks) * impl.scale
+            qi = torch.arange(qlen).view(1, qlen, 1)
+            ki = torch.arange(kvlen).view(1, 1, kvlen)
+            scores = scores.masked_fill(ki > (kvlen - qlen + qi), float("-inf"))
+            lse = torch.logsumexp(scores, dim=-1).transpose(0, 1)
+            probs = torch.softmax(scores, dim=-1)
+            outs.append(torch.einsum("hts,shd->thd", probs, vs))
+            lses.append(lse)
+            q_prev, kv_prev = q_end, kv_end
+        return torch.cat(outs, dim=0), torch.cat(lses, dim=0).unsqueeze(-1)
+
+    def ref_sink(query, out, lse, attn_metadata=None):
+        sk = impl._sink_key.repeat_interleave(group, dim=0)
+        sink_logit = torch.einsum("thd,hd->th", query, sk).unsqueeze(-1) * impl.scale
+        out.copy_(out / (1.0 + torch.exp(sink_logit - lse)))
+        return out
+
+    impl._apply_prefill_sink = ref_sink
+    impl._run_mixed_fused_dense_attention = lambda q, k, v, ql, kvl, meta: ref_attention(q, k, v, ql, kvl)
+
+    query = torch.randn(5, num_heads, head_dim)
+    output = torch.zeros_like(query)
+    metadata.attn_mask = None
+    assert impl.forward_impl(query, key, value, (), metadata, output) is output
+
+    ref_dec, ref_dec_lse = ref_attention(query[:1], expected_k, expected_v, [1], [hist_full + 1])
+    ref_sink(query[:1], ref_dec, ref_dec_lse)
+    ref_pre, ref_pre_lse = ref_attention(query[1:5], prefill_k, prefill_v, [4], [4])
+    ref_sink(query[1:5], ref_pre, ref_pre_lse)
+    rel_dec = torch.linalg.norm(output[:1] - ref_dec) / torch.linalg.norm(ref_dec)
+    rel_pre = torch.linalg.norm(output[1:5] - ref_pre) / torch.linalg.norm(ref_pre)
+    assert rel_dec <= 1e-3, rel_dec
+    assert rel_pre <= 1e-3, rel_pre
+
+
+def test_mixed_fused_p0_guards_reject_invalid_inputs(monkeypatch):
+    _patch_overlap_env(monkeypatch, overlap=0, comm_overlap=0, fused=1)
+    impl = _overlap_impl()
+    num_heads, num_kv_heads, head_dim = 2, 1, 4
+    impl.num_heads, impl.num_kv_heads, impl.head_size, impl.scale = num_heads, num_kv_heads, head_dim, 0.5
+    impl.pcp_enabled, impl.dcp_size, impl.dcp_rank = True, 2, 0
+    impl._sink_key = torch.randn(num_kv_heads, head_dim)
+    impl.vllm_config = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1),
+    )
+    impl.key_cache = torch.zeros(4, 4, num_kv_heads, head_dim)
+    impl.value_cache = torch.zeros(4, 4, num_kv_heads, head_dim)
+    impl.pcp_group = SimpleNamespace(world_size=2, unique_name="pcp", device_group=object())
+
+    def make_meta():
+        m = _mixed_metadata()
+        m.prefill.pcp_current_kv_indices = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+        m.prefill.pcp_actual_seq_lengths_kv = [4]
+        m.prefill.actual_seq_lengths_q = [4]
+        m.decode.actual_seq_lengths_q = [1]
+        m.decode.block_tables = torch.tensor([[0, 1]], dtype=torch.int64)
+        m.decode.seq_lens_list = [8]
+        m.decode.cp_history_seq_len = [4]
+        m.num_decode_tokens = 1
+        m.num_actual_tokens = 5
+        m.attn_mask = None
+        return m
+
+    metadata = make_meta()
+    query = torch.randn(5, num_heads, head_dim)
+    key = torch.randn(5, num_kv_heads, head_dim)
+    value = torch.randn(5, num_kv_heads, head_dim)
+
+    # Baseline eligible.
+    ok, _ = impl._mixed_fused_eligible(query, key, value, metadata)
+    assert ok is True
+
+    # dtype / contiguity / device / shape guards.
+    assert impl._mixed_fused_eligible(query[..., :], key, value.to(torch.bfloat16), metadata)[0] is False
+    non_contig = torch.randn(5, num_heads, head_dim * 2)[..., ::2]
+    assert impl._mixed_fused_eligible(non_contig, key, value, metadata)[0] is False
+    non_contig_k = torch.randn(5, num_kv_heads, head_dim * 2)[..., ::2]
+    assert impl._mixed_fused_eligible(query, non_contig_k, value, metadata)[0] is False
+    bad_key = torch.randn(5, num_kv_heads + 1, head_dim)
+    assert impl._mixed_fused_eligible(query, bad_key, bad_key.clone(), metadata)[0] is False
+    assert impl._mixed_fused_eligible(query.to(torch.int32), key.to(torch.int32), value.to(torch.int32), metadata)[0] is False
+
+    # causal / mask / sliding-window guards.
+    meta_nc = make_meta(); meta_nc.causal = False
+    assert impl._mixed_fused_eligible(query, key, value, meta_nc)[0] is False
+    impl.sliding_window = 4096
+    assert impl._mixed_fused_eligible(query, key, value, metadata)[0] is False  # SWA requires mask
+    meta_long = make_meta(); meta_long.attn_mask = torch.zeros(4, 4, dtype=torch.bool)
+    meta_long.decode.seq_lens_list = [5001]
+    meta_long.decode.cp_history_seq_len = [5000]
+    impl.sliding_window = 4096
+    assert impl._mixed_fused_eligible(query, key, value, meta_long)[0] is False  # history > window
+    impl.sliding_window = None
+    meta_ok_mask = make_meta(); meta_ok_mask.attn_mask = torch.zeros(4, 4, dtype=torch.bool)
+    assert impl._mixed_fused_eligible(query, key, value, meta_ok_mask)[0] is True
+    meta_bad_mask = make_meta(); meta_bad_mask.attn_mask = torch.zeros(4, 8, dtype=torch.bool)[:, ::2]
+    assert impl._mixed_fused_eligible(query, key, value, meta_bad_mask)[0] is False
+
+    # sink_key shape/device/contiguity guards.
+    saved_sink = impl._sink_key
+    impl._sink_key = torch.randn(num_kv_heads, head_dim + 1)
+    assert impl._mixed_fused_eligible(query, key, value, metadata)[0] is False
+    impl._sink_key = torch.randn(num_kv_heads, head_dim * 2)[..., ::2]
+    assert impl._mixed_fused_eligible(query, key, value, metadata)[0] is False
+    impl._sink_key = saved_sink
+
+    # Output/token-order guards in _forward_mixed_fused must return None before gather.
+    called = []
+    impl._gather_decode_history_dense = lambda k, v, m: called.append("gather") or None
+    assert impl._forward_mixed_fused(query, key, value, metadata, torch.zeros(5, num_heads, head_dim, dtype=torch.bfloat16)) is None
+    assert impl._forward_mixed_fused(query, key, value, metadata, torch.zeros(4, num_heads, head_dim)) is None
+    meta_bad_q = make_meta(); meta_bad_q.prefill.actual_seq_lengths_q = [3]
+    assert impl._forward_mixed_fused(query, key, value, meta_bad_q, torch.zeros_like(query)) is None
+    meta_bad_dec = make_meta(); meta_bad_dec.decode.actual_seq_lengths_q = [2]
+    assert impl._mixed_fused_eligible(query, key, value, meta_bad_dec)[0] is False
+    assert called == []
+
+
+def test_gather_decode_history_p0_layout_guards_no_collective(monkeypatch):
+    _patch_overlap_env(monkeypatch, overlap=0, comm_overlap=0, fused=1)
+    impl = _overlap_impl()
+    num_heads, num_kv_heads, head_dim = 2, 1, 4
+    impl.num_heads, impl.num_kv_heads, impl.head_size, impl.scale = num_heads, num_kv_heads, head_dim, 0.5
+    impl.pcp_enabled, impl.dcp_size, impl.dcp_rank = True, 2, 0
+    impl.vllm_config = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1),
+    )
+    impl.key_cache = torch.zeros(4, 4, num_kv_heads, head_dim)
+    impl.value_cache = torch.zeros(4, 4, num_kv_heads, head_dim)
+    ag_calls = []
+    impl.pcp_group = SimpleNamespace(
+        world_size=2, unique_name="pcp", device_group=object(),
+        all_gather=lambda t, dim=0: ag_calls.append(1) or torch.cat((t, t), dim=0),
+    )
+    metadata = _mixed_metadata()
+    metadata.decode.actual_seq_lengths_q = [1]
+    metadata.decode.block_tables = torch.tensor([[0, 1]], dtype=torch.int64)
+    metadata.decode.seq_lens_list = [8]
+    metadata.decode.cp_history_seq_len = [4]
+    metadata.num_decode_tokens = 1
+    metadata.num_actual_tokens = 5
+    key = torch.randn(5, num_kv_heads, head_dim)
+    value = torch.randn(5, num_kv_heads, head_dim)
+
+    assert impl._gather_decode_history_dense(key, value, metadata) is not None
+    ag_calls.clear()
+
+    # interleave != 1.
+    impl.vllm_config.parallel_config.cp_kv_cache_interleave_size = 2
+    assert impl._gather_decode_history_dense(key, value, metadata) is None
+    impl.vllm_config.parallel_config.cp_kv_cache_interleave_size = 1
+
+    # block table out of cache bounds / negative.
+    meta_bt = _mixed_metadata(); meta_bt.decode = metadata.decode
+    meta_bt.decode.block_tables = torch.tensor([[9, 10]], dtype=torch.int64)
+    assert impl._gather_decode_history_dense(key, value, meta_bt) is None
+    meta_bt.decode.block_tables = torch.tensor([[-1, 0]], dtype=torch.int64)
+    assert impl._gather_decode_history_dense(key, value, meta_bt) is None
+
+    # local length mismatch with seq_lens metadata.
+    meta_len = _mixed_metadata(); meta_len.decode = SimpleNamespace(
+        actual_seq_lengths_q=[1], block_tables=torch.tensor([[0, 1]], dtype=torch.int64),
+        seq_lens_list=[8], cp_history_seq_len=[3],
+    )
+    assert impl._gather_decode_history_dense(key, value, meta_len) is None
+
+    # cache dtype / kv_heads mismatch with key/impl.
+    impl.key_cache = impl.key_cache.to(torch.bfloat16)
+    assert impl._gather_decode_history_dense(key, value, metadata) is None
+    impl.key_cache = torch.zeros(4, 4, num_kv_heads, head_dim)
+    impl.value_cache = torch.zeros(4, 4, num_kv_heads, head_dim)
+    impl.num_kv_heads = 2
+    assert impl._gather_decode_history_dense(key, value, metadata) is None
+    assert ag_calls == []  # every rejected case returned None before any collective

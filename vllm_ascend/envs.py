@@ -109,6 +109,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # single combined all_gather (instead of one collective per tensor) in
     # _reshape_and_cache_pcp. Default: 0 (off; base vllm helper used).
     "VLLM_ASCEND_DCP_COMBINED_KV_GATHER": lambda: _strict_binary_env("VLLM_ASCEND_DCP_COMBINED_KV_GATHER", "0"),
+    # Experimental mixed decode+prefill single dense attention / short-history
+    # no-merge fast path scaffold. Default: 0 (off; zero behavior change).
+    # 1 selects _forward_mixed_fused (currently a scaffold that defers to the
+    # existing path until the fused implementation lands).
+    "VLLM_ASCEND_DCP_MIXED_FUSED": lambda: _strict_binary_env("VLLM_ASCEND_DCP_MIXED_FUSED", "0"),
 }
 
 # end-env-vars-definition
