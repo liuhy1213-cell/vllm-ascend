@@ -2586,6 +2586,192 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             flat = cache.reshape(blocks * block_size, kv_heads, head_dim)
         return flat, block_size
 
+    def _mixed_fused_block_tables_cpu(self, block_tables):
+        if isinstance(block_tables, torch.Tensor):
+            return block_tables.detach().to("cpu").tolist()
+        return [list(row) for row in block_tables]
+
+    def _mixed_fused_step_signature(
+        self,
+        block_tables,
+        local_lens,
+        seq_lens_list,
+        q_ends,
+        key,
+        key_cache,
+        key_flat,
+        block_size,
+        dcp_size,
+        dcp_rank,
+        interleave,
+    ):
+        if isinstance(block_tables, torch.Tensor):
+            bt_sig = (
+                "tensor",
+                id(block_tables),
+                tuple(block_tables.shape),
+                str(block_tables.device),
+                getattr(block_tables, "_version", None),
+            )
+        else:
+            bt_sig = ("list", id(block_tables), len(block_tables))
+        return (
+            bt_sig,
+            tuple(int(x) for x in local_lens),
+            tuple(int(x) for x in seq_lens_list) if seq_lens_list is not None else None,
+            tuple(int(x) for x in q_ends),
+            str(key.device),
+            key.dtype,
+            tuple(key_cache.shape),
+            key_cache.dtype,
+            str(key_cache.device),
+            int(block_size),
+            int(key_flat.shape[0]),
+            int(key_flat.shape[1]),
+            int(key_flat.shape[2]),
+            int(dcp_size),
+            int(dcp_rank),
+            int(interleave),
+        )
+
+    def _prepare_mixed_fused_history_step(
+        self,
+        block_tables,
+        local_lens,
+        seq_lens_list,
+        q_ends,
+        key,
+        key_flat,
+        value_flat,
+        block_size,
+        num_cache_blocks,
+        kv_heads,
+        head_dim,
+        dcp_size,
+        dcp_rank,
+        interleave,
+    ):
+        """Build/cache per-step slot indices and interleave gather indices.
+
+        Runs once per attention step (all 88 layers reuse it) so block_tables
+        is converted to CPU and arange/as_tensor slot tensors are created only
+        once instead of every layer. Pure metadata/device-index preparation;
+        returns None (before any collective) on unsupported layout.
+        """
+        num_decodes = len(q_ends)
+        if len(local_lens) < num_decodes:
+            return None
+        bt_is_tensor = isinstance(block_tables, torch.Tensor)
+        if bt_is_tensor:
+            if block_tables.ndim != 2 or int(block_tables.shape[0]) < num_decodes:
+                return None
+            bt_width = int(block_tables.shape[1])
+            bt_dev = block_tables if block_tables.device == key_flat.device else block_tables.to(key_flat.device)
+        else:
+            if len(block_tables) < num_decodes:
+                return None
+            bt_cpu = self._mixed_fused_block_tables_cpu(block_tables)
+            if len(bt_cpu) < num_decodes:
+                return None
+            bt_width = max((len(row) for row in bt_cpu[:num_decodes]), default=0)
+        q_lens = []
+        prev = 0
+        for end in q_ends:
+            end_i = int(end)
+            if end_i <= prev:
+                return None
+            q_lens.append(end_i - prev)
+            prev = end_i
+        decode_total = int(q_ends[-1])
+        if key.shape[0] < decode_total:
+            return None
+        full_lens = []
+        max_local = []
+        for i in range(num_decodes):
+            q_len = q_lens[i]
+            if seq_lens_list is not None and i < len(seq_lens_list):
+                full_seq = int(seq_lens_list[i])
+            else:
+                return None
+            hist_full = max(0, full_seq - q_len)
+            local_meta = int(local_lens[i])
+            local_formula = self._mixed_fused_dcp_local_len(hist_full, dcp_rank, dcp_size, interleave)
+            if local_meta != local_formula:
+                return None
+            full_lens.append(hist_full)
+            max_local.append(
+                max(self._mixed_fused_dcp_local_len(hist_full, r, dcp_size, interleave) for r in range(dcp_size))
+            )
+        total_pad = int(sum(max_local))
+        if total_pad <= 0:
+            return None
+        device = key_flat.device
+        offsets = []
+        slots_list = []
+        gather_indices = []
+        off = 0
+        for i in range(num_decodes):
+            offsets.append(off)
+            local_len = int(local_lens[i])
+            if local_len > 0:
+                if bt_is_tensor:
+                    # Device-side slot construction: no block_tables->CPU D2H
+                    # sync here; out-of-range block ids are rejected by the
+                    # index_select guard in _gather_decode_history_dense
+                    # before any collective.
+                    if bt_width <= 0 or local_len > bt_width * block_size:
+                        return None
+                    pos = torch.arange(local_len, device=device)
+                    block_idx = (pos // block_size).to(torch.long)
+                    blocks = bt_dev[i].index_select(0, block_idx)
+                    slots = blocks * block_size + (pos % block_size)
+                    slots_list.append(slots)
+                else:
+                    row = bt_cpu[i]
+                    num_blocks = len(row)
+                    if num_blocks <= 0 or local_len > num_blocks * block_size:
+                        return None
+                    if min(row) < 0 or max(row) >= num_cache_blocks:
+                        return None
+                    pos = torch.arange(local_len, device=device)
+                    block_idx = (pos // block_size).to(torch.long)
+                    if int(block_idx.max().item()) >= num_blocks:
+                        return None
+                    blocks = torch.as_tensor(row, dtype=torch.long, device=device).index_select(0, block_idx)
+                    slots = blocks * block_size + (pos % block_size)
+                    if int(slots.min().item()) < 0 or int(slots.max().item()) >= int(value_flat.shape[0]):
+                        return None
+                    slots_list.append(slots)
+            else:
+                slots_list.append(None)
+            hist_full = full_lens[i]
+            if hist_full > 0:
+                pos = torch.arange(hist_full, device=device)
+                group = pos // interleave
+                rank_for_pos = (group % dcp_size).to(torch.long)
+                local_idx = (group // dcp_size) * interleave + (pos % interleave)
+                gather_indices.append(rank_for_pos * total_pad + off + local_idx)
+            else:
+                gather_indices.append(None)
+            off += max_local[i]
+        kv_cum = []
+        running = 0
+        for i in range(num_decodes):
+            running += full_lens[i] + q_lens[i]
+            kv_cum.append(running)
+        return {
+            "q_lens": q_lens,
+            "decode_total": decode_total,
+            "full_lens": full_lens,
+            "max_local": max_local,
+            "total_pad": total_pad,
+            "offsets": offsets,
+            "slots": slots_list,
+            "gather_indices": gather_indices,
+            "kv_cum": kv_cum,
+            "local_lens": [int(x) for x in local_lens[:num_decodes]],
+        }
+
     def _gather_decode_history_dense(
         self,
         key: torch.Tensor,
@@ -2598,8 +2784,10 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         request's local shard rows to a rank-symmetric length, exchanges them
         with pcp_group.all_gather, reconstructs the full history in DCP
         interleave order, and appends this step's decode query K/V rows.
-        Returns (keys [Tkv, kv_heads, head_dim], values, kv_cum_lens) or None
-        before any collective when metadata/layout is unsupported.
+        Per-step slot/gather index metadata is cached on attn_metadata so the
+        block_tables->CPU conversion and arange/as_tensor allocations run once
+        per step (88 layers reuse them). Returns None before any collective
+        when metadata/layout is unsupported.
         """
         decode = getattr(attn_metadata, "decode", None)
         prefill = getattr(attn_metadata, "prefill", None)
@@ -2655,88 +2843,96 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         if interleave != 1:
             # Only interleave=1 is wired in the validation/FA path so far.
             return None
-        if isinstance(block_tables, torch.Tensor):
-            bt_cpu = block_tables.detach().to("cpu").tolist()
-        else:
-            bt_cpu = [list(row) for row in block_tables]
         num_decodes = len(q_ends)
-        if len(local_lens) < num_decodes or len(bt_cpu) < num_decodes:
+        if len(local_lens) < num_decodes:
             return None
-        q_lens = []
-        prev = 0
-        for end in q_ends:
-            q_lens.append(int(end) - prev)
-            prev = int(end)
-        decode_total = int(q_ends[-1])
-        if key.shape[0] < decode_total or value.shape[0] < decode_total:
-            return None
-        # Validate history metadata and build padded local rows before any collective.
-        full_lens = []
-        max_local = []
-        for i in range(num_decodes):
-            q_len = q_lens[i]
-            if seq_lens_list is not None and i < len(seq_lens_list):
-                full_seq = int(seq_lens_list[i])
-            else:
-                # Without full seq lens we cannot derive the peer's history length.
+        if isinstance(block_tables, torch.Tensor):
+            if block_tables.ndim < 1 or int(block_tables.shape[0]) < num_decodes:
                 return None
-            hist_full = max(0, full_seq - q_len)
-            local_meta = int(local_lens[i])
-            local_formula = self._mixed_fused_dcp_local_len(hist_full, dcp_rank, dcp_size, interleave)
-            if local_meta != local_formula:
-                return None
-            full_lens.append(hist_full)
-            max_local.append(max(self._mixed_fused_dcp_local_len(hist_full, r, dcp_size, interleave) for r in range(dcp_size)))
-        total_pad = int(sum(max_local))
-        if total_pad <= 0:
+        elif len(block_tables) < num_decodes:
             return None
+        sig = self._mixed_fused_step_signature(
+            block_tables,
+            local_lens[:num_decodes],
+            seq_lens_list[:num_decodes] if seq_lens_list is not None else None,
+            q_ends,
+            key,
+            key_cache,
+            key_flat,
+            block_size,
+            dcp_size,
+            dcp_rank,
+            interleave,
+        )
+        cached = getattr(attn_metadata, "_dcp_mixed_fused_step_cache", None)
+        if cached is not None and cached[0] == sig:
+            prepared = cached[1]
+        else:
+            prepared = self._prepare_mixed_fused_history_step(
+                block_tables,
+                local_lens[:num_decodes],
+                seq_lens_list,
+                q_ends,
+                key,
+                key_flat,
+                value_flat,
+                block_size,
+                num_cache_blocks,
+                kv_heads_cache,
+                head_dim_cache,
+                dcp_size,
+                dcp_rank,
+                interleave,
+            )
+            if prepared is None:
+                return None
+            try:
+                attn_metadata._dcp_mixed_fused_step_cache = (sig, prepared)
+            except Exception:
+                pass
+
+        q_lens = prepared["q_lens"]
+        decode_total = prepared["decode_total"]
+        full_lens = prepared["full_lens"]
+        total_pad = prepared["total_pad"]
+        offsets = prepared["offsets"]
+        slots_list = prepared["slots"]
+        gather_indices = prepared["gather_indices"]
+        kv_cum = prepared["kv_cum"]
         kv_heads = int(key_flat.shape[1])
         head_dim = int(key_flat.shape[2])
         pad_k = key_flat.new_zeros((total_pad, kv_heads, head_dim))
         pad_v = value_flat.new_zeros((total_pad, kv_heads, head_dim))
-        offsets = []
-        off = 0
-        for i in range(num_decodes):
-            offsets.append(off)
-            local_len = int(local_lens[i])
-            if local_len > 0:
-                row = bt_cpu[i]
-                num_blocks = len(row)
-                if num_blocks <= 0 or local_len > num_blocks * block_size:
-                    return None
-                if min(row) < 0 or max(row) >= num_cache_blocks:
-                    return None
-                pos = torch.arange(local_len, device=key_flat.device)
-                block_idx = (pos // block_size).to(torch.long)
-                if int(block_idx.max().item()) >= num_blocks:
-                    return None
-                blocks = torch.as_tensor(row, dtype=torch.long, device=key_flat.device).index_select(0, block_idx)
-                slots = blocks * block_size + (pos % block_size)
-                if int(slots.min().item()) < 0 or int(slots.max().item()) >= int(key_flat.shape[0]):
-                    return None
-                pad_k[off : off + local_len] = key_flat.index_select(0, slots)
-                pad_v[off : off + local_len] = value_flat.index_select(0, slots)
-            off += max_local[i]
-        gathered_k = pcp_group.all_gather(pad_k, dim=0)
-        gathered_v = pcp_group.all_gather(pad_v, dim=0)
-        gathered_k = gathered_k.reshape(dcp_size, total_pad, kv_heads, head_dim)
-        gathered_v = gathered_v.reshape(dcp_size, total_pad, kv_heads, head_dim)
+        try:
+            for i in range(num_decodes):
+                slots = slots_list[i]
+                if slots is not None:
+                    local_len = int(local_lens[i])
+                    off = offsets[i]
+                    pad_k[off : off + local_len] = key_flat.index_select(0, slots)
+                    pad_v[off : off + local_len] = value_flat.index_select(0, slots)
+        except (IndexError, RuntimeError):
+            # Invalid/out-of-range block ids (e.g. malformed metadata): reject
+            # before any collective so all ranks fall back consistently.
+            return None
+        # Single PCP all_gather carries both K and V history shards
+        # ([2, total_pad, kv_heads, head_dim]): one extra collective per layer
+        # instead of two. Rank-major layout: [rank0 K, rank0 V, rank1 K, ...].
+        pad_kv = torch.stack((pad_k, pad_v), dim=0)
+        gathered_kv = pcp_group.all_gather(pad_kv, dim=0)
+        gathered_kv = gathered_kv.reshape(dcp_size, 2, total_pad, kv_heads, head_dim)
+        flat_gathered_k = gathered_kv[:, 0].reshape(dcp_size * total_pad, kv_heads, head_dim)
+        flat_gathered_v = gathered_kv[:, 1].reshape(dcp_size * total_pad, kv_heads, head_dim)
         all_k = []
         all_v = []
         cur_prev = 0
         for i in range(num_decodes):
-            hist_full = full_lens[i]
-            if hist_full > 0:
-                pos = torch.arange(hist_full, device=gathered_k.device)
-                group = pos // interleave
-                rank_for_pos = (group % dcp_size).to(torch.long)
-                local_idx = (group // dcp_size) * interleave + (pos % interleave)
-                gather_idx = rank_for_pos * total_pad + offsets[i] + local_idx
-                all_k.append(gathered_k.reshape(dcp_size * total_pad, kv_heads, head_dim).index_select(0, gather_idx))
-                all_v.append(gathered_v.reshape(dcp_size * total_pad, kv_heads, head_dim).index_select(0, gather_idx))
+            gather_idx = gather_indices[i]
+            if gather_idx is not None:
+                all_k.append(flat_gathered_k.index_select(0, gather_idx))
+                all_v.append(flat_gathered_v.index_select(0, gather_idx))
             q_len = q_lens[i]
             if q_len > 0:
-                # Current decode query K/V rows (first decode_total rows of key/value).
                 all_k.append(key[cur_prev : cur_prev + q_len])
                 all_v.append(value[cur_prev : cur_prev + q_len])
             cur_prev += q_len
@@ -2744,12 +2940,54 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             return None
         dense_key = torch.cat(all_k, dim=0)
         dense_value = torch.cat(all_v, dim=0)
-        kv_cum = []
-        running = 0
-        for i in range(num_decodes):
-            running += full_lens[i] + q_lens[i]
-            kv_cum.append(running)
         return dense_key, dense_value, kv_cum
+
+    def _build_mixed_fused_mask(
+        self,
+        attn_metadata: AscendAttentionDCPMetadata,
+        query_lens: list[int],
+        kv_lens: list[int],
+        device=None,
+    ) -> torch.Tensor | None:
+        """CPU-verifiable combined TND causal mask for mixed fused attention.
+
+        Returns a packed block-diagonal bool mask [Tq, Tk] (True = allowed) for
+        decode+prefill sequences: decode query rows attend their full history
+        prefix (offset kv_len - q_len), prefill rows causal over current K/V;
+        SWA layers additionally restrict to the sliding_window window.
+        Returns None for invalid/non-causal lens (caller falls back to the
+        existing metadata mask / NPU FIA validation).
+        """
+        if not bool(getattr(attn_metadata, "causal", True)):
+            return None
+        if not query_lens or not kv_lens or len(query_lens) != len(kv_lens):
+            return None
+        sliding = getattr(self, "sliding_window", None)
+        window = int(sliding) if sliding is not None else None
+        blocks = []
+        q_prev = kv_prev = 0
+        for q_end, kv_end in zip(query_lens, kv_lens):
+            ql = int(q_end) - q_prev
+            kvl = int(kv_end) - kv_prev
+            if ql <= 0 or kvl <= 0 or kvl < ql:
+                return None
+            qi = torch.arange(ql, device=device)
+            ki = torch.arange(kvl, device=device)
+            q_abs = qi + (kvl - ql)
+            allowed = ki.unsqueeze(0) <= q_abs.unsqueeze(1)
+            if window is not None:
+                allowed = allowed & (ki.unsqueeze(0) > q_abs.unsqueeze(1) - window)
+            blocks.append(allowed)
+            q_prev, kv_prev = int(q_end), int(kv_end)
+        tq, tk = int(query_lens[-1]), int(kv_lens[-1])
+        mask = torch.zeros((tq, tk), dtype=torch.bool, device=device)
+        q_off = kv_off = 0
+        for block in blocks:
+            ql, kvl = block.shape
+            mask[q_off : q_off + ql, kv_off : kv_off + kvl] = block
+            q_off += ql
+            kv_off += kvl
+        return mask
 
     def _run_mixed_fused_dense_attention(
         self,
@@ -2762,7 +3000,8 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
     ):
         """Run the single dense FIA call for combined decode+prefill tokens."""
         causal = bool(getattr(attn_metadata, "causal", True))
-        mask = getattr(attn_metadata, "attn_mask", None)
+        combined_mask = self._build_mixed_fused_mask(attn_metadata, query_lens, kv_lens, query.device)
+        mask = combined_mask if combined_mask is not None else getattr(attn_metadata, "attn_mask", None)
         window = self._swa_window_kwargs(is_current=True, causal=causal)
         fia_kwargs = {
             "num_heads": self.num_heads,

@@ -3214,7 +3214,8 @@ def test_gather_decode_history_dense_pcp_interleave_and_fused_equivalence(monkey
     def fake_all_gather(tensor, dim=0):
         assert dim == 0
         ag_calls.append(tuple(tensor.shape))
-        peer = peer_k_pad if (len(ag_calls) % 2 == 1) else peer_v_pad
+        assert tuple(tensor.shape) == (2, 4, num_kv_heads, head_dim)
+        peer = torch.stack((peer_k_pad, peer_v_pad), dim=0)
         assert tensor.shape == peer.shape
         return torch.cat((tensor, peer), dim=0)
 
@@ -3249,7 +3250,7 @@ def test_gather_decode_history_dense_pcp_interleave_and_fused_equivalence(monkey
     expected_v = torch.cat((hist_v, cur_decode_v), dim=0)
     assert torch.equal(dense_k, expected_k)
     assert torch.equal(dense_v, expected_v)
-    assert len(ag_calls) == 2  # K and V all_gather
+    assert len(ag_calls) == 1  # single combined K+V all_gather per layer
 
     # Fused forward using the real history gather path; compare with unfused
     # reference attention (decode over full history, prefill over current K/V).
@@ -3439,3 +3440,133 @@ def test_gather_decode_history_p0_layout_guards_no_collective(monkeypatch):
     impl.num_kv_heads = 2
     assert impl._gather_decode_history_dense(key, value, metadata) is None
     assert ag_calls == []  # every rejected case returned None before any collective
+
+
+def test_mixed_fused_history_step_cache_hit_and_collective_count(monkeypatch):
+    _patch_overlap_env(monkeypatch, overlap=0, comm_overlap=0, fused=1)
+    impl = _overlap_impl()
+    num_heads, num_kv_heads, head_dim = 2, 1, 4
+    impl.num_heads, impl.num_kv_heads, impl.head_size, impl.scale = num_heads, num_kv_heads, head_dim, 0.5
+    impl.pcp_enabled, impl.dcp_size, impl.dcp_rank = True, 2, 0
+    impl.vllm_config = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1),
+    )
+    impl.key_cache = torch.randn(4, 4, num_kv_heads, head_dim)
+    impl.value_cache = torch.randn(4, 4, num_kv_heads, head_dim)
+    ag_calls = []
+    impl.pcp_group = SimpleNamespace(
+        world_size=2, unique_name="pcp", device_group=object(),
+        all_gather=lambda t, dim=0: ag_calls.append(tuple(t.shape)) or torch.cat((t, t), dim=0),
+    )
+    metadata = _mixed_metadata()
+    metadata.decode.actual_seq_lengths_q = [1]
+    metadata.decode.block_tables = torch.tensor([[0, 1]], dtype=torch.int64)
+    metadata.decode.seq_lens_list = [8]
+    metadata.decode.cp_history_seq_len = [4]
+    metadata.num_decode_tokens = 1
+    metadata.num_actual_tokens = 5
+    key = torch.randn(5, num_kv_heads, head_dim)
+    value = torch.randn(5, num_kv_heads, head_dim)
+
+    prep_calls = []
+    orig_prepare = impl._prepare_mixed_fused_history_step
+
+    def counting_prepare(*a, **k):
+        prep_calls.append(1)
+        return orig_prepare(*a, **k)
+
+    impl._prepare_mixed_fused_history_step = counting_prepare
+    bt_calls = []
+    orig_bt = impl._mixed_fused_block_tables_cpu
+
+    def counting_bt(bt):
+        bt_calls.append(1)
+        return orig_bt(bt)
+
+    impl._mixed_fused_block_tables_cpu = counting_bt
+
+    k1, v1, cum1 = impl._gather_decode_history_dense(key, value, metadata)
+    k2, v2, cum2 = impl._gather_decode_history_dense(key, value, metadata)
+    assert torch.equal(k1, k2) and torch.equal(v1, v2) and cum1 == cum2
+    # Per-step metadata preparation happens once for both layers; tensor
+    # block_tables path performs ZERO CPU conversion (D2H) calls; collective
+    # count stays 2 (K, V) per call.
+    assert len(prep_calls) == 1
+    assert len(bt_calls) == 0
+    assert len(ag_calls) == 2  # single combined K+V collective per call
+
+    # New block_tables tensor invalidates the step cache -> re-prepares once.
+    metadata.decode.block_tables = torch.tensor([[0, 1]], dtype=torch.int64)
+    k3, v3, cum3 = impl._gather_decode_history_dense(key, value, metadata)
+    assert torch.equal(k1, k3) and torch.equal(v1, v3) and cum1 == cum3
+    assert len(prep_calls) == 2
+    assert len(bt_calls) == 0
+    assert len(ag_calls) == 3
+
+    # In-place update bumps tensor version -> also invalidates the cache.
+    metadata.decode.block_tables.add_(0)
+    impl._gather_decode_history_dense(key, value, metadata)
+    assert len(prep_calls) == 3
+    assert len(bt_calls) == 0
+    assert len(ag_calls) == 4
+
+    # Python-list fallback still uses the CPU conversion helper once per
+    # cache miss and produces identical outputs.
+    metadata.decode.block_tables = [[0, 1]]
+    k4, v4, cum4 = impl._gather_decode_history_dense(key, value, metadata)
+    assert torch.equal(k1, k4) and torch.equal(v1, v4) and cum1 == cum4
+    assert len(prep_calls) == 4
+    assert len(bt_calls) == 1
+    assert len(ag_calls) == 5
+
+
+def test_build_mixed_fused_mask_combined_sequences(monkeypatch):
+    _patch_overlap_env(monkeypatch, overlap=0, comm_overlap=0, fused=1)
+    impl = _overlap_impl()
+    metadata = _mixed_metadata()
+    metadata.causal = True
+    impl.sliding_window = None
+    mask = impl._build_mixed_fused_mask(metadata, [1, 5], [8, 12], device=None)
+    assert mask is not None and tuple(mask.shape) == (5, 12) and mask.dtype == torch.bool
+    # decode row 0 attends its full 8-row history, not prefill KV (8..11).
+    assert bool(mask[0, :8].all()) and not bool(mask[0, 8:].any())
+    # prefill rows are causal within their own block (kv cols 8..11).
+    expected_pre = torch.tensor(
+        [[True, False, False, False],
+         [True, True, False, False],
+         [True, True, True, False],
+         [True, True, True, True]], dtype=torch.bool)
+    assert torch.equal(mask[1:5, 8:12], expected_pre)
+    assert not bool(mask[1:5, :8].any())
+
+    # SWA window restriction applies per sequence.
+    impl.sliding_window = 4
+    mask_w = impl._build_mixed_fused_mask(metadata, [1, 5], [8, 12], device=None)
+    assert mask_w is not None
+    assert not bool(mask_w[0, :4].any()) and bool(mask_w[0, 4:8].all())
+    assert torch.equal(mask_w[1:5, 8:12], expected_pre)
+
+    # Non-causal and malformed lens return None (fallback).
+    metadata.causal = False
+    impl.sliding_window = None
+    assert impl._build_mixed_fused_mask(metadata, [1, 5], [8, 12]) is None
+    metadata.causal = True
+    assert impl._build_mixed_fused_mask(metadata, [5, 5], [4, 8]) is None  # kv_len < q_len
+    assert impl._build_mixed_fused_mask(metadata, [1], [8, 12]) is None
+
+    # _run_mixed_fused_dense_attention passes the constructed combined mask to FIA.
+    captured = {}
+    def fake_fia(q, k, v, **kw):
+        captured.update(kw)
+        out = torch.zeros_like(q)
+        lse = torch.zeros(q.shape[0], q.shape[1], 1, dtype=torch.float32)
+        return out, lse
+    monkeypatch.setattr(dcp_attention, "torch_npu", SimpleNamespace(npu_fused_infer_attention_score=fake_fia))
+    impl.sliding_window = None
+    impl.num_heads, impl.num_kv_heads, impl.head_size, impl.scale = 2, 1, 4, 0.5
+    q = torch.randn(5, 2, 4); k = torch.randn(12, 1, 4); v = torch.randn(12, 1, 4)
+    out, lse = impl._run_mixed_fused_dense_attention(q, k, v, [1, 5], [8, 12], metadata)
+    assert tuple(out.shape) == (5, 2, 4) and tuple(lse.shape) == (5, 2, 1)
+    assert "atten_mask" in captured and torch.equal(captured["atten_mask"], mask)
+    assert captured["actual_seq_lengths"] == [1, 5] and captured["actual_seq_lengths_kv"] == [8, 12]
