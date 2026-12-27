@@ -3000,8 +3000,11 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
     ):
         """Run the single dense FIA call for combined decode+prefill tokens."""
         causal = bool(getattr(attn_metadata, "causal", True))
-        combined_mask = self._build_mixed_fused_mask(attn_metadata, query_lens, kv_lens, query.device)
-        mask = combined_mask if combined_mask is not None else getattr(attn_metadata, "attn_mask", None)
+        # Match the working dense prefill FIA contract: sparse_mode=3/4 use
+        # the square attn_metadata.attn_mask (FIA rejects custom [Tq,Tk]
+        # masks for sparse_mode=3) and right-align each sequence's queries to
+        # its kv_lens (decode q=1 attends full history, prefill is causal).
+        mask = getattr(attn_metadata, "attn_mask", None)
         window = self._swa_window_kwargs(is_current=True, causal=causal)
         fia_kwargs = {
             "num_heads": self.num_heads,

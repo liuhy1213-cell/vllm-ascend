@@ -3555,7 +3555,8 @@ def test_build_mixed_fused_mask_combined_sequences(monkeypatch):
     assert impl._build_mixed_fused_mask(metadata, [5, 5], [4, 8]) is None  # kv_len < q_len
     assert impl._build_mixed_fused_mask(metadata, [1], [8, 12]) is None
 
-    # _run_mixed_fused_dense_attention passes the constructed combined mask to FIA.
+    # _run_mixed_fused_dense_attention mirrors the dense prefill FIA mask
+    # contract: sparse_mode=3 passes metadata.attn_mask (square fixed mask).
     captured = {}
     def fake_fia(q, k, v, **kw):
         captured.update(kw)
@@ -3565,8 +3566,16 @@ def test_build_mixed_fused_mask_combined_sequences(monkeypatch):
     monkeypatch.setattr(dcp_attention, "torch_npu", SimpleNamespace(npu_fused_infer_attention_score=fake_fia))
     impl.sliding_window = None
     impl.num_heads, impl.num_kv_heads, impl.head_size, impl.scale = 2, 1, 4, 0.5
+    metadata.attn_mask = torch.ones(8, 8, dtype=torch.bool)
     q = torch.randn(5, 2, 4); k = torch.randn(12, 1, 4); v = torch.randn(12, 1, 4)
     out, lse = impl._run_mixed_fused_dense_attention(q, k, v, [1, 5], [8, 12], metadata)
     assert tuple(out.shape) == (5, 2, 4) and tuple(lse.shape) == (5, 2, 1)
-    assert "atten_mask" in captured and torch.equal(captured["atten_mask"], mask)
+    assert captured["atten_mask"] is metadata.attn_mask
+    assert captured["sparse_mode"] == 3 and "pre_tokens" not in captured
     assert captured["actual_seq_lengths"] == [1, 5] and captured["actual_seq_lengths_kv"] == [8, 12]
+    # SWA layer: sparse_mode=4 window also passes metadata.attn_mask.
+    impl.sliding_window = 4096
+    captured.clear()
+    impl._run_mixed_fused_dense_attention(q, k, v, [1, 5], [8, 12], metadata)
+    assert captured["atten_mask"] is metadata.attn_mask
+    assert captured["sparse_mode"] == 4 and captured["pre_tokens"] == 4095
