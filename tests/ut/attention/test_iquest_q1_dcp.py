@@ -827,10 +827,22 @@ def _overlap_impl():
     return impl
 
 
-def _patch_overlap_env(monkeypatch, *, capturing=False, compiling=False, overlap=1, comm_overlap=0, fused=0):
+def _patch_overlap_env(
+    monkeypatch,
+    *,
+    capturing=False,
+    compiling=False,
+    overlap=1,
+    comm_overlap=0,
+    fused=0,
+    prefill_cache_fast=0,
+    prefill_kv_slice=0,
+):
     monkeypatch.setattr(dcp_attention.envs, "VLLM_ASCEND_DCP_MIXED_OVERLAP", overlap)
     monkeypatch.setattr(dcp_attention.envs, "VLLM_ASCEND_DCP_MIXED_COMM_OVERLAP", comm_overlap)
     monkeypatch.setattr(dcp_attention.envs, "VLLM_ASCEND_DCP_MIXED_FUSED", fused)
+    monkeypatch.setattr(dcp_attention.envs, "VLLM_ASCEND_DCP_PREFILL_CACHE_FAST", prefill_cache_fast)
+    monkeypatch.setattr(dcp_attention.envs, "VLLM_ASCEND_DCP_PREFILL_KV_SLICE", prefill_kv_slice)
     monkeypatch.setattr(dcp_attention, "is_torch_compiling", lambda: compiling)
     monkeypatch.setattr(
         dcp_attention,
@@ -3013,6 +3025,133 @@ def test_combined_kv_gather_reshape_and_cache_pcp(monkeypatch):
     assert torch.equal(captured["value"], torch.cat((value[:1], value[1:2], value[1:2] + 10), dim=0))
     assert torch.equal(captured["slot_mapping"], torch.tensor([10, 11, 21], dtype=torch.int64))
     assert meta.num_actual_tokens == 7
+
+
+def test_gather_prefill_kv_contiguous_slice_fast_path_gated(monkeypatch):
+    key = torch.arange(8 * 2 * 4, dtype=torch.float32).reshape(8, 2, 4)
+    value = key + 100
+    contiguous = torch.tensor([2, 3, 4, 5], dtype=torch.int64)
+    expected_k = key[2:6].clone()
+    expected_v = value[2:6].clone()
+    calls = []
+
+    def fake_index_select(input_tensor, dim, index):
+        calls.append((dim, index.tolist()))
+        return input_tensor[index]
+
+    monkeypatch.setattr(dcp_attention.torch, "index_select", fake_index_select)
+    impl = _overlap_impl()
+
+    # Env default/off: existing index_select path unchanged, even if bounds
+    # are supplied by a caller.
+    _patch_overlap_env(monkeypatch, prefill_kv_slice=0)
+    k0, v0 = impl._gather_prefill_kv(key, value, contiguous, False, slice_bounds=(2, 6))
+    assert len(calls) == 2
+    assert torch.equal(k0, expected_k) and torch.equal(v0, expected_v)
+
+    # Env on: contiguous ascending range returns zero-copy row slices.
+    calls.clear()
+    _patch_overlap_env(monkeypatch, prefill_kv_slice=1)
+    bounds = impl._prefill_kv_slice_bounds(contiguous, key_rows=8)
+    assert bounds == (2, 6)
+    k1, v1 = impl._gather_prefill_kv(key, value, contiguous, slice_bounds=bounds)
+    assert len(calls) == 0
+    assert torch.equal(k1, expected_k) and torch.equal(v1, expected_v)
+    assert k1.data_ptr() == key[2:].data_ptr() and k1.is_contiguous()
+    # Same contiguous indices without precomputed bounds also take slice path.
+    k2, v2 = impl._gather_prefill_kv(key, value, contiguous)
+    assert len(calls) == 0 and torch.equal(k2, expected_k) and torch.equal(v2, expected_v)
+
+    # Non-contiguous / empty indices fall back to torch.index_select (never
+    # a wrong slice); out-of-range/negative bounds are rejected up front.
+    assert impl._prefill_kv_slice_bounds(torch.tensor([6, 7, 8, 9], dtype=torch.int64), key_rows=8) is None
+    assert impl._prefill_kv_slice_bounds(torch.tensor([-1, 0, 1], dtype=torch.int64), key_rows=8) is None
+    for bad in (
+        torch.tensor([2, 4, 5], dtype=torch.int64),
+        torch.tensor([], dtype=torch.int64),
+    ):
+        calls.clear()
+        kb, vb = impl._gather_prefill_kv(key, value, bad)
+        assert len(calls) == 2
+        assert torch.equal(kb, key[bad]) and torch.equal(vb, value[bad])
+
+
+def test_prefill_cache_fast_pure_prefill_reuses_step_slots(monkeypatch):
+    _patch_overlap_env(monkeypatch, prefill_cache_fast=1)
+    impl = _overlap_impl()
+    impl.is_pcp_decode_sharded = False
+    impl.attn_type = dcp_attention.AttentionType.DECODER
+    impl.kv_sharing_target_layer_name = None
+    impl.use_bnsd_kv_cache = False
+    impl.key_cache = None
+    impl.value_cache = None
+
+    class _FakePcpGroup:
+        world_size = 2
+
+        def all_gather(self, tensor, dim=0):
+            assert dim == 0
+            return torch.cat((tensor, tensor + 10), dim=0)
+
+    impl.pcp_group = _FakePcpGroup()
+    scatter_calls = []
+    notify_calls = []
+
+    def fake_scatter(**kwargs):
+        scatter_calls.append(kwargs)
+
+    monkeypatch.setattr(dcp_attention, "torch_npu", SimpleNamespace(npu_scatter_pa_kv_cache=fake_scatter))
+    monkeypatch.setattr(dcp_attention, "notify_kv_cache_written", lambda: notify_calls.append(1))
+
+    key = torch.arange(2 * 2 * 4, dtype=torch.float32).reshape(2, 2, 4)
+    value = key + 100
+    slots = torch.tensor([10, 11, 20, 21], dtype=torch.int64)
+    meta = SimpleNamespace(
+        slot_mapping=slots,
+        pcp_local_num_input_tokens=2,
+        num_decode_tokens=0,
+        num_actual_tokens=7,
+    )
+    k_cache = torch.empty(4, 4, 2, 4)
+    v_cache = torch.empty(4, 4, 2, 4)
+    kv_cache = (k_cache, v_cache)
+    q = torch.empty(1)
+    out = torch.empty(1)
+
+    res = impl._reshape_and_cache_pcp(q, key, value, kv_cache, meta, out)
+    assert res[0] is q and res[3] is out
+    assert len(scatter_calls) == 1 and len(notify_calls) == 1
+    call1 = scatter_calls[0]
+    assert call1["key_cache"] is k_cache and call1["value_cache"] is v_cache
+    assert torch.equal(call1["key"], torch.cat((key, key + 10), dim=0))
+    assert torch.equal(call1["value"], torch.cat((value, value + 10), dim=0))
+    assert torch.equal(call1["slot_mapping"], slots)
+    assert call1["cache_mode"] == "Norm"
+    slots_obj1 = call1["slot_mapping"]
+
+    # Second layer (new K/V tensors, same step metadata) reuses the cached
+    # slot view object instead of re-slicing / rebuilding it.
+    key2 = key + 50
+    value2 = value + 50
+    impl._reshape_and_cache_pcp(q, key2, value2, kv_cache, meta, out)
+    assert len(scatter_calls) == 2 and len(notify_calls) == 2
+    call2 = scatter_calls[1]
+    assert call2["slot_mapping"] is slots_obj1
+    assert torch.equal(call2["key"], torch.cat((key2, key2 + 10), dim=0))
+    assert meta.slot_mapping is slots and meta.num_actual_tokens == 7
+
+    # Changed slot mapping invalidates the cached view.
+    meta.slot_mapping = slots + 1
+    impl._reshape_and_cache_pcp(q, key, value, kv_cache, meta, out)
+    assert len(scatter_calls) == 3
+    assert scatter_calls[2]["slot_mapping"] is not slots_obj1
+    assert torch.equal(scatter_calls[2]["slot_mapping"], slots + 1)
+
+    # Mixed batch / unsupported layout is rejected before any collective.
+    meta.slot_mapping = slots
+    meta.num_decode_tokens = 1
+    assert impl._reshape_and_cache_pcp_fast(q, key, value, kv_cache, meta, out) is None
+    assert len(scatter_calls) == 3
 
 
 def test_mixed_fused_default_off_bit_equivalent_and_on_branch(monkeypatch):

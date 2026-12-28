@@ -30,6 +30,8 @@ import torch
 import torch_npu
 
 from vllm_ascend import envs
+from vllm.v1.attention.backend import AttentionType
+
 from vllm_ascend.attention.attention_v1 import AscendMetadata
 from vllm_ascend.attention.context_parallel.attention_cp import (
     AscendAttentionDCPImpl,
@@ -41,6 +43,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
     use_history_current_split_decode,
 )
+from vllm_ascend.attention.utils import notify_kv_cache_written
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
 from vllm_ascend.device.device_config import is_950
@@ -372,6 +375,92 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
     # ------------------------------------------------------------------
     # Standalone-DCP topology checks
     # ------------------------------------------------------------------
+    def _reshape_and_cache_pcp_fast(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendMetadata,
+        output: torch.Tensor,
+    ):
+        """Pure-prefill fast path: cache step slot view + direct scatter.
+
+        Env VLLM_ASCEND_DCP_PREFILL_CACHE_FAST only. Returns None before any
+        collective when the batch/layout is outside this c1 prefill-only case
+        (caller falls back to the existing path). Default env=0 keeps the
+        original base path untouched.
+        """
+        if len(kv_cache) <= 1:
+            return None
+        if int(getattr(attn_metadata, "num_decode_tokens", 0)) != 0:
+            return None
+        if getattr(self, "attn_type", None) == getattr(AttentionType, "ENCODER_DECODER", object()):
+            return None
+        if getattr(self, "kv_sharing_target_layer_name", None) is not None:
+            return None
+        if bool(getattr(self, "use_bnsd_kv_cache", False)):
+            return None
+        pcp_group = getattr(self, "pcp_group", None)
+        if pcp_group is None or int(getattr(pcp_group, "world_size", 1)) <= 1:
+            return None
+        expanded_slot_mapping = getattr(attn_metadata, "slot_mapping", None)
+        local_tokens = getattr(attn_metadata, "pcp_local_num_input_tokens", None)
+        if not isinstance(expanded_slot_mapping, torch.Tensor) or local_tokens is None:
+            return None
+        local_tokens = int(local_tokens)
+        pcp_size = int(pcp_group.world_size)
+        total = pcp_size * local_tokens
+        if local_tokens < 0 or expanded_slot_mapping.shape[0] < total:
+            return None
+        if key.shape[0] < local_tokens or value.shape[0] < local_tokens:
+            return None
+        sig = (
+            expanded_slot_mapping.data_ptr(),
+            tuple(expanded_slot_mapping.shape),
+            tuple(expanded_slot_mapping.stride()),
+            expanded_slot_mapping.dtype,
+            str(expanded_slot_mapping.device),
+            pcp_size,
+            local_tokens,
+            int(getattr(expanded_slot_mapping, "_version", 0)),
+        )
+        cached = getattr(attn_metadata, "_dcp_prefill_cache_step", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == sig:
+            cache_slot_mapping = cached[1]
+        else:
+            cache_slot_mapping = expanded_slot_mapping[:total]
+            if not cache_slot_mapping.is_contiguous():
+                cache_slot_mapping = cache_slot_mapping.contiguous()
+            try:
+                attn_metadata._dcp_prefill_cache_step = (sig, cache_slot_mapping)
+            except Exception:
+                pass
+        key_local = key[:local_tokens]
+        value_local = value[:local_tokens]
+        if not key_local.is_contiguous():
+            key_local = key_local.contiguous()
+        if not value_local.is_contiguous():
+            value_local = value_local.contiguous()
+        cache_key = pcp_group.all_gather(key_local, dim=0)
+        cache_value = pcp_group.all_gather(value_local, dim=0)
+        if not cache_key.is_contiguous():
+            cache_key = cache_key.contiguous()
+        if not cache_value.is_contiguous():
+            cache_value = cache_value.contiguous()
+        if self.key_cache is None or self.value_cache is None:
+            self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+        torch_npu.npu_scatter_pa_kv_cache(
+            key=cache_key,
+            value=cache_value,
+            key_cache=self.key_cache,
+            value_cache=self.value_cache,
+            slot_mapping=cache_slot_mapping,
+            cache_mode="Norm",
+        )
+        notify_kv_cache_written()
+        return query, cache_key, cache_value, output
+
     def _reshape_and_cache_pcp(
         self,
         query: torch.Tensor,
@@ -389,6 +478,10 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         collective, then sliced back into contiguous tensors; decode prefix
         and slot-mapping handling mirror vllm's _gather_prefill_cache_inputs.
         """
+        if bool(envs.VLLM_ASCEND_DCP_PREFILL_CACHE_FAST):
+            fast = self._reshape_and_cache_pcp_fast(query, key, value, kv_cache, attn_metadata, output)
+            if fast is not None:
+                return fast
         if not bool(envs.VLLM_ASCEND_DCP_COMBINED_KV_GATHER):
             return super()._reshape_and_cache_pcp(query, key, value, kv_cache, attn_metadata, output)
         if len(kv_cache) <= 1:
@@ -1154,13 +1247,48 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
                 pass
         return gather
 
+    @staticmethod
+    def _prefill_kv_slice_bounds(indices, key_rows: int | None = None):
+        """Return (start, end) when indices is a contiguous ascending range."""
+        if not isinstance(indices, torch.Tensor) or indices.ndim != 1 or indices.numel() <= 0:
+            return None
+        if indices.dtype not in (torch.int32, torch.int64):
+            return None
+        try:
+            vals = indices.detach().to("cpu", copy=True).tolist()
+        except Exception:
+            return None
+        start = int(vals[0])
+        end = start + len(vals)
+        if start < 0 or (key_rows is not None and end > int(key_rows)):
+            return None
+        if any(int(v) != start + i for i, v in enumerate(vals)):
+            return None
+        return (start, end)
+
     def _gather_prefill_kv(
         self,
         key: torch.Tensor,
         value: torch.Tensor,
         indices: torch.Tensor,
         use_fast: bool | None = None,
+        slice_bounds: tuple[int, int] | None = None,
     ):
+        if bool(envs.VLLM_ASCEND_DCP_PREFILL_KV_SLICE):
+            rows = int(key.shape[0]) if isinstance(key, torch.Tensor) and key.ndim > 0 else None
+            if slice_bounds is None:
+                slice_bounds = self._prefill_kv_slice_bounds(indices, rows)
+            if isinstance(slice_bounds, tuple) and len(slice_bounds) == 2:
+                start, end = int(slice_bounds[0]), int(slice_bounds[1])
+                if (
+                    0 <= start <= end
+                    and rows is not None
+                    and end <= rows
+                    and isinstance(value, torch.Tensor)
+                    and value.ndim > 0
+                    and value.shape[0] >= end
+                ):
+                    return key[start:end], value[start:end]
         if use_fast is None:
             use_fast = self._fast_merge_enabled() and self._prefill_kv_gather_allowed()
         if use_fast:
@@ -1557,6 +1685,14 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
         use_fast_gather = False
         if getattr(self, "pcp_enabled", False) and indices is not None:
             use_fast_gather = self._prefill_kv_gather_eligible(key, value, indices)
+        kv_slice_bounds = None
+        if (
+            bool(envs.VLLM_ASCEND_DCP_PREFILL_KV_SLICE)
+            and getattr(self, "pcp_enabled", False)
+            and isinstance(indices, torch.Tensor)
+        ):
+            key_rows = int(key.shape[0]) if isinstance(key, torch.Tensor) and key.ndim > 0 else None
+            kv_slice_bounds = self._prefill_kv_slice_bounds(indices, key_rows)
         tokens_exceeded = int(local_query.shape[0]) > _MAX_PREFILL_FIA_OUT_TOKENS
         static_out_ok = False if tokens_exceeded else self._prefill_fia_out_static_ok(local_query)
         fia_v2_kwargs = None
@@ -1576,6 +1712,7 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             "workspace_key": workspace_key,
             "expected_key_shape": expected_key_shape,
             "use_fast_gather": use_fast_gather,
+            "kv_slice_bounds": kv_slice_bounds,
             "static_out_ok": static_out_ok,
             "tokens_exceeded": tokens_exceeded,
             "window": window,
@@ -1825,7 +1962,13 @@ class IQuestQ1AscendAttentionDCPImpl(AscendAttentionDCPImpl, IQuestQ1AscendAtten
             )
             entry = state.entry
             if self.pcp_enabled:
-                key, value = self._gather_prefill_kv(key, value, indices, entry["use_fast_gather"])
+                key, value = self._gather_prefill_kv(
+                    key,
+                    value,
+                    indices,
+                    entry["use_fast_gather"],
+                    slice_bounds=entry.get("kv_slice_bounds"),
+                )
             else:
                 key = key[attn_metadata.num_decode_tokens : attn_metadata.num_actual_tokens].contiguous()
                 value = value[attn_metadata.num_decode_tokens : attn_metadata.num_actual_tokens].contiguous()

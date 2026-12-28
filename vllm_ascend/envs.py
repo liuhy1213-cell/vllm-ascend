@@ -114,6 +114,16 @@ env_variables: dict[str, Callable[[], Any]] = {
     # 1 selects _forward_mixed_fused (currently a scaffold that defers to the
     # existing path until the fused implementation lands).
     "VLLM_ASCEND_DCP_MIXED_FUSED": lambda: _strict_binary_env("VLLM_ASCEND_DCP_MIXED_FUSED", "0"),
+    # Experimental c1 pure-prefill fast path: reuse the per-step PCP cache
+    # slot view and call npu_scatter_pa_kv_cache directly from
+    # _reshape_and_cache_pcp (skips per-layer wrapper/slicing overhead).
+    # Default: 0 (off; existing path unchanged).
+    "VLLM_ASCEND_DCP_PREFILL_CACHE_FAST": lambda: _strict_binary_env("VLLM_ASCEND_DCP_PREFILL_CACHE_FAST", "0"),
+    # Experimental c1 prefill gather fast path: when pcp_current_kv_indices is
+    # a contiguous ascending range, return key/value row slices instead of two
+    # torch.index_select calls; non-contiguous/out-of-range falls back.
+    # Default: 0 (off; existing path unchanged).
+    "VLLM_ASCEND_DCP_PREFILL_KV_SLICE": lambda: _strict_binary_env("VLLM_ASCEND_DCP_PREFILL_KV_SLICE", "0"),
 }
 
 # end-env-vars-definition
