@@ -693,7 +693,40 @@ def test_c4_hma_shared_budget(monkeypatch, swa_c4, role):
     assert worker._scale_kv_cache_memory_for_multi_group(4 * size) == 4 * size
     if not swa_c4:
         c8_layer.v_cache_scale.fill_(125)
-        assert worker._scale_kv_cache_memory_for_multi_group(4 * size) < 4 * size
+        with pytest.raises(ValueError, match="Refusing per-layer budget scaling"):
+            worker._scale_kv_cache_memory_for_multi_group(4 * size)
+
+    per_layer = [NS(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()]
+    monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: per_layer)
+    with pytest.raises(ValueError, match="89 per-layer groups"):
+        worker._scale_kv_cache_memory_for_multi_group(4 * size)
+
+
+def test_iquest_c4_hma_rejects_planner_fallback():
+    from vllm_ascend.attention.attention_c4_hybrid_mxfp import mxfp4_hybrid_cache_spec
+    from vllm_ascend.patch.platform.patch_kv_cache_utils import _ascend_get_kv_cache_config_from_groups
+
+    cfg, _, _ = fixture()
+    cfg.additional_config.update(enable_c4_hybrid_kv=True, enable_mxfp4_kv=True)
+    params = dict(block_size=512, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    draft = FullAttentionSpec(**params)
+    full = mxfp4_hybrid_cache_spec(draft)
+    swa = mxfp4_hybrid_cache_spec(SlidingWindowSpec(**params, sliding_window=4096))
+    specs = {"draft": draft, "target": full, "swa": swa}
+    groups = group_mixed_attention(cfg, specs)
+    assert groups is not None
+    # A caller with an explicit memory budget can bypass worker profiling.
+    with pytest.raises(ValueError, match="cannot build the shared pool"):
+        _ascend_get_kv_cache_config_from_groups(cfg, groups[1:], 2**30)
+
+    cfg.additional_config["c8_swa_mx_scale_alg"] = 0
+    with pytest.raises(ValueError, match="c8_swa_mx_scale_alg=1"):
+        group_mixed_attention(cfg, specs)
+    cfg.scheduler_config.disable_hybrid_kv_cache_manager = True
+    assert group_mixed_attention(cfg, specs) is None
+    cfg.scheduler_config.disable_hybrid_kv_cache_manager = False
+    cfg.model_config.hf_text_config.model_type = "other"
+    assert group_mixed_attention(cfg, specs) is None
 
 
 def test_c4_hma_distinct_page_tables_share_tail(monkeypatch):
@@ -780,6 +813,7 @@ def test_c4_full_c8_swa_hma_overlay():
 
 def test_c4_full_c8_swa_hma_overlay_bs256():
     import math
+
     from vllm_ascend.attention.attention_c4_hybrid_mxfp import (
         mxfp4_hybrid_cache_spec,
         mxfp4_hybrid_cache_views_for_spec,
@@ -845,8 +879,8 @@ def test_c4_full_c8_swa_hma_overlay_bs256():
 
 def test_c4_full_c8_swa_hma_pd_transfer_bs256():
     from vllm_ascend.attention.attention_c4_hybrid_mxfp import (
-        _DeviceTailSlotAllocator,
         _PINNED_STAMP_SENTINEL,
+        _DeviceTailSlotAllocator,
         mxfp4_hybrid_cache_spec,
         mxfp4_hybrid_cache_views_for_spec,
     )
@@ -952,11 +986,12 @@ def test_c4_full_c8_swa_hma_pd_transfer_bs256():
 
 def test_c4_sliding_tail_config_and_arena():
     import pytest
+
+    from vllm_ascend.ascend_config import AscendConfig
     from vllm_ascend.attention.attention_c4_hybrid_mxfp import (
         AscendC4HybridMXFPAttentionBackendImpl,
         _C4HybridSharedSideArena,
     )
-    from vllm_ascend.ascend_config import AscendConfig
 
     # Validation helper checks (32..512, multiple of 32)
     impl = AscendC4HybridMXFPAttentionBackendImpl.__new__(AscendC4HybridMXFPAttentionBackendImpl)

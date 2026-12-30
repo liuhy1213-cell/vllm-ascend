@@ -84,46 +84,60 @@ def _can_share_c4_attention(
     )
 
 
+def requires_iquest_c4_hma(cfg: "VllmConfig") -> bool:
+    """Keep iQuest C4 on the shared pool whenever HMA is enabled."""
+    model = getattr(cfg, "model_config", None)
+    text = getattr(model, "hf_text_config", None)
+    return (
+        getattr(text, "model_type", None) == "iquest_q1"
+        and bool((getattr(cfg, "additional_config", None) or {}).get("enable_c4_hybrid_kv"))
+        and not cfg.scheduler_config.disable_hybrid_kv_cache_manager
+    )
+
+
 def can_share_mixed_attention(cfg: "VllmConfig", specs: Sequence[KVCacheSpec]) -> bool:
     """Check physical compatibility independently of layer multiplicity.
 
     The budget probe can supply one representative per sliding group. Layer
     counts are needed only when constructing or validating the actual groups.
     """
+    return _mixed_attention_rejection(cfg, specs) is None
+
+
+def _mixed_attention_rejection(cfg: "VllmConfig", specs: Sequence[KVCacheSpec]) -> str | None:
     cache = getattr(cfg, "cache_config", None)
     if getattr(cache, "cache_dtype", None) != "mxfp8":
-        return False
+        return "requires cache_dtype=mxfp8"
     if not specs or any(type(s) not in (FullAttentionSpec, SlidingWindowSpec) for s in specs):
-        return False
+        return "expected only Full and SWA attention specs"
     full = {s for s in specs if type(s) is FullAttentionSpec and s.dtype == torch.float8_e4m3fn}
     swa = {s for s in specs if type(s) is SlidingWindowSpec}
     dense = {s for s in specs if type(s) is FullAttentionSpec and s.dtype == torch.bfloat16}
     if len(full) != 1 or len(swa) != 1 or len(dense) != 1 or set(specs) != full | swa | dense:
-        return False
+        return "expected one spec each for quantized Full, SWA and BF16 draft layers"
     mx, window, bf = next(iter(full)), next(iter(swa)), next(iter(dense))
     if window.dtype != mx.dtype or (window.sliding_window or 0) <= 0:
-        return False
+        return "expected a positive sliding window and matching Full/SWA storage dtypes"
     extra = getattr(cfg, "additional_config", None) or {}
     # C8 pages require neutral scales. C4 writes dynamic scale bytes with each group.
     if extra.get("c8_full_mx_scale_alg") != 1 or extra.get("c8_swa_mx_scale_alg") != 1:
-        return False
+        return "requires c8_full_mx_scale_alg=1 and c8_swa_mx_scale_alg=1"
     # V2 routes indexer caches and KV layer sharding to separate allocators.
     model = getattr(cfg, "model_config", None)
     if extra.get("enable_kvpp") or enable_sfa(cfg) or model_uses_kpool_indexer(model):
-        return False
+        return "incompatible KV sharding or indexer configuration"
     if any(hasattr(getattr(model, field, None), "compress_ratios") for field in ("hf_config", "hf_text_config")):
-        return False
+        return "compressed caches cannot use this shared layout"
     pc = cfg.parallel_config
-    if (
-        cfg.scheduler_config.disable_hybrid_kv_cache_manager
-        or not cfg.use_v2_model_runner
-        or pc.pipeline_parallel_size != 1
-        or pc.decode_context_parallel_size != 1
-        or pc.prefill_context_parallel_size != 1
-        or cache.get_resolved_kv_cache_layout().name != "LBNHC"
-        or not supports_mixed_attention_transfer(cfg)
-    ):
-        return False
+    if cfg.scheduler_config.disable_hybrid_kv_cache_manager or not cfg.use_v2_model_runner:
+        return "requires HMA and V2 model runner"
+    if pc.pipeline_parallel_size != 1 or pc.decode_context_parallel_size != 1 or pc.prefill_context_parallel_size != 1:
+        return "requires PP, DCP and PCP sizes of 1"
+    layout = cache.get_resolved_kv_cache_layout().name
+    if layout != "LBNHC":
+        return f"requires LBNHC layout, got {layout}"
+    if not supports_mixed_attention_transfer(cfg):
+        return "KV transfer connector configuration does not support shared HMA"
     if any(
         s.num_kv_heads != mx.num_kv_heads
         or s.head_size != mx.head_size
@@ -132,17 +146,23 @@ def can_share_mixed_attention(cfg: "VllmConfig", specs: Sequence[KVCacheSpec]) -
         or s.num_head_slots is not None
         for s in (mx, window, bf)
     ):
-        return False
+        return "incompatible KV heads, head dimensions or state layout"
     if mx.block_size <= 0 or mx.head_size <= 0:
-        return False
+        return "invalid block size or head size"
 
     if extra.get("enable_c4_hybrid_kv"):
-        return _can_share_c4_attention(cfg, mx, window, bf)
+        if not _can_share_c4_attention(cfg, mx, window, bf):
+            return (
+                "incompatible C4 Full / SWA pages "
+                f"(Full={mx.block_size} tokens/{mx.page_size_bytes} B, "
+                f"SWA={window.block_size} tokens/{window.page_size_bytes} B, draft={bf.block_size} tokens)"
+            )
+        return None
 
     if any(s.block_size != mx.block_size or s.page_size_padded is not None for s in (mx, window, bf)):
-        return False
+        return "MXFP8 pages must have equal block sizes and no padding"
     if bf.state_content_bytes is not None:
-        return False
+        return "unexpected BF16 state size"
 
     # Lazy import: the MXFP backend loads torch_npu and attention plugins.
     from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_spec
@@ -150,13 +170,18 @@ def can_share_mixed_attention(cfg: "VllmConfig", specs: Sequence[KVCacheSpec]) -
     try:
         expected = mxfp_cache_spec(bf)
     except ValueError:
-        return False
-    return mx.page_size_bytes == window.page_size_bytes == expected.page_size_bytes
+        return "invalid MXFP8 packet layout"
+    if mx.page_size_bytes != window.page_size_bytes or mx.page_size_bytes != expected.page_size_bytes:
+        return "incompatible MXFP8 pages"
+    return None
 
 
 def group_mixed_attention(cfg: "VllmConfig", specs: Mapping[str, KVCacheSpec]) -> list[KVCacheGroupSpec] | None:
     """Share full block IDs across formats and balance SWA over the MX/C4 slots."""
-    if not can_share_mixed_attention(cfg, list(specs.values())):
+    rejection = _mixed_attention_rejection(cfg, list(specs.values()))
+    if rejection is not None:
+        if requires_iquest_c4_hma(cfg):
+            raise ValueError(f"iQuest C4 HMA cannot group KV layers: {rejection}. Refusing per-layer fallback.")
         return None
     extra = getattr(cfg, "additional_config", None) or {}
     full = {n: s for n, s in specs.items() if type(s) is FullAttentionSpec and s.dtype == torch.float8_e4m3fn}
@@ -179,6 +204,8 @@ def group_mixed_attention(cfg: "VllmConfig", specs: Mapping[str, KVCacheSpec]) -
     full.update(dense)
     mixed = UniformTypeKVCacheSpecs.from_specs(full)
     if mixed is None:
+        if requires_iquest_c4_hma(cfg):
+            raise ValueError("iQuest C4 HMA cannot combine Full and BF16 draft specs. Refusing per-layer fallback.")
         return None
     count = cdiv(len(swa), slots)
     return [KVCacheGroupSpec(list(full), mixed)] + [

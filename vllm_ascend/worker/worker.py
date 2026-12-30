@@ -76,6 +76,7 @@ from vllm_ascend.core.kv_cache_placement import (
     create_kvpp_cache_allocation_plan,
     register_kvpp_draft_layers,
 )
+from vllm_ascend.core.mixed_kv_cache import has_mixed_attention_pool, requires_iquest_c4_hma
 from vllm_ascend.core.profiling_chunk_predictor import (
     _attach_profiling_chunk_execution_time,
 )
@@ -683,6 +684,10 @@ class NPUWorker(WorkerBase):
         kv_cache_groups = get_kv_cache_groups(self.vllm_config, kv_cache_spec)
         if not kv_cache_groups:
             return available_memory
+        strict_c4 = requires_iquest_c4_hma(self.vllm_config)
+        if strict_c4 and len(kv_cache_groups) > 1 and all(len(g.layer_names) == 1 for g in kv_cache_groups):
+            raise ValueError(f"iQuest C4 HMA refuses {len(kv_cache_groups)} per-layer groups. Check shared KV planning.")
+
         # vLLM #51718 removed the DSV4-specific packed planner. Ascend restores
         # that shared-tuple layout in patch_kv_cache_utils, so DSV4 already fits
         # all groups in one physical budget and must not take the generic
@@ -732,6 +737,12 @@ class NPUWorker(WorkerBase):
             and not getattr(model_runner, "use_compress", False)
         ):
             return available_memory
+
+        if strict_c4:
+            raise ValueError(
+                f"iQuest C4 HMA cannot share the KV pool across {len(kv_cache_groups)} groups. "
+                "Refusing per-layer budget scaling. Check V2 shared backing and neutral C8 SWA V scales (127)."
+            )
 
         bytes_per_block = 0
         sum_pages = 0
@@ -1186,9 +1197,10 @@ class NPUWorker(WorkerBase):
         """Allocate NPU KV cache with the specified kv_cache_config."""
         # EngineCore resolves the layout after get_kv_cache_spec. Check the
         # actual plan before registering or allocating any shared storage.
-        from vllm_ascend.core.mixed_kv_cache import has_mixed_attention_pool
-
-        if has_mixed_attention_pool(kv_cache_config):
+        shared_pool = has_mixed_attention_pool(kv_cache_config)
+        if not shared_pool and requires_iquest_c4_hma(self.vllm_config):
+            raise ValueError("iQuest C4 HMA requires a shared KV pool. Refusing per-layer allocation.")
+        if shared_pool:
             from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache
 
             specs = list(self.get_kv_cache_spec().values())
