@@ -302,6 +302,8 @@ def main():
         k_cat = torch.cat(k_m, 0)
         v_cat = torch.cat(v_m, 0)
         mm = _make_meta(cu_q, kv_lens, bts, max(q_lens), slots_m, device)
+        mm.actual_seq_lengths_q = cu_q[1:]
+        mm.seq_lens_list = kv_lens
         om = torch.empty((cu_q[-1], 6, 128), dtype=torch.bfloat16, device=device)
         impl.forward(layer, q_cat, k_cat, v_cat, kv, mm, output=om)
         ref_m = _cpu_ref(q_cat, kh, vh, q_lens, impl.scale, swa, layer._c8_centered_sink_key)

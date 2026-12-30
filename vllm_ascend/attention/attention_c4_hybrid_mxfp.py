@@ -1906,6 +1906,67 @@ def _c4_fp4_only_epilogue_kernel(
     )
 
 
+@triton.jit
+def _c4_pack_prefill_tail_kernel(
+    q, k, v, cu_q, slots, q_pack, k_pack, v_pack,
+    q_stride, slot_stride, tok_stride,
+    ROWS: tl.constexpr, T: tl.constexpr, H: tl.constexpr, D: tl.constexpr, TILE: tl.constexpr,
+):
+    """Pack the last min(query length, ROWS) queries and each request's BF16 ring."""
+    r = tl.program_id(1)
+    tile = tl.program_id(0)
+    d = tl.arange(0, D)
+    if tile < T // TILE:
+        t = tile * TILE + tl.arange(0, TILE)
+        slot = tl.maximum(tl.load(slots + r), 0).to(tl.int64)
+        src = slot * slot_stride + t[:, None] * tok_stride + d[None, :]
+        dst = (r * T + t[:, None]) * D + d[None, :]
+        tl.store(k_pack + dst, tl.load(k + src))
+        tl.store(v_pack + dst, tl.load(v + src))
+    else:
+        row = (tile - T // TILE) * TILE + tl.arange(0, TILE)
+        end = tl.load(cu_q + r + 1)
+        start = tl.maximum(tl.load(cu_q + r), end - ROWS)
+        pos = start + row // H
+        src_q = pos[:, None].to(tl.int64) * q_stride + (row % H)[:, None] * D + d[None, :]
+        dst_q = (r * ROWS * H + row[:, None]) * D + d[None, :]
+        q_val = tl.load(q + src_q, mask=(pos < end)[:, None], other=0.0)
+        tl.store(q_pack + dst_q, q_val, mask=(row < ROWS * H)[:, None])
+
+
+@triton.jit
+def _c4_batch_prefill_softmax_kernel(
+    slots, scores, qfa_lse, prob, alpha, lse, cu_q, seq, win, lse_stride, scale,
+    ROWS: tl.constexpr, T: tl.constexpr, H: tl.constexpr, BLOCK_H: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    r = tl.program_id(1)
+    end = tl.load(cu_q + r + 1)
+    start = tl.maximum(tl.load(cu_q + r), end - ROWS)
+    count = end - start
+    length = tl.load(seq + r)
+    offset = r * ROWS * H
+    _c4_prefill_range_softmax_lse_kernel(
+        slots + r, scores + offset * T, qfa_lse, prob + offset * T, alpha + offset, lse + offset,
+        count, start, length - count, length, tl.maximum(0, length - T), win, lse_stride, T, T, scale,
+        H, T, BLOCK_H, BLOCK_K, T, 64,
+    )
+
+
+@triton.jit
+def _c4_batch_prefill_merge_kernel(
+    fp4, tail, alpha, lse, q, sk, out, cu_q, fp4_stride, q_stride, out_stride, scale,
+    ROWS: tl.constexpr, H: tl.constexpr, D: tl.constexpr, HAS_SINK: tl.constexpr, BLOCK_H: tl.constexpr,
+):
+    r = tl.program_id(1)
+    end = tl.load(cu_q + r + 1)
+    start = tl.maximum(tl.load(cu_q + r), end - ROWS)
+    offset = r * ROWS * H
+    _c4_prefill_merge_update_kernel(
+        fp4, tail + offset * D, alpha + offset, lse + offset, q, sk, out,
+        end - start, start, fp4_stride, q_stride, out_stride, scale, H, D, HAS_SINK, BLOCK_H, 64, False,
+    )
+
+
 def _alloc_aligned_bf16_buffer(
     n_bytes: int,
     device: torch.device,
@@ -2591,6 +2652,63 @@ class AscendC4HybridMXFPAttentionBackendImpl(AscendC8MXFPAttentionBackendImpl):
             IS_CONTIG=is_contig,
             num_warps=4,
         )
+    def _forward_batched_prefill_tail(
+        self,
+        q_act: torch.Tensor,
+        qfa_out_t: torch.Tensor,
+        qfa_lse_t: torch.Tensor,
+        out_act: torch.Tensor,
+        cu_q: torch.Tensor,
+        seq_i32: torch.Tensor,
+        cur_tslots: torch.Tensor,
+        tail_buf: _DeviceTailKVBuffer,
+        sk_in: torch.Tensor,
+        has_sink: bool,
+        valid_reqs: int,
+        num_tokens: int,
+        max_q: int,
+        win_val: int,
+        T: int,
+    ) -> None:
+        """Batch the two matrix multiplies across requests with different query lengths."""
+        heads, dim = self.num_heads, self.head_size
+        rows = min(T, triton.next_power_of_2(max_q))
+        block_h = max(8, triton.next_power_of_2(heads))
+        q_pack = q_act.new_empty((valid_reqs, rows * heads, dim))
+        k_pack = q_act.new_empty((valid_reqs, T, dim))
+        v_pack = torch.empty_like(k_pack)
+        tile = 16
+        _c4_pack_prefill_tail_kernel[(T // tile + cdiv(rows * heads, tile), valid_reqs)](
+            q_act, tail_buf.tail_k, tail_buf.tail_v, cu_q, cur_tslots, q_pack, k_pack, v_pack,
+            q_act.stride(0), tail_buf.tail_k.stride(0), tail_buf.tail_k.stride(1),
+            ROWS=rows, T=T, H=heads, D=dim, TILE=tile, num_warps=4,
+        )
+        scores = torch.bmm(q_pack, k_pack.transpose(1, 2))
+        prob = torch.empty_like(scores)
+        alpha = torch.empty((valid_reqs, rows * heads), device=q_act.device, dtype=torch.float32)
+        lse = torch.empty_like(alpha)
+        grid = (cdiv(rows * heads, 64), valid_reqs)
+        _c4_batch_prefill_softmax_kernel[grid](
+            cur_tslots, scores, qfa_lse_t, prob, alpha, lse, cu_q, seq_i32, win_val, qfa_lse_t.stride(0),
+            self.scale, ROWS=rows, T=T, H=heads, BLOCK_H=block_h, BLOCK_K=triton.next_power_of_2(T), num_warps=4,
+        )
+        tail = torch.bmm(prob, v_pack)
+        # Write the FP4 prefix in one launch. The merge below replaces all tail rows.
+        if max_q > T:
+            if has_sink:
+                _c4_fp4_only_epilogue_kernel[(num_tokens,)](
+                    qfa_out_t, qfa_lse_t, q_act, sk_in, out_act, num_tokens, 0,
+                    qfa_out_t.stride(0), qfa_lse_t.stride(0), q_act.stride(0), out_act.stride(0), self.scale,
+                    H_Q=heads, D=dim, HAS_SINK=True, BLOCK_H=block_h, num_warps=4,
+                )
+            else:
+                out_act.copy_(qfa_out_t)
+        _c4_batch_prefill_merge_kernel[grid](
+            qfa_out_t, tail, alpha, lse, q_act, sk_in, out_act, cu_q,
+            qfa_out_t.stride(0), q_act.stride(0), out_act.stride(0), self.scale,
+            ROWS=rows, H=heads, D=dim, HAS_SINK=has_sink, BLOCK_H=block_h, num_warps=4,
+        )
+
     def _forward_prefill_tail_cube(
         self,
         q_act: torch.Tensor,
@@ -3231,6 +3349,21 @@ class AscendC4HybridMXFPAttentionBackendImpl(AscendC8MXFPAttentionBackendImpl):
             and len(actual_seq_lengths_q) >= valid_reqs
             and len(seq_lens_list) >= valid_reqs
         )
+        if (
+            is_prefill_cube
+            and valid_reqs > 1
+            and actual_seq_lengths_q[valid_reqs - 1] == num_tokens
+            and q_act.data_ptr() != out_act.data_ptr()
+            # Bound padded score/probability workspaces for larger configured rings.
+            and T <= 128
+            and all(length > 0 for length in seq_lens_list[:valid_reqs])
+        ):
+            self._forward_batched_prefill_tail(
+                q_act, qfa_out_t, qfa_lse_t, out_act, cu_q, seq_i32, cur_tslots, tail_buf, sk_in,
+                has_sink, valid_reqs, num_tokens, max_seqlen_q, win_val, T,
+            )
+            return output
+
         if is_prefill_cube:
             self._forward_prefill_tail_cube(
                 q_act=q_act,
