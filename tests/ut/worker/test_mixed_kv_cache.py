@@ -1006,7 +1006,6 @@ def test_c4_sliding_tail_config_and_arena():
     # Defaults must agree with the native backend and PD transport.
     import inspect
     src = inspect.getsource(AscendConfig)
-    assert "c4_hybrid_sink_tokens: int = 0" in src
     assert "c4_hybrid_tail_tokens: int = 128" in src
     assert "c4_hybrid_tail_tokens % 32 == 0" in src
 

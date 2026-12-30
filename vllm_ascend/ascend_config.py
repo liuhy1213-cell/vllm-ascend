@@ -604,7 +604,6 @@ class AscendConfig:
     enable_mxfp4_kv: bool = False
     # PA_NZ MXFP4 (dynamic 32-token V) with a sliding BF16 tail.
     enable_c4_hybrid_kv: bool = False
-    c4_hybrid_sink_tokens: int = 0  # Reject stale configs that still request a BF16 prefix.
     c4_hybrid_tail_tokens: int = 128
     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
     enable_dsa_cp: bool = False
@@ -757,8 +756,6 @@ class AscendConfig:
 
             if vc.cache_config.cache_dtype != "mxfp8" or vc.model_config.dtype != torch.bfloat16:
                 raise ValueError("enable_c4_hybrid_kv requires cache_dtype='mxfp8' and model dtype=bfloat16.")
-            if self.c4_hybrid_sink_tokens != 0:
-                raise ValueError("Tail-only C4 requires c4_hybrid_sink_tokens=0. Remove the legacy BF16 prefix setting.")
             if not (32 <= self.c4_hybrid_tail_tokens <= 512 and self.c4_hybrid_tail_tokens % 32 == 0):
                 raise ValueError(
                     f"c4_hybrid_tail_tokens must be a multiple of 32 in [32, 512], got {self.c4_hybrid_tail_tokens}."
