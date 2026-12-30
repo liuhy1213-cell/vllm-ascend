@@ -638,7 +638,6 @@ def test_mixed_handoff_validation():
             scheduler.get_num_new_matched_tokens(request, 512)
 
 
-
 def test_c4_full_c8_swa_hma_overlay():
     from vllm_ascend.attention.attention_c4_hybrid_mxfp import (
         mxfp4_hybrid_cache_spec,
@@ -653,11 +652,10 @@ def test_c4_full_c8_swa_hma_overlay():
         "c8_swa_mx_scale_alg": 1,
         "enable_mxfp4_kv": True,
         "enable_c4_hybrid_kv": True,
-        "c4_hybrid_sink_tokens": 64,
     }
     p = dict(block_size=512, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
     draft = FullAttentionSpec(**p)
-    c4_512 = mxfp4_hybrid_cache_spec(draft, sink_tokens=64)
+    c4_512 = mxfp4_hybrid_cache_spec(draft)
     c8_swa_512 = mxfp_cache_spec(SlidingWindowSpec(**p, sliding_window=4096), force_mxfp8=True)
     assert c4_512.page_size_bytes == 69632
     assert c8_swa_512.page_size_bytes == 135168
@@ -684,12 +682,12 @@ def test_c4_full_c8_swa_hma_overlay():
     assert views["draft"].numel() == 4 * 524288
     assert views["draft"].data_ptr() == views["0"].data_ptr() + 25 * 4 * 139264
     c4_views = mxfp4_hybrid_cache_views_for_spec(
-        views["0"], g0_spec.kv_cache_specs["0"], kernel_block_size=512, sink_tokens=64
+        views["0"], g0_spec.kv_cache_specs["0"], kernel_block_size=512
     )
     assert len(c4_views) == 4
     assert c4_views[0].shape == (8, 1, 2, 512, 32)
     assert c4_views[0].stride(0) == 69632
-    assert mxfp4_hybrid_packet_size_bytes(1, 512, 128, 128, sink_tokens=64) == 69632
+    assert mxfp4_hybrid_packet_size_bytes(1, 512, 128, 128) == 69632
     sc = generate_scheduler_kv_cache_config([cache])
     assert sc.kv_cache_groups[0].kv_cache_spec.block_size == 1024
     assert sc.kv_cache_groups[1].kv_cache_spec.block_size == 512
@@ -710,11 +708,10 @@ def test_c4_full_c8_swa_hma_overlay_bs256():
         "c8_swa_mx_scale_alg": 1,
         "enable_mxfp4_kv": True,
         "enable_c4_hybrid_kv": True,
-        "c4_hybrid_sink_tokens": 64,
     }
     p = dict(block_size=256, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
     draft = FullAttentionSpec(**p)
-    c4_256 = mxfp4_hybrid_cache_spec(draft, sink_tokens=64)
+    c4_256 = mxfp4_hybrid_cache_spec(draft)
     c8_swa_256 = mxfp_cache_spec(SlidingWindowSpec(**p, sliding_window=4096), force_mxfp8=True)
     assert c4_256.page_size_bytes == 34816
     assert c8_swa_256.page_size_bytes == 67584
@@ -750,12 +747,12 @@ def test_c4_full_c8_swa_hma_overlay_bs256():
     assert views["draft"].numel() == 4 * 262144
     assert views["draft"].data_ptr() == views["0"].data_ptr() + 25 * 4 * 69632
     c4_views = mxfp4_hybrid_cache_views_for_spec(
-        views["0"], g0_spec.kv_cache_specs["0"], kernel_block_size=512, sink_tokens=64
+        views["0"], g0_spec.kv_cache_specs["0"], kernel_block_size=512
     )
     assert len(c4_views) == 4
     assert c4_views[0].shape == (4, 1, 2, 512, 32)
     assert c4_views[0].stride(0) == 69632
-    assert mxfp4_hybrid_packet_size_bytes(1, 512, 128, 128, sink_tokens=64) == 69632
+    assert mxfp4_hybrid_packet_size_bytes(1, 512, 128, 128) == 69632
     sc = generate_scheduler_kv_cache_config([cache])
     assert sc.kv_cache_groups[0].kv_cache_spec.block_size == 512
     assert sc.kv_cache_groups[1].kv_cache_spec.block_size == 256
@@ -779,7 +776,6 @@ def test_c4_full_c8_swa_hma_pd_transfer_bs256():
         "c8_swa_mx_scale_alg": 1,
         "enable_mxfp4_kv": True,
         "enable_c4_hybrid_kv": True,
-        "c4_hybrid_sink_tokens": 64,
     }
     cfg.kv_transfer_config = NS(
         kv_connector_module_path=None,
@@ -788,7 +784,7 @@ def test_c4_full_c8_swa_hma_pd_transfer_bs256():
     )
     p = dict(block_size=256, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
     draft = FullAttentionSpec(**p)
-    c4_256 = mxfp4_hybrid_cache_spec(draft, sink_tokens=64)
+    c4_256 = mxfp4_hybrid_cache_spec(draft)
     c8_swa_256 = mxfp_cache_spec(SlidingWindowSpec(**p, sliding_window=4096), force_mxfp8=True)
     specs = {"model.mtp.0.attn": draft, **{f"model.layers.{i}.attn": c4_256 if i < 25 else c8_swa_256 for i in range(88)}}
 
@@ -819,7 +815,7 @@ def test_c4_full_c8_swa_hma_pd_transfer_bs256():
                 views[n] = raw[n].view(8, 2, -1).unbind(1)
             elif int(n.split(".")[2]) < 25:
                 views[n] = mxfp4_hybrid_cache_views_for_spec(
-                    raw[n], g.kv_cache_spec.kv_cache_specs[n], kernel_block_size=512, sink_tokens=64
+                    raw[n], g.kv_cache_spec.kv_cache_specs[n], kernel_block_size=512
                 )
             else:
                 v = mxfp_cache_views_for_spec(raw[n], g.kv_cache_spec, kernel_block_size=256, force_mxfp8=True)
@@ -848,23 +844,20 @@ def test_c4_full_c8_swa_hma_pd_transfer_bs256():
 
     # Allocator pin/unpin refcounting and eviction protection
     alloc = _DeviceTailSlotAllocator(
-        num_blocks=16, tail_cap=4, sink_cap=4, block_size=512,
+        num_blocks=16, tail_cap=4, block_size=512,
         device=torch.device("cpu"), first_layer_id=0, first_cache_ptr=0,
     )
-    ss1, ts1 = alloc.alloc_and_pin_for_recv(1, 2, need_tail=True)
-    assert ss1 == 1 and ts1 == 1
-    assert int(alloc.sink_slot_stamp[ss1].item()) == _PINNED_STAMP_SENTINEL
+    assert alloc.query_and_pin_for_send(2) == -1
+    ts1, ts2 = alloc.alloc_and_pin_for_recv_batch([2, 4])
+    assert ts1 > 0 and ts2 > 0 and ts1 != ts2
     assert int(alloc.slot_stamp[ts1].item()) == _PINNED_STAMP_SENTINEL
-    ss_q, ts_q = alloc.query_and_pin_for_send(1, 2)
-    assert (ss_q, ts_q) == (ss1, ts1)
-    alloc.unpin_after_send(ss_q, ts_q)
-    # Still pinned by recv!
-    assert int(alloc.sink_slot_stamp[ss1].item()) == _PINNED_STAMP_SENTINEL
-    ss2, ts2 = alloc.alloc_and_pin_for_recv(3, 4, need_tail=True)
-    assert ss2 != ss1 and ts2 != ts1
-    alloc.unpin_after_recv(ss1, ts1)
-    assert int(alloc.sink_slot_stamp[ss1].item()) < _PINNED_STAMP_SENTINEL
-    alloc.unpin_after_recv(ss2, ts2)
+    assert alloc.query_and_pin_for_send(2) == ts1
+    alloc.unpin_after_send(ts1)
+    # The receive pin still protects the slot.
+    assert int(alloc.slot_stamp[ts1].item()) == _PINNED_STAMP_SENTINEL
+    alloc.unpin_after_recv(ts1)
+    assert int(alloc.slot_stamp[ts1].item()) < _PINNED_STAMP_SENTINEL
+    alloc.unpin_after_recv(ts2)
 
 
 def test_c4_sliding_tail_config_and_arena():
@@ -885,24 +878,10 @@ def test_c4_sliding_tail_config_and_arena():
         with pytest.raises(ValueError):
             impl._tail_tokens(512)
 
-    # AscendConfig.__post_init__ validation
-    cfg_ok = NS(
-        cache_config=NS(cache_dtype="mxfp8"),
-        model_config=NS(dtype=torch.bfloat16),
-        engram_config=None,
-    )
-    for ok_t in (32, 64, 96, 128, 256, 512):
-        ac = AscendConfig.__new__(AscendConfig)
-        ac.enable_kv_center = False
-        ac.enable_kv_center_swa = False
-        ac.enable_c4_hybrid_kv = True
-        ac.c4_hybrid_sink_tokens = 64
-        ac.c4_hybrid_tail_tokens = ok_t
-        # Validate directly on the field constraints via minimal check
-        assert 32 <= ac.c4_hybrid_tail_tokens <= 512 and ac.c4_hybrid_tail_tokens % 32 == 0
-    # Reject invalid values via _validate / __post_init__ snippet check
+    # Defaults must agree with the native backend and PD transport.
     import inspect
     src = inspect.getsource(AscendConfig)
+    assert "c4_hybrid_sink_tokens: int = 0" in src
     assert "c4_hybrid_tail_tokens: int = 128" in src
     assert "c4_hybrid_tail_tokens % 32 == 0" in src
 
@@ -910,8 +889,6 @@ def test_c4_sliding_tail_config_and_arena():
     layers = [f"model.layers.{i}.attn" for i in range(25)]
     arena = _C4HybridSharedSideArena(
         layer_order=layers,
-        sink_cap=4,
-        sink_tokens=64,
         tail_cap=4,
         block_size=512,
         num_kv_heads=1,
@@ -922,11 +899,37 @@ def test_c4_sliding_tail_config_and_arena():
     assert arena.tail_tokens == 128
     assert arena.tail_req_slot_bytes == 25 * 2 * 128 * 1 * 128 * 2 == 1_638_400
     assert tuple(arena.tail_arena.shape) == (4, 25, 2, 128, 1, 128)
-    assert arena.sink_base_ptr % (2 * 1024 * 1024) == 0
+    assert not hasattr(arena, "sink_base_ptr")
     assert arena.tail_base_ptr % (2 * 1024 * 1024) == 0
 
-    # Mooncake PD need_tail logic must be True at exact page boundary prompt_len == 512
-    c4_sink = arena.sink_tokens
-    c4_tail = arena.tail_tokens
-    assert (c4_tail > 0) and (512 > c4_sink)
-    assert not ((c4_tail > 0) and (64 > c4_sink))
+
+
+def test_c4_tail_blocks():
+    import pytest
+
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import _c4_tail_blocks
+
+    for length in (1, 12, 16, 31, 32, 128, 511, 512):
+        assert _c4_tail_blocks(length, 512, [4, 7], [8, 3]) == (4, 8)
+    for length in (513, 601, 1024):
+        assert _c4_tail_blocks(length, 512, [4, 7], [8, 3]) == (7, 3)
+    with pytest.raises(ValueError):
+        _c4_tail_blocks(513, 512, [4, 7], [8])
+
+
+def test_c4_tail_rdma_addresses():
+    import pytest
+
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import _c4_tail_read
+
+    arena = NS(tail_base_ptr=10000, tail_req_slot_bytes=128, tail_cap=4)
+    assert _c4_tail_read(arena, 2, 3, (20000, 128)) == (10256, 20384, 128)
+    for local, remote, meta in [
+        (0, 1, (1, 128)),
+        (4, 1, (1, 128)),
+        (1, -1, (1, 128)),
+        (1, 1, (1, 64)),
+        (1, 1, (0, 128)),
+    ]:
+        with pytest.raises(RuntimeError):
+            _c4_tail_read(arena, local, remote, meta)

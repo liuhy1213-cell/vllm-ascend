@@ -90,7 +90,7 @@ if TYPE_CHECKING:
 
 GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
-C4_QUERY_SLOTS_MSG = b"c4_query_slots"
+C4_QUERY_TAIL_SLOT_MSG = b"c4_query_tail_slot"
 
 
 # A busy peer can otherwise keep a global executor worker forever when the
@@ -98,6 +98,25 @@ C4_QUERY_SLOTS_MSG = b"c4_query_slots"
 # other peers already waiting in the global executor queue can make progress.
 MAX_REQUESTS_PER_PEER_HANDLER = 5
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
+
+
+def _c4_tail_blocks(prompt_len: int, block_size: int, local: list[int], remote: list[int]) -> tuple[int, int]:
+    """Use the last prompt block even when the prompt fits in one V group or ends on a page boundary."""
+    last = (prompt_len - 1) // block_size
+    if not 0 <= last < min(len(local), len(remote)):
+        raise ValueError("C4 tail requires the final prompt block on both peers")
+    local_last, remote_last = int(local[last]), int(remote[last])
+    if local_last < 0 or remote_last < 0:
+        raise ValueError("Invalid C4 tail block")
+    return local_last, remote_last
+
+
+def _c4_tail_read(arena: Any, local_slot: int, remote_slot: int, remote: tuple[int, int]) -> tuple[int, int, int]:
+    """Return the local destination, remote source and size for one cross-layer tail."""
+    base, size = remote
+    if not 0 < local_slot < arena.tail_cap or remote_slot <= 0 or size != arena.tail_req_slot_bytes or base <= 0:
+        raise RuntimeError("Missing or incompatible C4 tail slot")
+    return arena.tail_base_ptr + local_slot * size, base + remote_slot * size, size
 
 
 class RemotePortInfo(TypedDict):
@@ -117,8 +136,7 @@ class MooncakeAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
     block_strides: list[list[int]]
     local_ip: str = ""
     handshake_port: int = 0
-    c4_sink_base_addr: int = 0
-    c4_sink_slot_bytes: int = 0
+    c4_tail_only: bool = False
     c4_tail_base_addr: int = 0
     c4_tail_slot_bytes: int = 0
 
@@ -289,7 +307,7 @@ class KVCacheSendingThread(threading.Thread):
         self.kv_caches = kv_caches
         self.pcp_rank = pcp_rank
         self.c4_alloc = c4_alloc
-        self._c4_pinned_by_req: dict[str, tuple[int, int]] = {}
+        self._c4_pinned_by_req: dict[str, int] = {}
         self.port_send_num: dict[str, int] = {}
 
         self.task_tracker = KVCacheTaskTracker()
@@ -399,7 +417,7 @@ class KVCacheSendingThread(threading.Thread):
                     if self.c4_alloc is not None:
                         pinned = self._c4_pinned_by_req.pop(request_id, None)
                         if pinned is not None:
-                            self.c4_alloc.unpin_after_send(*pinned)
+                            self.c4_alloc.unpin_after_send(pinned)
                     # Acknowledge the request completion.
                     while True:
                         try:
@@ -410,18 +428,18 @@ class KVCacheSendingThread(threading.Thread):
                             # If the socket is not ready, retry sending.
                             logger.debug("Socket not ready, retrying to send ACK for request %s", msg[1])
                             time.sleep(0.01)
-                elif msg[0] == C4_QUERY_SLOTS_MSG:
-                    req_id_q, pblk0_q, pblk_last_q = msg[1], int(msg[2]), int(msg[3])
+                elif msg[0] == C4_QUERY_TAIL_SLOT_MSG:
+                    req_id_q, pblk_last_q = msg[1], int(msg[2])
                     if self.c4_alloc is not None:
                         prev_pinned = self._c4_pinned_by_req.pop(req_id_q, None)
                         if prev_pinned is not None:
-                            self.c4_alloc.unpin_after_send(*prev_pinned)
-                        ss_q, ts_q = self.c4_alloc.query_and_pin_for_send(pblk0_q, pblk_last_q)
-                        if ss_q > 0 or ts_q > 0:
-                            self._c4_pinned_by_req[req_id_q] = (ss_q, ts_q)
+                            self.c4_alloc.unpin_after_send(prev_pinned)
+                        ts_q = self.c4_alloc.query_and_pin_for_send(pblk_last_q)
+                        if ts_q > 0:
+                            self._c4_pinned_by_req[req_id_q] = ts_q
                     else:
-                        ss_q, ts_q = -1, -1
-                    reply_bytes = encoder.encode((ss_q, ts_q))
+                        ts_q = -1
+                    reply_bytes = encoder.encode(ts_q)
                     while True:
                         try:
                             sock.send_multipart((identity, b"", reply_bytes), flags=zmq.NOBLOCK)  # type: ignore
@@ -476,7 +494,7 @@ class KVCacheRecvingThread(threading.Thread):
         super().__init__(daemon=True, name="KVCacheRecvingThread")
         self._mixed_attention_pool = mixed_attention_pool
         self.c4_side_arena = c4_side_arena
-        self.remote_c4_side_meta: dict[str, dict[int, tuple[int, int, int, int]]] = SizedDict()
+        self.remote_c4_side_meta: dict[str, dict[int, tuple[int, int]]] = SizedDict()
         self.tp_rank = tp_rank
         self.tp_size = tp_size
         self._prefill_pp_size = _prefill_pp_size
@@ -620,7 +638,7 @@ class KVCacheRecvingThread(threading.Thread):
         shard_idx: int = 0,
         local_block_ids_replicate_k: BlockIds | None = None,
         remote_block_ids_replicate_k: BlockIds | None = None,
-        c4_side_transfer: tuple[int, int, int, int] | None = None,
+        c4_side_transfer: tuple[int, int] | None = None,
     ):
         """Add a new request to the queue for processing."""
         if remote_port_send_num is None:
@@ -1102,38 +1120,23 @@ class KVCacheRecvingThread(threading.Thread):
                 src_list.extend((sb + lb_off[None, :]).ravel().tolist())
                 dst_list.extend((db + rb_off[None, :]).ravel().tolist())
                 length_list.extend(np.broadcast_to(seg_lens[None, :], (sb.shape[0], seg_lens.size)).ravel().tolist())
-        if c4_side_transfer is not None and getattr(self, "c4_side_arena", None) is not None:
+        if c4_side_transfer is not None:
+            if self.c4_side_arena is None:
+                raise RuntimeError("C4 tail destination arena is missing")
             with self.remote_metadata_lock:
                 r_c4 = self.remote_c4_side_meta.get(remote_engine_id, {}).get(remote_handshake_port)
-            if r_c4 is not None and r_c4[0] > 0:
-                r_sink_base, r_sink_bytes, r_tail_base, r_tail_bytes = r_c4
-                r_pblk0, r_pblk_last, d_ss, d_ts = c4_side_transfer
-                if (d_ss > 0 and r_pblk0 >= 0) or (d_ts > 0 and r_pblk_last >= 0):
-                    s_ss, s_ts = self._query_remote_c4_slots(
-                        remote_host, remote_handshake_port, remote_request_id, r_pblk0, r_pblk_last
-                    )
-                    if d_ss > 0 and r_pblk0 >= 0:
-                        if s_ss > 0 and r_sink_bytes == self.c4_side_arena.sink_req_slot_bytes:
-                            # NOTE: batch_transfer_sync_read(session, local_dst_list, remote_src_list, length_list)
-                            # matches lines 1054-1058 where src_list holds local (D) addrs and dst_list holds remote (P) addrs.
-                            src_list.append(self.c4_side_arena.sink_base_ptr + d_ss * self.c4_side_arena.sink_req_slot_bytes)
-                            dst_list.append(r_sink_base + s_ss * r_sink_bytes)
-                            length_list.append(r_sink_bytes)
-                        else:
-                            logger.warning(
-                                "C4 PD sink slot missing for req=%s remote_pblk0=%d src_ss=%d dst_ss=%d r_bytes=%d l_bytes=%d",
-                                remote_request_id, r_pblk0, s_ss, d_ss, r_sink_bytes, self.c4_side_arena.sink_req_slot_bytes,
-                            )
-                    if d_ts > 0 and r_pblk_last >= 0:
-                        if s_ts > 0 and r_tail_bytes == self.c4_side_arena.tail_req_slot_bytes:
-                            src_list.append(self.c4_side_arena.tail_base_ptr + d_ts * self.c4_side_arena.tail_req_slot_bytes)
-                            dst_list.append(r_tail_base + s_ts * r_tail_bytes)
-                            length_list.append(r_tail_bytes)
-                        else:
-                            logger.warning(
-                                "C4 PD tail slot missing for req=%s remote_pblk_last=%d src_ts=%d dst_ts=%d r_bytes=%d l_bytes=%d",
-                                remote_request_id, r_pblk_last, s_ts, d_ts, r_tail_bytes, self.c4_side_arena.tail_req_slot_bytes,
-                            )
+            if not r_c4 or r_c4[0] <= 0 or r_c4[1] != self.c4_side_arena.tail_req_slot_bytes:
+                raise RuntimeError("Missing or incompatible C4 tail registration")
+            remote_block, local_slot = c4_side_transfer
+            remote_slot = self._query_remote_c4_slot(
+                remote_host, remote_handshake_port, remote_request_id, remote_block
+            )
+            local_addr, remote_addr, size = _c4_tail_read(
+                self.c4_side_arena, local_slot, remote_slot, r_c4
+            )
+            src_list.append(local_addr)
+            dst_list.append(remote_addr)
+            length_list.append(size)
         if not src_list:
             return
 
@@ -1597,6 +1600,8 @@ class KVCacheRecvingThread(threading.Thread):
             ensure_zmq_send(sock, self.encoder.encode((GET_META_MSG, "")), f"{remote_host}:{remote_handshake_port}")
             metadata_bytes = ensure_zmq_recv(sock, f"{remote_host}:{remote_handshake_port}")
             agent_meta = self.decoder.decode(metadata_bytes)
+            if bool(getattr(self, "c4_side_arena", None)) != getattr(agent_meta, "c4_tail_only", False):
+                raise RuntimeError("C4 tail-only PD requires matching prefill and decode layouts")
             engine_id = agent_meta.engine_id
             assert engine_id != self.local_engine_id, (
                 f"Conflict engine id {engine_id} with local engine id {self.local_engine_id}."
@@ -1616,8 +1621,6 @@ class KVCacheRecvingThread(threading.Thread):
                 self.remote_block_size_scale[engine_id][remote_handshake_port] = agent_meta.block_size_scale
                 self.remote_block_stride_per_addr[engine_id][remote_handshake_port] = agent_meta.block_strides
                 self.remote_c4_side_meta.setdefault(engine_id, {})[remote_handshake_port] = (
-                    agent_meta.c4_sink_base_addr,
-                    agent_meta.c4_sink_slot_bytes,
                     agent_meta.c4_tail_base_addr,
                     agent_meta.c4_tail_slot_bytes,
                 )
@@ -1631,22 +1634,20 @@ class KVCacheRecvingThread(threading.Thread):
                 self._return_remote_socket(sock, remote_host, remote_handshake_port)
                 logger.debug("Returned socket to pool for %s:%d", remote_host, remote_handshake_port)
 
-    def _query_remote_c4_slots(
+    def _query_remote_c4_slot(
         self,
         remote_host: str,
         remote_handshake_port: int,
         remote_request_id: str,
-        pblk0: int,
         pblk_last: int,
-    ) -> tuple[int, int]:
+    ) -> int:
         sock: zmq.Socket | None = None  # type: ignore
         try:
             sock = self._get_remote_socket(remote_host, remote_handshake_port)
-            payload = self.encoder.encode((C4_QUERY_SLOTS_MSG, remote_request_id, int(pblk0), int(pblk_last)))
+            payload = self.encoder.encode((C4_QUERY_TAIL_SLOT_MSG, remote_request_id, int(pblk_last)))
             ensure_zmq_send(sock, payload, f"{remote_host}:{remote_handshake_port}")
             resp = ensure_zmq_recv(sock, f"{remote_host}:{remote_handshake_port}")
-            ss, ts = msgspec.msgpack.decode(resp)
-            return int(ss), int(ts)
+            return int(msgspec.msgpack.decode(resp))
         except Exception:
             if isinstance(sock, zmq.Socket):  # type: ignore
                 sock.close()
@@ -2416,7 +2417,7 @@ class MooncakeConnectorWorker:
         self.kv_recv_thread: KVCacheRecvingThread | None = None
         self._c4_alloc: Any = None
         self._c4_side_arena: Any = None
-        self._c4_recv_pinned: dict[str, tuple[int, int]] = {}
+        self._c4_recv_pinned: dict[str, int] = {}
 
         # Handshake metadata of this worker
         self.xfer_handshake_metadata: MooncakeAgentMetadata | None = None
@@ -2906,8 +2907,6 @@ class MooncakeConnectorWorker:
 
         from vllm_ascend.utils import is_c4_hybrid_kv_quant
 
-        c4_sink_base_addr = 0
-        c4_sink_slot_bytes = 0
         c4_tail_base_addr = 0
         c4_tail_slot_bytes = 0
         self._c4_alloc = None
@@ -2918,23 +2917,17 @@ class MooncakeConnectorWorker:
             side_state = ensure_c4_hybrid_side_state(self.vllm_config, kv_caches)
             if side_state is not None:
                 self._c4_alloc, self._c4_side_arena = side_state
-                c4_sink_base_addr = self._c4_side_arena.sink_base_ptr
-                c4_sink_slot_bytes = self._c4_side_arena.sink_req_slot_bytes
                 c4_tail_base_addr = self._c4_side_arena.tail_base_ptr
                 c4_tail_slot_bytes = self._c4_side_arena.tail_req_slot_bytes
                 register_regions = RegisterRegions(
-                    ptrs=[*register_regions.ptrs, c4_sink_base_addr, c4_tail_base_addr],
+                    ptrs=[*register_regions.ptrs, c4_tail_base_addr],
                     lengths=[
                         *register_regions.lengths,
-                        self._c4_side_arena.sink_reg_bytes,
                         self._c4_side_arena.tail_reg_bytes,
                     ],
                 )
                 logger.info(
-                    "Registered C4 hybrid BF16 side arenas: sink=(0x%x, %d B, slot=%d B) tail=(0x%x, %d B, slot=%d B)",
-                    c4_sink_base_addr,
-                    self._c4_side_arena.sink_reg_bytes,
-                    c4_sink_slot_bytes,
+                "C4 BF16 tail registration: base=0x%x, size=%d B, slot=%d B",
                     c4_tail_base_addr,
                     self._c4_side_arena.tail_reg_bytes,
                     c4_tail_slot_bytes,
@@ -2969,8 +2962,7 @@ class MooncakeConnectorWorker:
             block_strides=self.block_stride_per_addr,
             local_ip=get_ip(),
             handshake_port=self.handshake_port,
-            c4_sink_base_addr=c4_sink_base_addr,
-            c4_sink_slot_bytes=c4_sink_slot_bytes,
+            c4_tail_only=self._c4_side_arena is not None,
             c4_tail_base_addr=c4_tail_base_addr,
             c4_tail_slot_bytes=c4_tail_slot_bytes,
         )
@@ -3044,7 +3036,7 @@ class MooncakeConnectorWorker:
             for req_id in done_recving:
                 pinned = c4_recv_pinned.pop(req_id, None)
                 if pinned is not None:
-                    c4_alloc.unpin_after_recv(*pinned)
+                    c4_alloc.unpin_after_recv(pinned)
         if self.tp_rank == 0:
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
@@ -4147,14 +4139,11 @@ class MooncakeConnectorWorker:
                 self.kv_recv_thread.task_tracker.add_req_to_process(req_id)
 
         c4_alloc_batch = getattr(self, "_c4_alloc", None)
-        c4_side_transfer_by_req: dict[str, tuple[int, int, int, int]] = {}
+        c4_side_transfer_by_req: dict[str, tuple[int, int]] = {}
         if c4_alloc_batch is not None and metadata.requests:
             full_bs_c4 = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
-            c4_arena_c4 = getattr(self, "_c4_side_arena", None)
-            c4_sink_c4 = int(getattr(c4_arena_c4, "sink_tokens", 16))
-            c4_tail_c4 = int(getattr(c4_arena_c4, "tail_tokens", 128))
-            c4_req_keys: list[tuple[str, int, int]] = []
-            c4_batch_items: list[tuple[int, int, bool]] = []
+            c4_req_keys: list[tuple[str, int]] = []
+            c4_batch_items: list[int] = []
             for req_id, meta in metadata.requests.items():
                 if meta.do_virtual:
                     continue
@@ -4165,33 +4154,21 @@ class MooncakeConnectorWorker:
                     and len(meta.remote_block_ids[0]) > 0
                 ):
                     prompt_len = meta.num_computed_tokens + meta.num_external_tokens
-                    need_tail = (c4_tail_c4 > 0) and (prompt_len > c4_sink_c4)
-                    num_full_prompt_blks = math.ceil(prompt_len / full_bs_c4) if prompt_len > 0 else 0
-                    local_full_g0 = meta.local_full_block_ids[0]
-                    remote_g0 = meta.remote_block_ids[0]
-                    local_pblk0 = int(local_full_g0[0])
-                    remote_pblk0 = int(remote_g0[0])
-                    if (
-                        need_tail
-                        and 0 < num_full_prompt_blks <= len(local_full_g0)
-                        and num_full_prompt_blks <= len(remote_g0)
-                    ):
-                        local_pblk_last = int(local_full_g0[num_full_prompt_blks - 1])
-                        remote_pblk_last = int(remote_g0[num_full_prompt_blks - 1])
-                    else:
-                        local_pblk_last = -1
-                        remote_pblk_last = -1
-                    c4_req_keys.append((req_id, remote_pblk0, remote_pblk_last))
-                    c4_batch_items.append((local_pblk0, local_pblk_last, need_tail))
+                    local_last, remote_last = _c4_tail_blocks(
+                        prompt_len, full_bs_c4, meta.local_full_block_ids[0], meta.remote_block_ids[0]
+                    )
+                    c4_req_keys.append((req_id, remote_last))
+                    c4_batch_items.append(local_last)
             if c4_batch_items:
                 c4_slots = c4_alloc_batch.alloc_and_pin_for_recv_batch(c4_batch_items)
-                for (req_id, remote_pblk0, remote_pblk_last), (dst_ss, dst_ts) in zip(c4_req_keys, c4_slots):
-                    if dst_ss > 0 or dst_ts > 0:
-                        prev = self._c4_recv_pinned.pop(req_id, None)
-                        if prev is not None:
-                            c4_alloc_batch.unpin_after_recv(*prev)
-                        self._c4_recv_pinned[req_id] = (dst_ss, dst_ts)
-                        c4_side_transfer_by_req[req_id] = (remote_pblk0, remote_pblk_last, dst_ss, dst_ts)
+                for (req_id, remote_last), dst_ts in zip(c4_req_keys, c4_slots, strict=True):
+                    if dst_ts <= 0:
+                        raise RuntimeError("Failed to reserve C4 tail slot")
+                    prev = self._c4_recv_pinned.pop(req_id, None)
+                    if prev is not None:
+                        c4_alloc_batch.unpin_after_recv(prev)
+                    self._c4_recv_pinned[req_id] = dst_ts
+                    c4_side_transfer_by_req[req_id] = (remote_last, dst_ts)
 
         for req_id, meta in metadata.requests.items():
             if meta.do_virtual:
@@ -4234,7 +4211,7 @@ class MooncakeConnectorWorker:
                 meta.remote_dcp_size,
             )
 
-            c4_side_transfer_primary: tuple[int, int, int, int] | None = c4_side_transfer_by_req.get(req_id)
+            c4_side_transfer_primary: tuple[int, int] | None = c4_side_transfer_by_req.get(req_id)
 
             for shard_idx, remote_ports in enumerate(remote_handshake_port_list):
                 for remote_tp_offset, remote_handshake_port in enumerate(remote_ports):

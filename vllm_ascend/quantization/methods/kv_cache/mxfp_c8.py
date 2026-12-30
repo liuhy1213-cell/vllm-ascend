@@ -136,7 +136,6 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
                 layer.attn_backend = AscendC4HybridMXFPAttentionBackend
                 layer.impl.__class__ = AscendC4HybridMXFPAttentionBackendImpl
                 layer.impl.is_c4_hybrid_kv = True
-                layer.impl.c4_hybrid_sink_tokens = int(getattr(config, "c4_hybrid_sink_tokens", 16))
                 layer.impl.c4_hybrid_tail_tokens = int(getattr(config, "c4_hybrid_tail_tokens", 128))
             else:
                 layer.attn_backend = AscendC8MXFPAttentionBackend

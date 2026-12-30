@@ -1,12 +1,12 @@
 """Single-card end-to-end integration test for native MXFP4 Hybrid BF16 + PA_NZ MXFP4 backend.
 
 Covers:
-  1. Short prefill (L=150 < 512) -> 100% BF16 tail
+  1. Short prefill (L=128 = T) -> 100% BF16 tail
   2. Full prefill (L=512, 1300) Full & SWA-4K with k_center + sink_key
   3. Multi-step Chunked Prefill (0 -> 300 -> 700 -> 1300 -> 2048 -> 2100) Full & SWA-4K
   4. Decode & MTP-6 across 512-token boundary with NPUGraph capture & replay
   5. Mixed Batch (short + decode + chunked prefill + MTP-6) Full & SWA-4K
-  6. Prefix Caching (reusing blocks 0..1 including BF16 sink16)
+  6. Prefix Caching (reusing blocks 0..1)
 """
 
 from __future__ import annotations
@@ -73,7 +73,6 @@ def _make_impl_and_layer(
     use_k_center: bool = True,
     use_sink_key: bool = True,
     tail_cap: int = 32,
-    sink_tokens: int = 16,
     tail_tokens: int = 128,
     device: torch.device,
 ):
@@ -83,7 +82,6 @@ def _make_impl_and_layer(
         compilation_config=SimpleNamespace(static_forward_context={}),
         additional_config={
             "enable_c4_hybrid_kv": True,
-            "c4_hybrid_sink_tokens": sink_tokens,
             "c4_hybrid_tail_tokens": tail_tokens,
         },
     )
@@ -98,7 +96,6 @@ def _make_impl_and_layer(
     impl.kv_sharing_target_layer_name = None
     impl.enable_kv_center = use_k_center
     impl.enable_mxfp4_kv = True
-    impl.c4_hybrid_sink_tokens = sink_tokens
     impl.c4_hybrid_tail_tokens = tail_tokens
     impl.c8_qk_rotation = "hadamard"
     impl._override_tail_cap = tail_cap
@@ -127,10 +124,10 @@ def _make_impl_and_layer(
 
 
 def _alloc_cache(num_blocks: int, block_size: int, hkv: int, d: int, device: torch.device):
-    pitch = mxfp4_hybrid_packet_size_bytes(hkv, block_size, d, d, sink_tokens=16)
+    pitch = mxfp4_hybrid_packet_size_bytes(hkv, block_size, d, d)
     assert pitch == 69632 if (hkv == 1 and block_size == 512 and d == 128) else True
     raw = torch.zeros((num_blocks * pitch,), dtype=torch.int8, device=device)
-    views = mxfp4_hybrid_paged_cache_views(raw, num_blocks, hkv, d, d, block_size, page_stride_bytes=pitch, sink_tokens=16)
+    views = mxfp4_hybrid_paged_cache_views(raw, num_blocks, hkv, d, d, block_size, page_stride_bytes=pitch)
     assert len(views) == 4
     return views
 
@@ -179,16 +176,16 @@ def main():
     device = torch.device("npu")
     bs = 512
 
-    # 1. Short prefill (L=150 < 512 -> 100% BF16 tail)
+    # 1. Short prefill (L=128 = T -> 100% BF16 tail)
     impl, layer, _ = _make_impl_and_layer(sliding_window=None, device=device)
     kv = _alloc_cache(8, bs, 1, 128, device)
-    q, k, v = _gen_qkv(1, 150, 6, 1, 128, layer._c8_k_center, device)
-    meta = _make_meta([0, 150], [150], [[0]], 150, list(range(150)), device)
-    out = torch.empty((150, 6, 128), dtype=torch.bfloat16, device=device)
+    q, k, v = _gen_qkv(1, 128, 6, 1, 128, layer._c8_k_center, device)
+    meta = _make_meta([0, 128], [128], [[0]], 128, list(range(128)), device)
+    out = torch.empty((128, 6, 128), dtype=torch.bfloat16, device=device)
     impl.forward(layer, q, k, v, kv, meta, output=out)
     kc = [k - layer._c8_k_center]
-    ref = _cpu_ref(q, kc, [v], [150], impl.scale, None, layer._c8_centered_sink_key)
-    _check("1_short_prefill_L150_bf16_tail", out, ref, 0.9999)
+    ref = _cpu_ref(q, kc, [v], [128], impl.scale, None, layer._c8_centered_sink_key)
+    _check("1_short_prefill_L128_bf16_tail", out, ref, 0.9999)
 
     # 2. Full prefill (L=1300) Full & SWA-4K
     for swa in (None, 4096):
@@ -310,7 +307,7 @@ def main():
         ref_m = _cpu_ref(q_cat, kh, vh, q_lens, impl.scale, swa, layer._c8_centered_sink_key)
         _check(f"5_mixed_batch_{tag}", om, ref_m, 0.994)
 
-    # 6. Prefix caching: Request 2 reuses blocks 0..1 (1024 tokens, including BF16 sink16) from Request 1!
+    # 6. Prefix caching: Request 2 reuses blocks 0..1 (1024 tokens) from Request 1!
     impl, layer, _ = _make_impl_and_layer(sliding_window=None, device=device)
     kv = _alloc_cache(16, bs, 1, 128, device)
     q1, k1, v1 = _gen_qkv(61, 1100, 6, 1, 128, layer._c8_k_center, device)
@@ -348,15 +345,17 @@ def main():
         ref_d = _cpu_ref(q_t[700:701], [k_t[:701] - layer._c8_k_center], [v_t[:701]], [1], impl.scale, None, layer._c8_centered_sink_key)
         _check(f"7_tail{t_tok}_decode_L701", od, ref_d, 0.995)
 
-    # 8. Overlap & boundary cases: L=12 (< S=16), L=160 (S=64, T=128, F_raw=32 < S), L=512, L=601 (F=473)
+    # 8. V group, BF16 tail and page boundaries, with a nonzero physical page.
     boundary_cases = [
-        ("8_short_L12_lt_S16", 12, 16, 128, 0.9999),
-        ("8_overlap_L160_S64_T128", 160, 64, 128, 0.9999),
-        ("8_exact_page_L512_T128", 512, 16, 128, 0.996),
-        ("8_unaligned_F473_L601_T128", 601, 16, 128, 0.996),
+        ("8_short_L12", 12, 0.9999),
+        ("8_first_group_L32", 32, 0.9999),
+        ("8_exact_tail_L128", 128, 0.9999),
+        ("8_first_fp4_L129", 129, 0.996),
+        ("8_exact_page_L512_T128", 512, 0.996),
+        ("8_unaligned_F473_L601_T128", 601, 0.996),
     ]
-    for name, L, S_c, T_c, mcos in boundary_cases:
-        impl, layer, _ = _make_impl_and_layer(sliding_window=None, sink_tokens=S_c, tail_tokens=T_c, device=device)
+    for name, L, mcos in boundary_cases:
+        impl, layer, _ = _make_impl_and_layer(sliding_window=None, tail_tokens=128, device=device)
         kv = _alloc_cache(8, bs, 1, 128, device)
         qb, kb, vb = _gen_qkv(80 + L, L, 6, 1, 128, layer._c8_k_center, device)
         n_b = (L + bs - 1) // bs
@@ -365,8 +364,30 @@ def main():
         mb = _make_meta([0, L], [L], [bt_b], L, slots_b, device)
         ob = torch.empty((L, 6, 128), dtype=torch.bfloat16, device=device)
         impl.forward(layer, qb, kb, vb, kv, mb, output=ob)
+        if L >= 32:
+            # Even while the BF16 ring covers them, the first 16 V rows must be reusable in FP4.
+            first_v = kv[1][bt_b[0], :, :, :16, :].cpu()
+            assert first_v.ne(0).any(dim=(0, 1, 3)).all(), name
         ref_b = _cpu_ref(qb, [kb - layer._c8_k_center], [vb], [L], impl.scale, None, layer._c8_centered_sink_key)
         _check(name, ob, ref_b, mcos)
+
+    # The last decode token must finalize exactly the same V bytes and scales as one-shot prefill.
+    for length in (32, 512):
+        impl, layer, _ = _make_impl_and_layer(sliding_window=None, tail_tokens=128, device=device)
+        q, k, v = _gen_qkv(901 + length, length, 6, 1, 128, layer._c8_k_center, device)
+        one_shot = _alloc_cache(4, bs, 1, 128, device)
+        split = _alloc_cache(4, bs, 1, 128, device)
+        slots = list(range(bs, bs + length))
+        for cache, start, end in ((one_shot, 0, length), (split, 0, length - 1), (split, length - 1, length)):
+            count = end - start
+            meta = _make_meta([0, count], [end], [[1]], count, slots[start:end], device)
+            meta.actual_seq_lengths_q = [count]
+            meta.seq_lens_list = [end]
+            impl.forward(
+                layer, q[start:end], k[start:end], v[start:end], cache, meta, output=torch.empty_like(q[start:end])
+            )
+        for idx, label in ((1, "V4"), (3, "V scale")):
+            assert torch.equal(one_shot[idx][1].cpu(), split[idx][1].cpu()), f"{label} mismatch at {length}"
 
     # 9. Decode + MTP-6 crossing both 32-token V-group and 512-token page boundaries (510 -> 516 -> ... -> 650) with NPUGraph
     impl, layer, _ = _make_impl_and_layer(sliding_window=None, tail_tokens=128, device=device)

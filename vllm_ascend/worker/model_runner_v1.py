@@ -5524,7 +5524,6 @@ class NPUModelRunner(GPUModelRunner):
                             raw,
                             current_kv_cache_spec,
                             kernel_block_size,
-                            sink_tokens=get_ascend_config().c4_hybrid_sink_tokens,
                         )
                     else:
                         import os as _os
@@ -6393,9 +6392,7 @@ class NPUModelRunner(GPUModelRunner):
                         if _use_c4_hybrid:
                             from vllm_ascend.attention.attention_c4_hybrid_mxfp import mxfp4_hybrid_cache_spec
 
-                            spec = mxfp4_hybrid_cache_spec(
-                                spec, sink_tokens=get_ascend_config().c4_hybrid_sink_tokens
-                            )
+                            spec = mxfp4_hybrid_cache_spec(spec)
                         else:
                             spec = mxfp_cache_spec(spec, force_mxfp8=_has_c4_mxfp8_override)
                     kv_cache_spec[layer_name] = spec

@@ -34,7 +34,6 @@ def _is_c4_full_c8_swa(
     extra = getattr(cfg, "additional_config", None) or {}
     if not extra.get("enable_c4_hybrid_kv"):
         return False
-    sink_tokens = int(extra.get("c4_hybrid_sink_tokens", 16))
     if window.block_size <= 0 or mx.block_size not in (window.block_size, window.block_size * 2):
         return False
     if bf.block_size != mx.block_size or bf.state_content_bytes is not None:
@@ -45,10 +44,9 @@ def _is_c4_full_c8_swa(
     from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_spec
 
     try:
-        expected_mx = mxfp4_hybrid_cache_spec(bf, sink_tokens=sink_tokens)
+        expected_mx = mxfp4_hybrid_cache_spec(bf)
         expected_c4_2x = mxfp4_hybrid_cache_spec(
             replace(bf, block_size=window.block_size * 2),
-            sink_tokens=sink_tokens,
         )
         base_swa = SlidingWindowSpec(
             block_size=window.block_size,
