@@ -966,7 +966,13 @@ class KVPoolWorker:
         if isinstance(cache_or_caches, torch.Tensor):
             cache_or_caches = (cache_or_caches,)
         # NoPE MLA exposes an empty RoPE view whose data_ptr() is zero.
-        return tuple(cache for cache in cache_or_caches if cache.numel())
+        # C4/C8 HMA shares one immutable, neutral SWA V scale across layers.
+        # Only the dynamic C4 scales belong in Store and RDMA transfers.
+        return tuple(
+            cache
+            for cache in cache_or_caches
+            if cache.numel() and not getattr(cache, "_is_immutable_constant_scale", False)
+        )
 
     def _get_cache_block_metadata(self, cache: torch.Tensor) -> tuple[int, int, int, int]:
         tensor_num_blocks = cache.shape[0]

@@ -637,6 +637,12 @@ def build_attn_metadata(
                     # Preserve sharing even if a builder replaces one of the
                     # dictionaries while constructing its metadata.
                     common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
+                # The mixed planner puts Full attention in group 0. All C4 layers in
+                # one request share its tail slot, even when SWA executes first.
+                if i == 0 and len(kv_cache_groups) > 1:
+                    shared = getattr(metadata, "qfa_shared_metadata_cache", None)
+                    if shared is not None and getattr(metadata, "block_tables", None) is not None:
+                        shared["c4_full_block_table"] = metadata.block_tables
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
     return attn_metadata
@@ -1013,7 +1019,7 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     c8_packets = getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) == "mxfp8" and (
         additional.get("c8_full_mx_scale_alg") in (0, 1)
     )
-    # C4 Full + C8 SWA HMA is validated by can_share_mixed_attention below.
+    # Validate the C4/C4 and C4/C8 layouts using the actual per-layer specs.
     if not c8_packets and getattr(text_config, "model_type", None) != "gemma4_text":
         return False
     if not c8_packets and vllm_config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
@@ -1049,8 +1055,11 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
             if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl)
         ]
         # Startup only, after checkpoint loading; never queried in a graph.
+        # Only C8 carries static V scales. C4 rewrites scales with the V32 group.
         return bool(mx_layers) and all(
-            torch.all(getattr(layer, "_c8_v_cache_scale", layer.v_cache_scale) == 127).item() for layer in mx_layers
+            (mixed_attention_pool and getattr(layer.impl, "is_c4_hybrid_kv", False))
+            or torch.all(getattr(layer, "_c8_v_cache_scale", layer.v_cache_scale) == 127).item()
+            for layer in mx_layers
         )
     return len({spec.page_size_bytes for spec in specs}) == 1 and all(
         spec.dtype in (torch.float16, torch.bfloat16)

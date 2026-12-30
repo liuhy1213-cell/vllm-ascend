@@ -638,6 +638,91 @@ def test_mixed_handoff_validation():
             scheduler.get_num_new_matched_tokens(request, 512)
 
 
+@pytest.mark.parametrize("swa_c4", [True, False])
+@pytest.mark.parametrize("role", [None, "kv_producer", "kv_consumer"])
+def test_c4_hma_shared_budget(monkeypatch, swa_c4, role):
+    from vllm_ascend.attention.attention_c4_hybrid_mxfp import (
+        AscendC4HybridMXFPAttentionBackendImpl,
+        mxfp4_hybrid_cache_spec,
+    )
+    from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackendImpl
+    from vllm_ascend.core.mixed_kv_cache import has_mixed_attention_pool
+    from vllm_ascend.worker import worker as worker_module
+
+    cfg, _, _ = fixture()
+    cfg.additional_config.update(enable_c4_hybrid_kv=True, enable_mxfp4_kv=True)
+    if role is not None:
+        cfg.kv_transfer_config = multi_transfer(1, role)
+        cfg.parallel_config.data_parallel_size = 1
+        cfg.parallel_config.data_parallel_rank = 0
+        cfg.speculative_config.num_speculative_tokens = 5 if role == "kv_consumer" else 1
+    params = dict(block_size=512, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    draft = FullAttentionSpec(**params)
+    full = mxfp4_hybrid_cache_spec(draft)
+    window = SlidingWindowSpec(**params, sliding_window=4096)
+    swa = mxfp4_hybrid_cache_spec(window) if swa_c4 else mxfp_cache_spec(window, force_mxfp8=True)
+    specs = {"draft": draft, **{str(i): full if i < 25 else swa for i in range(88)}}
+    groups = group_mixed_attention(cfg, specs)
+    assert groups is not None
+    assert [len(g.layer_names) for g in groups] == [26, 21, 21, 21]
+    ratio = 1 if swa_c4 else 2
+    assert groups[0].kv_cache_spec.kv_cache_specs["0"].block_size == 512 * ratio
+    assert groups[1].kv_cache_spec.block_size == 512
+    assert groups[1].kv_cache_spec.page_size_bytes == 69632 * ratio
+    assert groups[1].kv_cache_spec.page_size_padded == (None if swa_c4 else 139264)
+    size = (25 * 69632 + 262144) * ratio
+    assert _pool_bytes_per_block(groups) == size
+    cache = plan_mixed_attention(cfg, groups, 4 * size)
+    assert cache is not None and cache.num_blocks == 4 and has_mixed_attention_pool(cache)
+    views = allocate_shared_attention_kv_cache(cache, lambda n: torch.zeros(n, dtype=torch.int8))
+    assert views["0"].data_ptr() == views["25"].data_ptr()
+    assert views["draft"].data_ptr() - views["0"].data_ptr() == 25 * 4 * 69632 * ratio
+
+    c4 = AscendC4HybridMXFPAttentionBackendImpl.__new__(AscendC4HybridMXFPAttentionBackendImpl)
+    c8 = AscendC8MXFPAttentionBackendImpl.__new__(AscendC8MXFPAttentionBackendImpl)
+    c4_layer = NS(impl=c4, v_cache_scale=torch.tensor([119]))
+    c8_layer = NS(impl=c8, v_cache_scale=torch.tensor([127]))
+    cfg.compilation_config = NS(static_forward_context={"0": c4_layer, "25": c4_layer if swa_c4 else c8_layer})
+    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+    worker.vllm_config = cfg
+    worker.model_config = cfg.model_config
+    worker.use_v2_model_runner = True
+    worker.model_runner = NS(supports_standardized_shared_kv_backing=True, use_sparse=False, use_compress=False)
+    worker.get_kv_cache_spec = lambda: specs
+    monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: groups)
+    assert worker._scale_kv_cache_memory_for_multi_group(4 * size) == 4 * size
+    if not swa_c4:
+        c8_layer.v_cache_scale.fill_(125)
+        assert worker._scale_kv_cache_memory_for_multi_group(4 * size) < 4 * size
+
+
+def test_c4_hma_distinct_page_tables_share_tail(monkeypatch):
+    from vllm_ascend.attention import attention_c4_hybrid_mxfp as m
+
+    impl = m.AscendC4HybridMXFPAttentionBackendImpl.__new__(m.AscendC4HybridMXFPAttentionBackendImpl)
+    full = torch.tensor([[2, 3]], dtype=torch.int32)
+    swa = torch.tensor([[8, 9]], dtype=torch.int32)
+    cu_q = torch.tensor([0, 1], dtype=torch.int32)
+    seq = torch.tensor([513], dtype=torch.int32)
+    shared = {"c4_full_block_table": full, "c4_hybrid_step_lengths": (cu_q, seq)}
+    meta = NS(query_start_loc_gpu=cu_q, seq_lens_gpu=seq, qfa_shared_metadata_cache=shared)
+    alloc = m._DeviceTailSlotAllocator(16, 4, 512, torch.device("cpu"), 0, 0)
+    calls = []
+
+    class CaptureKernel:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: calls.append(args[2])
+
+    monkeypatch.setattr(m, "_update_tail_alloc_kernel", CaptureKernel())
+    monkeypatch.setattr(m, "_is_npu_stream_capturing", lambda: False)
+    for table in (swa, full):
+        meta.block_tables = table
+        cu, lengths, bt, total, valid, _ = impl._get_step_lengths_i32(meta, 1)
+        assert bt is table
+        impl._run_tail_alloc_once(meta, cu, lengths, bt, total, valid, alloc, 512)
+    assert len(calls) == 1 and calls[0] is full
+
+
 def test_c4_full_c8_swa_hma_overlay():
     from vllm_ascend.attention.attention_c4_hybrid_mxfp import (
         mxfp4_hybrid_cache_spec,
@@ -823,6 +908,11 @@ def test_c4_full_c8_swa_hma_pd_transfer_bs256():
     assert len(MooncakeConnectorWorker._as_transfer_kv_cache_tuple(views["model.layers.0.attn"])) == 4
     assert len(MooncakeConnectorWorker._as_transfer_kv_cache_tuple(views["model.layers.25.attn"])) == 3
 
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+
+    assert len(KVPoolWorker._as_cache_tuple(views["model.layers.0.attn"])) == 4
+    assert len(KVPoolWorker._as_cache_tuple(views["model.layers.25.attn"])) == 3
+
     w = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
     w.vllm_config, w.kv_cache_config, w.block_size, w._mixed_attention_pool = cfg, cache_d, 256, True
     w.total_layers, w._layer_specs = 88, specs
@@ -910,11 +1000,16 @@ def test_c4_tail_blocks():
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import _c4_tail_blocks
 
     for length in (1, 12, 16, 31, 32, 128, 511, 512):
-        assert _c4_tail_blocks(length, 512, [4, 7], [8, 3]) == (4, 8)
+        assert _c4_tail_blocks(length, 512, [4, 7], [8, 3], 512) == (4, 8)
     for length in (513, 601, 1024):
-        assert _c4_tail_blocks(length, 512, [4, 7], [8, 3]) == (7, 3)
+        assert _c4_tail_blocks(length, 512, [4, 7], [8, 3], 512) == (7, 3)
+    # A Full page split in two must use the same kernel IDs as the attention allocator.
+    for length, expected in [(1, (8, 16)), (512, (8, 16)), (513, (9, 17)), (1024, (9, 17)), (1025, (14, 6))]:
+        assert _c4_tail_blocks(length, 1024, [4, 7], [8, 3], 512) == expected
     with pytest.raises(ValueError):
-        _c4_tail_blocks(513, 512, [4, 7], [8])
+        _c4_tail_blocks(512, 512, [4], [8], 384)
+    with pytest.raises(ValueError):
+        _c4_tail_blocks(513, 512, [4, 7], [8], 512)
 
 
 def test_c4_tail_rdma_addresses():

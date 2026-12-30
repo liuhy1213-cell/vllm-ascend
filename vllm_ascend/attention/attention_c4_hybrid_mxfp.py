@@ -1510,9 +1510,6 @@ def _online_softmax_update(
         "num_tokens",
         "num_qfa_reqs",
         "valid_reqs",
-        "num_blocks",
-        "bt_stride",
-        "max_bt_cols",
         "win_val",
         "qfa_out_stride",
         "qfa_lse_stride",
@@ -1523,8 +1520,7 @@ def _online_softmax_update(
 def _c4_bf16_tail_merge_kernel(
     cu_q_ptr,
     seq_lens_ptr,
-    bt_ptr,
-    blk_to_slot_ptr,
+    cur_tslots_ptr,
     qfa_out_ptr,
     qfa_lse_ptr,
     q_bf16_ptr,
@@ -1535,9 +1531,6 @@ def _c4_bf16_tail_merge_kernel(
     num_tokens,
     num_qfa_reqs,
     valid_reqs,
-    num_blocks,
-    bt_stride,
-    max_bt_cols,
     win_val,
     qfa_out_stride,
     qfa_lse_stride,
@@ -1549,7 +1542,6 @@ def _c4_bf16_tail_merge_kernel(
     H_Q: tl.constexpr,
     H_KV: tl.constexpr,
     D: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
     TAIL_TOKENS: tl.constexpr,
     HAS_SINK: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -1619,15 +1611,9 @@ def _c4_bf16_tail_merge_kernel(
     need_tail = (L > 0) and (p_t >= F_eff)
 
     GROUP: tl.constexpr = H_Q // H_KV
-    bt_row = bt_ptr + r.to(tl.int64) * bt_stride
 
     if need_tail:
-        last_col = (L - 1) // BLOCK_SIZE
-        if last_col < max_bt_cols:
-            tblk = tl.load(bt_row + last_col).to(tl.int64)
-            tslot = tl.load(blk_to_slot_ptr + tblk).to(tl.int64) if (tblk >= 0 and tblk < num_blocks) else tl.full((), -1, dtype=tl.int64)
-        else:
-            tslot = tl.full((), -1, dtype=tl.int64)
+        tslot = tl.load(cur_tslots_ptr + r).to(tl.int64)
         tail_lo = tl.maximum(win_lo, F_eff)
         tail_hi = p_t + 1
 
@@ -2413,9 +2399,6 @@ class AscendC4HybridMXFPAttentionBackendImpl(AscendC8MXFPAttentionBackendImpl):
         self, attn_metadata: AscendMetadata, num_tokens: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int]:
         step_cache = self._qfa_step_cache(attn_metadata)
-        cached = step_cache.get("c4_hybrid_step_lengths")
-        if cached is not None:
-            return cached
         qsl_gpu = attn_metadata.query_start_loc_gpu
         seq_gpu = attn_metadata.seq_lens_gpu
         bt = attn_metadata.block_tables
@@ -2423,18 +2406,20 @@ class AscendC4HybridMXFPAttentionBackendImpl(AscendC8MXFPAttentionBackendImpl):
             raise RuntimeError(
                 "AscendC4HybridMXFPAttentionBackendImpl requires query_start_loc_gpu, seq_lens_gpu, and block_tables."
             )
-        from vllm_ascend.ops.triton.sink import cummax_clamp_1d_triton
-        cu_q = cummax_clamp_1d_triton(qsl_gpu, num_tokens)
-        if cu_q.dtype != torch.int32:
-            cu_q = cu_q.to(torch.int32)
-        seq_i32 = seq_gpu if seq_gpu.dtype == torch.int32 else seq_gpu.to(torch.int32)
-        bt_i32 = bt if bt.dtype == torch.int32 else bt.to(torch.int32)
+        # Length tensors are shared across HMA groups. Block IDs are not.
+        cached = step_cache.get("c4_hybrid_step_lengths")
+        if cached is None:
+            from vllm_ascend.ops.triton.sink import cummax_clamp_1d_triton
+
+            cu_q = cummax_clamp_1d_triton(qsl_gpu, num_tokens).to(torch.int32)
+            seq_i32 = seq_gpu.to(torch.int32)
+            step_cache["c4_hybrid_step_lengths"] = (cu_q, seq_i32)
+        else:
+            cu_q, seq_i32 = cached
+        bt_i32 = bt.to(torch.int32)
         num_qfa_reqs = cu_q.shape[0] - 1
         valid_reqs = min(num_qfa_reqs, seq_i32.shape[0], bt_i32.shape[0])
-        max_bt_cols = bt_i32.shape[1]
-        cached = (cu_q, seq_i32, bt_i32, num_qfa_reqs, valid_reqs, max_bt_cols)
-        step_cache["c4_hybrid_step_lengths"] = cached
-        return cached
+        return cu_q, seq_i32, bt_i32, num_qfa_reqs, valid_reqs, bt_i32.shape[1]
 
     def _run_tail_alloc_once(
         self,
@@ -2444,7 +2429,6 @@ class AscendC4HybridMXFPAttentionBackendImpl(AscendC8MXFPAttentionBackendImpl):
         bt_i32: torch.Tensor,
         num_qfa_reqs: int,
         valid_reqs: int,
-        max_bt_cols: int,
         alloc: _DeviceTailSlotAllocator,
         block_size: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2460,10 +2444,13 @@ class AscendC4HybridMXFPAttentionBackendImpl(AscendC8MXFPAttentionBackendImpl):
                 if alloc._pin_dirty:
                     torch.npu.current_stream(alloc.device).wait_event(alloc._pin_done_event)
                     alloc._pin_dirty = False
+        # A single Mooncake transfer contains all C4 layers. Index it by
+        # the Full group's last kernel page, independent of SWA page IDs.
+        tail_bt = step_cache.get("c4_full_block_table", bt_i32)
         _update_tail_alloc_kernel[(1,)](
             cu_q,
             seq_i32,
-            bt_i32,
+            tail_bt,
             alloc.blk_to_slot,
             alloc.slot_to_blk,
             alloc.slot_stamp,
@@ -2473,8 +2460,8 @@ class AscendC4HybridMXFPAttentionBackendImpl(AscendC8MXFPAttentionBackendImpl):
             num_qfa_reqs,
             valid_reqs,
             alloc.num_blocks,
-            bt_i32.stride(0),
-            max_bt_cols,
+            tail_bt.stride(0),
+            tail_bt.shape[1],
             BLOCK_SIZE=block_size,
             TAIL_CAP=alloc.tail_cap,
             BLOCK_CAP=alloc.block_cap,
@@ -2854,7 +2841,7 @@ class AscendC4HybridMXFPAttentionBackendImpl(AscendC8MXFPAttentionBackendImpl):
             attn_metadata, num_tokens
         )
         prev_tslots, cur_tslots = self._run_tail_alloc_once(
-            attn_metadata, cu_q, seq_i32, bt_i32, num_qfa_reqs, valid_reqs, max_bt_cols, alloc, block_size
+            attn_metadata, cu_q, seq_i32, bt_i32, num_qfa_reqs, valid_reqs, alloc, block_size
         )
 
         if is_kv_owner:
@@ -3268,8 +3255,7 @@ class AscendC4HybridMXFPAttentionBackendImpl(AscendC8MXFPAttentionBackendImpl):
         _c4_bf16_tail_merge_kernel[(num_tokens,)](
             cu_q,
             seq_i32,
-            bt_i32,
-            alloc.blk_to_slot,
+            cur_tslots,
             qfa_out_t,
             qfa_lse_t,
             q_act,
@@ -3280,9 +3266,6 @@ class AscendC4HybridMXFPAttentionBackendImpl(AscendC8MXFPAttentionBackendImpl):
             num_tokens,
             num_qfa_reqs,
             valid_reqs,
-            num_blocks,
-            bt_i32.stride(0),
-            max_bt_cols,
             win_val,
             qfa_out_t.stride(0),
             qfa_lse_t.stride(0),
@@ -3294,7 +3277,6 @@ class AscendC4HybridMXFPAttentionBackendImpl(AscendC8MXFPAttentionBackendImpl):
             H_Q=self.num_heads,
             H_KV=self.num_kv_heads,
             D=self.head_size,
-            BLOCK_SIZE=block_size,
             TAIL_TOKENS=T,
             HAS_SINK=has_sink,
             BLOCK_H=block_h,

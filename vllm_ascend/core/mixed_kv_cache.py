@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
-def _is_c4_full_c8_swa(
+def _can_share_c4_attention(
     cfg: "VllmConfig",
     mx: FullAttentionSpec,
     window: SlidingWindowSpec,
@@ -45,9 +45,6 @@ def _is_c4_full_c8_swa(
 
     try:
         expected_mx = mxfp4_hybrid_cache_spec(bf)
-        expected_c4_2x = mxfp4_hybrid_cache_spec(
-            replace(bf, block_size=window.block_size * 2),
-        )
         base_swa = SlidingWindowSpec(
             block_size=window.block_size,
             num_kv_heads=window.num_kv_heads,
@@ -56,10 +53,23 @@ def _is_c4_full_c8_swa(
             dtype=torch.bfloat16,
             sliding_window=window.sliding_window,
         )
+        if mx.page_size_bytes != expected_mx.page_size_bytes:
+            return False
+        # C4 Full and C4 SWA already share one packet size. Never double
+        # the Full block or pad the SWA page in this layout.
+        if window.state_content_bytes == expected_mx.state_content_bytes:
+            return (
+                mx.block_size == window.block_size
+                and window.page_size_padded is None
+                and window.page_size_bytes == mx.page_size_bytes
+            )
+        # C8 SWA fits in two consecutive C4 packets. Check both the input
+        # specs and the expanded Full / padded SWA specs used by the runner.
         expected_swa = mxfp_cache_spec(base_swa, force_mxfp8=True)
+        expected_c4_2x = mxfp4_hybrid_cache_spec(replace(bf, block_size=window.block_size * 2))
     except ValueError:
         return False
-    if mx.page_size_bytes != expected_mx.page_size_bytes:
+    if window.state_content_bytes != expected_swa.state_content_bytes:
         return False
     if expected_c4_2x.page_size_bytes < expected_swa.page_size_bytes:
         return False
@@ -94,7 +104,7 @@ def can_share_mixed_attention(cfg: "VllmConfig", specs: Sequence[KVCacheSpec]) -
     if window.dtype != mx.dtype or (window.sliding_window or 0) <= 0:
         return False
     extra = getattr(cfg, "additional_config", None) or {}
-    # Only the neutral-scale packet layout is supported for cross-group reuse.
+    # C8 pages require neutral scales. C4 writes dynamic scale bytes with each group.
     if extra.get("c8_full_mx_scale_alg") != 1 or extra.get("c8_swa_mx_scale_alg") != 1:
         return False
     # V2 routes indexer caches and KV layer sharding to separate allocators.
@@ -127,7 +137,7 @@ def can_share_mixed_attention(cfg: "VllmConfig", specs: Sequence[KVCacheSpec]) -
         return False
 
     if extra.get("enable_c4_hybrid_kv"):
-        return _is_c4_full_c8_swa(cfg, mx, window, bf)
+        return _can_share_c4_attention(cfg, mx, window, bf)
 
     if any(s.block_size != mx.block_size or s.page_size_padded is not None for s in (mx, window, bf)):
         return False
@@ -155,7 +165,11 @@ def group_mixed_attention(cfg: "VllmConfig", specs: Mapping[str, KVCacheSpec]) -
     swa = [n for n, s in specs.items() if type(s) is SlidingWindowSpec]
     swa_spec = specs[swa[0]]
     mx_spec = next(iter(full.values()))
-    if extra.get("enable_c4_hybrid_kv") and mx_spec.block_size == swa_spec.block_size:
+    if (
+        extra.get("enable_c4_hybrid_kv")
+        and mx_spec.block_size == swa_spec.block_size
+        and mx_spec.page_size_bytes < swa_spec.page_size_bytes
+    ):
         new_bs = mx_spec.block_size * 2
         full = {n: replace(s, block_size=new_bs) for n, s in full.items()}
         dense = {n: replace(s, block_size=new_bs) for n, s in dense.items()}

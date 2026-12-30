@@ -100,15 +100,22 @@ MAX_REQUESTS_PER_PEER_HANDLER = 5
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
 
 
-def _c4_tail_blocks(prompt_len: int, block_size: int, local: list[int], remote: list[int]) -> tuple[int, int]:
-    """Use the last prompt block even when the prompt fits in one V group or ends on a page boundary."""
-    last = (prompt_len - 1) // block_size
+def _c4_tail_blocks(
+    prompt_len: int, block_size: int, local: list[int], remote: list[int], kernel_block_size: int
+) -> tuple[int, int]:
+    """Map Full scheduler IDs to the kernel page containing the final prompt token on both peers."""
+    if kernel_block_size <= 0 or block_size <= 0 or block_size % kernel_block_size:
+        raise ValueError("C4 Full blocks must contain whole kernel pages")
+    last, offset = divmod(prompt_len - 1, block_size)
     if not 0 <= last < min(len(local), len(remote)):
         raise ValueError("C4 tail requires the final prompt block on both peers")
     local_last, remote_last = int(local[last]), int(remote[last])
     if local_last < 0 or remote_last < 0:
         raise ValueError("Invalid C4 tail block")
-    return local_last, remote_last
+    # A 1024-token Full block in C4/C8 HMA contains two 512-token PA_NZ pages.
+    scale = block_size // kernel_block_size
+    subpage = offset // kernel_block_size
+    return local_last * scale + subpage, remote_last * scale + subpage
 
 
 def _c4_tail_read(arena: Any, local_slot: int, remote_slot: int, remote: tuple[int, int]) -> tuple[int, int, int]:
@@ -4155,7 +4162,11 @@ class MooncakeConnectorWorker:
                 ):
                     prompt_len = meta.num_computed_tokens + meta.num_external_tokens
                     local_last, remote_last = _c4_tail_blocks(
-                        prompt_len, full_bs_c4, meta.local_full_block_ids[0], meta.remote_block_ids[0]
+                        prompt_len,
+                        full_bs_c4,
+                        meta.local_full_block_ids[0],
+                        meta.remote_block_ids[0],
+                        kernel_block_size=c4_alloc_batch.block_size,
                     )
                     c4_req_keys.append((req_id, remote_last))
                     c4_batch_items.append(local_last)
