@@ -3800,7 +3800,7 @@ class AscendC4HybridMXFPAttentionBackendImpl(AscendC8MXFPAttentionBackendImpl):
         if num_tokens <= 0:
             return output
 
-        import mxfp4_ops
+        from vllm_ascend.ops import mxfp4_ops
 
         q_act = query[:num_tokens].reshape(num_tokens, self.num_heads, self.head_size).contiguous()
         sink_key = self._qfa_sink_key(layer)

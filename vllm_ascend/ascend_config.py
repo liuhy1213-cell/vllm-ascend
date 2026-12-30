@@ -600,7 +600,7 @@ class AscendConfig:
     enable_kv_center_swa: bool = False
     # Optional directory override for per-layer <layer>.pt K-center tensors.
     kv_center_dir: str | None = None
-    # Use native MXFP4 QKV preprocessing & FlashAttention (mxfp4_ops) on C8-MXFP layers.
+    # Use native MXFP4 QKV preprocessing & FlashAttention (vllm_ascend.ops.mxfp4_ops) on C8-MXFP layers.
     enable_mxfp4_kv: bool = False
     # Native MXFP4 Hybrid BF16 (sink + incomplete tail block) + PA_NZ MXFP4 (dynamic 32-token V).
     enable_c4_hybrid_kv: bool = False

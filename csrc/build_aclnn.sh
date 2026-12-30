@@ -226,6 +226,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "k2q_csr"
         "sparse_attention_score"
         "msa_index_score"
+        "qkv_rotate_quant_cache"
+        "mxfp4_flash_attn"
     )
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")

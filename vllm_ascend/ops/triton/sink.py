@@ -462,7 +462,7 @@ def _triton_cummax_clamp_1d_kernel(x_ptr, out_ptr, max_val, n_elems, BLOCK: tl.c
     mask = offs < n_elems
     vals = tl.load(x_ptr + offs, mask=mask, other=0).to(tl.int32)
     vals = tl.maximum(vals, 0)
-    vals = tl.minimum(vals, max_val.to(tl.int32))
+    vals = tl.minimum(vals, max_val)
     res = tl.cummax(vals, axis=0) if hasattr(tl, "cummax") else tl.associative_scan(vals, 0, _max_combine_i32)
     tl.store(out_ptr + offs, res, mask=mask)
 

@@ -101,7 +101,7 @@ except Exception:
 
 
 def is_mxfp4_kv_enabled() -> bool:
-    """Return True when native MXFP4 KV cache ops (mxfp4_ops) are enabled."""
+    """Return True when native MXFP4 KV cache ops (vllm_ascend.ops.mxfp4_ops) are enabled."""
     try:
         from vllm_ascend.ascend_config import get_ascend_config
 
@@ -1040,7 +1040,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         )
         layout_q_descale = QFA_LAYOUT_N2TGD if use_n2tgd else QFA_LAYOUT_TND
 
-        import mxfp4_ops
+        from vllm_ascend.ops import mxfp4_ops
 
         k_cache, v_cache, key_scale_cache, value_scale_cache = kv_cache
         k_cache_u8 = k_cache.view(torch.uint8)
