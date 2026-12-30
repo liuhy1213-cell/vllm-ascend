@@ -147,6 +147,8 @@ class NPUModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Keep exact host counts until all active consumers are known.
         self._skip_spec_cpu_length_sync = False
+        self._defer_spec_cpu_length_sync = False
+        self._pending_spec_cpu_sync = None
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
         self.sparse_kv_offload_manager = None
@@ -412,11 +414,14 @@ class NPUModelRunner(GPUModelRunner):
             cache_dtype=self.cache_config.cache_dtype,
         )
         if is_c8_mxfp_kv_quant(self.vllm_config):
-            # The zeroer skips the static V scales (4th tuple component); the
-            # wrapper restores them on pages reassigned from Mamba.
-            self.kv_block_zeroer = C8KVBlockZeroer(  # type: ignore[assignment]
-                self.kv_block_zeroer, self._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache
-            )
+            from vllm_ascend.utils import is_c4_hybrid_kv_quant
+
+            if not is_c4_hybrid_kv_quant(self.vllm_config):
+                # The zeroer skips the static V scales (4th tuple component); the
+                # wrapper restores them on pages reassigned from Mamba.
+                self.kv_block_zeroer = C8KVBlockZeroer(  # type: ignore[assignment]
+                    self.kv_block_zeroer, self._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache
+                )
 
     def initialize_kv_cache(
         self,
@@ -537,6 +542,8 @@ class NPUModelRunner(GPUModelRunner):
         self.model_state.kvpp_runtime = self.kvpp
         self._skip_spec_cpu_length_sync = self._can_skip_spec_cpu_length_sync()
         logger.info("Speculative CPU length synchronization bypass enabled: %s", self._skip_spec_cpu_length_sync)
+        self._defer_spec_cpu_length_sync = self._can_defer_spec_cpu_length_sync()
+        logger.info("Speculative CPU length synchronization defer enabled: %s", self._defer_spec_cpu_length_sync)
 
         self._fill_c8_mxfp_v_scale_caches()
 
@@ -548,7 +555,8 @@ class NPUModelRunner(GPUModelRunner):
         if num_blocks <= 0:
             return
         for layer in self.compilation_config.static_forward_context.values():
-            if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl):
+            impl = getattr(layer, "impl", None)
+            if isinstance(impl, AscendC8MXFPAttentionBackendImpl) and not getattr(impl, "is_c4_hybrid_kv", False):
                 value_scale_cache = layer.kv_cache[3]
                 view_key = (value_scale_cache.data_ptr(), value_scale_cache.shape, value_scale_cache.stride())
                 previous_scale = scale_views.get(view_key)
@@ -1252,6 +1260,59 @@ class NPUModelRunner(GPUModelRunner):
         # counters. K3's non-MLA attention uses the KDA device-length path.
         return all_mla_use_flashmla(self.model)
 
+    def _can_defer_spec_cpu_length_sync(self) -> bool:
+        """Defer D2H event wait past target enqueue when target attn uses device lengths."""
+        parallel = self.vllm_config.parallel_config
+        if (
+            self._skip_spec_cpu_length_sync
+            or self.speculator is None
+            or is_deepseek_v41(self.model_config.hf_config)
+            or self.sync_spec_pp_cpu_counts
+            or parallel.pipeline_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+            or self.adaptive_verification is not None
+            or self.ascend_config.sparse_kv_offload_config.enabled
+            or self.ascend_config.kvpp_config.size != 1
+        ):
+            return False
+        draft_names = getattr(self.speculator, "draft_attn_layer_names", None) or set()
+        target_layers = [
+            layer
+            for name, layer in self.compilation_config.static_forward_context.items()
+            if name not in draft_names and getattr(layer, "impl", None) is not None
+        ]
+        return bool(target_layers) and all(
+            isinstance(layer.impl, AscendC8MXFPAttentionBackendImpl) for layer in target_layers
+        )
+
+    def _flush_deferred_spec_cpu_sync(self, input_batch: AscendInputBatch | None = None) -> None:
+        pending = self._pending_spec_cpu_sync
+        if pending is None:
+            return
+        self._pending_spec_cpu_sync = None
+        cached_req_ids, req_ids, num_scheduled_tokens = pending
+        self.num_computed_tokens_event.synchronize()
+        req_id_to_index = self.req_states.req_id_to_index
+        src_np = self.num_computed_tokens_cpu.numpy()
+        dst_np = self.req_states.num_computed_tokens_np
+        for req_id in cached_req_ids:
+            req_index = req_id_to_index.get(req_id)
+            if req_index is not None:
+                dst_np[req_index] = src_np[req_index]
+        seq_lens_np = self.input_buffers.seq_lens_np
+        for i, req_id in enumerate(req_ids):
+            req_index = req_id_to_index.get(req_id)
+            if req_index is not None:
+                seq_lens_np[i] = dst_np[req_index] + num_scheduled_tokens[req_id]
+        if (
+            input_batch is not None
+            and input_batch.seq_lens_cpu_upper_bound is not None
+            and len(req_ids) > 0
+        ):
+            n = min(len(req_ids), input_batch.seq_lens_cpu_upper_bound.shape[0])
+            input_batch.seq_lens_cpu_upper_bound[:n].copy_(self.input_buffers.seq_lens_cpu[:n])
+
     def postprocess_sampled(
         self,
         idx_mapping,
@@ -1282,6 +1343,9 @@ class NPUModelRunner(GPUModelRunner):
         # The copy helper skips D2H only when both target and draft
         # backends are on the audited device-length path.
         # Non-last PP stages receive rejections without owning a speculator.
+        if self._pending_spec_cpu_sync is not None:
+            state = self.execute_model_state
+            self._flush_deferred_spec_cpu_sync(state.input_batch if state is not None else None)
         if (
             self.speculator is not None and not is_deepseek_v41(self.model_config.hf_config)
         ) or self.sync_spec_pp_cpu_counts:
@@ -1289,6 +1353,8 @@ class NPUModelRunner(GPUModelRunner):
 
     def postprocess_num_computed_tokens(self, input_batch: AscendInputBatch) -> None:
         super().postprocess_num_computed_tokens(input_batch)
+        if self._pending_spec_cpu_sync is not None:
+            self._flush_deferred_spec_cpu_sync(input_batch)
         # Unsampled prefill chunks must also refresh the next step's snapshot.
         if self.sync_spec_pp_cpu_counts:
             self._copy_num_computed_tokens_to_cpu()
@@ -1319,15 +1385,27 @@ class NPUModelRunner(GPUModelRunner):
 
         # Keep the exact host mirror for consumers such as FIA and PCP.
         # Device-length backends retain the scheduler's CPU upper bound.
+        if self._pending_spec_cpu_sync is not None:
+            self._flush_deferred_spec_cpu_sync()
         if not self._skip_spec_cpu_length_sync and (
             (self.speculator is not None and not is_deepseek_v41(self.model_config.hf_config))
             or self.sync_spec_pp_cpu_counts
         ):
-            # Blocks CPU submission until D2H completes; may stall the async pipeline.
-            self.num_computed_tokens_event.synchronize()
-            for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
-                req_index = self.req_states.req_id_to_index[req_id]
-                self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
+            if self._defer_spec_cpu_length_sync:
+                # Target attention (C8 MXFP QFA) reads device seq_lens_gpu only;
+                # defer the D2H wait until postprocess_sampled so target graph enqueue
+                # overlaps with the previous step.
+                self._pending_spec_cpu_sync = (
+                    scheduler_output.scheduled_cached_reqs.req_ids,
+                    req_ids,
+                    num_scheduled_tokens,
+                )
+            else:
+                # Blocks CPU submission until D2H completes; may stall the async pipeline.
+                self.num_computed_tokens_event.synchronize()
+                for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
+                    req_index = self.req_states.req_id_to_index[req_id]
+                    self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
 
         # Without a CPU consumer, retain the upstream optimistic upper bound.
         # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.

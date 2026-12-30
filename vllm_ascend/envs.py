@@ -87,6 +87,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # (safe for Ascend 910B/A3). Set to a positive value to override when
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
+    # Enable native MXFP4 KV cache operators (mxfp4_ops: qkv_rotate_quant_cache + mxfp4_flash_attn).
+    "VLLM_ASCEND_MXFP4_KV": lambda: _strict_binary_env("VLLM_ASCEND_MXFP4_KV"),
+    # Optional override directory containing per-layer K-center tensors (<layer>.pt) for Full + SWA.
+    "VLLM_ASCEND_C8_KV_CENTER_DIR": lambda: os.getenv("VLLM_ASCEND_C8_KV_CENTER_DIR", None),
 }
 
 # end-env-vars-definition

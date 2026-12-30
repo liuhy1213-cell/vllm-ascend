@@ -160,8 +160,8 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
                 )
 
             if pad_size > 0:
-                hidden_states = _pad_tokens_with_cat(hidden_states, self.num_tokens + pad_size)
-                router_logits = _pad_tokens_with_cat(router_logits, self.num_tokens + pad_size)
+                hidden_states = _pad_tokens_with_cat(hidden_states, self.num_tokens + pad_size, tp_size=self.tp_size)
+                router_logits = _pad_tokens_with_cat(router_logits, self.num_tokens + pad_size, tp_size=self.tp_size)
                 padded_hidden_states_shape = hidden_states.shape
 
             if self.tp_size > 1:
@@ -218,8 +218,18 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
                 gathered_hidden_states = torch.empty(
                     padded_hidden_states_shape, device=hidden_states.device, dtype=hidden_states.dtype
                 )
-                split_hidden_states = torch.tensor_split(gathered_hidden_states, self.tp_size, dim=0)
-                dist.all_gather(list(split_hidden_states), hidden_states, self.moe_config.tp_group.device_group)
+                if (
+                    hidden_states.is_contiguous()
+                    and padded_hidden_states_shape[0] == hidden_states.shape[0] * self.tp_size
+                ):
+                    dist.all_gather_into_tensor(
+                        gathered_hidden_states,
+                        hidden_states,
+                        group=self.moe_config.tp_group.device_group,
+                    )
+                else:
+                    split_hidden_states = torch.tensor_split(gathered_hidden_states, self.tp_size, dim=0)
+                    dist.all_gather(list(split_hidden_states), hidden_states, self.moe_config.tp_group.device_group)
                 hidden_states = gathered_hidden_states
 
             if self.num_tokens < hidden_states.shape[0]:
@@ -279,9 +289,10 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
             mc2_mask = mc2_mask[start : start + self.num_tokens]
             pad_size = _EXTRA_CTX.padded_num_tokens // self.tp_size - self.num_tokens
             if pad_size > 0:
-                hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
-                router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
-                mc2_mask = nn.functional.pad(mc2_mask, (0, pad_size), value=False)
+                target_len = self.num_tokens + pad_size
+                hidden_states = _pad_tokens_with_cat(hidden_states, target_len, tp_size=self.tp_size)
+                router_logits = _pad_tokens_with_cat(router_logits, target_len, tp_size=self.tp_size)
+                mc2_mask = _pad_tokens_with_cat(mc2_mask, target_len, tp_size=self.tp_size)
         elif self.tp_size > 1:
             # Also slice mc2_mask
             split_mc2_mask = torch.tensor_split(mc2_mask, self.tp_size, dim=0)
@@ -294,8 +305,8 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
             pad_size = target_pad_length - self.num_tokens
 
             if pad_size > 0:
-                hidden_states = _pad_tokens_with_cat(hidden_states, target_pad_length)
-                router_logits = _pad_tokens_with_cat(router_logits, target_pad_length)
+                hidden_states = _pad_tokens_with_cat(hidden_states, target_pad_length, tp_size=self.tp_size)
+                router_logits = _pad_tokens_with_cat(router_logits, target_pad_length, tp_size=self.tp_size)
                 padded_hidden_states_shape = hidden_states.shape
 
             # Slice across TP ranks

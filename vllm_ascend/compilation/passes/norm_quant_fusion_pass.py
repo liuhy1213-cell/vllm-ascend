@@ -369,6 +369,50 @@ class AddRMSNormDynamicMXQuantPattern(BasePattern):
         return replacement
 
 
+class AddRMSNormDynamicMXQuantNoResidualPattern(BasePattern):
+    """Fuse ``npu_add_rms_norm(...)[0]`` + ``npu_dynamic_mx_quant(..., scale_alg=0)``
+    when the residual output ``output[2]`` is unused (e.g., IQuest-Q1 layer boundary)."""
+
+    def __init__(self, vllm_config: VllmConfig, eps: float = 1e-6, explicit_scale_alg: bool = True):
+        super().__init__(vllm_config, eps)
+        self.explicit_scale_alg = explicit_scale_alg
+
+    def get_inputs(self):
+        rms_norm_input = torch.randn(2, 64, device="npu", dtype=self.dtype)
+        residual = torch.randn(2, 64, device="npu", dtype=self.dtype)
+        rms_norm_weight = torch.randn(64, device="npu", dtype=self.dtype)
+        return [rms_norm_input, residual, rms_norm_weight]
+
+    def get_pattern(self):
+        if self.explicit_scale_alg:
+            def pattern(rms_norm_input: torch.Tensor, residual: torch.Tensor, rms_norm_weight: torch.Tensor):
+                output = torch.ops.npu.npu_add_rms_norm(rms_norm_input, residual, rms_norm_weight, self.eps)
+                out0 = output[0]
+                quantized_output = torch.ops.npu.npu_dynamic_mx_quant(
+                    out0, dst_type=torch.float8_e4m3fn, scale_alg=0
+                )
+                return quantized_output[0], quantized_output[1]
+        else:
+            def pattern(rms_norm_input: torch.Tensor, residual: torch.Tensor, rms_norm_weight: torch.Tensor):
+                output = torch.ops.npu.npu_add_rms_norm(rms_norm_input, residual, rms_norm_weight, self.eps)
+                out0 = output[0]
+                quantized_output = torch.ops.npu.npu_dynamic_mx_quant(out0, dst_type=torch.float8_e4m3fn)
+                return quantized_output[0], quantized_output[1]
+        return pattern
+
+    def get_replacement(self):
+        def replacement(rms_norm_input: torch.Tensor, residual: torch.Tensor, rms_norm_weight: torch.Tensor):
+            output = torch.ops.npu.npu_add_rms_norm_dynamic_mx_quant(
+                rms_norm_input,
+                residual,
+                rms_norm_weight,
+                epsilon=self.eps,
+                dst_type=torch.float8_e4m3fn,
+            )
+            return output[0], output[2]
+        return replacement
+
+
 class RMSNormDynamicMXQuantPattern(BasePattern):
     def __init__(self, vllm_config: VllmConfig, eps: float = 1e-6):
         super().__init__(vllm_config, eps)
@@ -680,6 +724,8 @@ class AddRMSNormQuantFusionPass(VllmInductorPass):
                             self.pattern_match_passes
                         )
                 AddRMSNormDynamicMXQuantPattern(vllm_config, eps=eps).register(self.pattern_match_passes)
+                AddRMSNormDynamicMXQuantNoResidualPattern(vllm_config, eps=eps, explicit_scale_alg=True).register(self.pattern_match_passes)
+                AddRMSNormDynamicMXQuantNoResidualPattern(vllm_config, eps=eps, explicit_scale_alg=False).register(self.pattern_match_passes)
                 RMSNormDynamicMXQuantPattern(vllm_config, eps=eps).register(self.pattern_match_passes)
             if enable_custom_op():
                 AddRMSNormQuantPattern(vllm_config, eps=eps).register(self.pattern_match_passes)

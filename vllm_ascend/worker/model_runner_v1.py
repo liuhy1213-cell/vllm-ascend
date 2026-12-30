@@ -4720,7 +4720,8 @@ class NPUModelRunner(GPUModelRunner):
         }
         for layer_name, cache in kv_caches.items():
             layer = self.compilation_config.static_forward_context.get(layer_name)
-            if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl):
+            impl = getattr(layer, "impl", None)
+            if isinstance(impl, AscendC8MXFPAttentionBackendImpl) and not getattr(impl, "is_c4_hybrid_kv", False):
                 value_scale_cache = cache[3]
                 assert value_scale_cache.shape[0] % self.kv_cache_config.num_blocks == 0
                 kernel_blocks_per_page = value_scale_cache.shape[0] // self.kv_cache_config.num_blocks
@@ -5510,11 +5511,31 @@ class NPUModelRunner(GPUModelRunner):
                     raw = kv_cache_raw_tensors[layer_name]
                     if not isinstance(raw, torch.Tensor):
                         raise ValueError("C8_MXFP requires one combined raw allocation per layer.")
-                    kv_caches[layer_name] = mxfp_cache_views_for_spec(
-                        raw,
-                        current_kv_cache_spec,
-                        kernel_block_size,
+                    from vllm_ascend.utils import is_c4_hybrid_kv_quant
+
+                    _layer_mod = self.compilation_config.static_forward_context.get(layer_name)
+                    _use_c4_hybrid = is_c4_hybrid_kv_quant(self.vllm_config) and bool(
+                        getattr(getattr(_layer_mod, "impl", None), "is_c4_hybrid_kv", False)
                     )
+                    if _use_c4_hybrid:
+                        from vllm_ascend.attention.attention_c4_hybrid_mxfp import mxfp4_hybrid_cache_views_for_spec
+
+                        kv_caches[layer_name] = mxfp4_hybrid_cache_views_for_spec(
+                            raw,
+                            current_kv_cache_spec,
+                            kernel_block_size,
+                            sink_tokens=get_ascend_config().c4_hybrid_sink_tokens,
+                        )
+                    else:
+                        import os as _os
+
+                        kv_caches[layer_name] = mxfp_cache_views_for_spec(
+                            raw,
+                            current_kv_cache_spec,
+                            kernel_block_size,
+                            force_mxfp8=bool(_os.environ.get("VLLM_ASCEND_C4_MXFP8_LAYERS", "").strip())
+                            and is_c4_hybrid_kv_quant(self.vllm_config),
+                        )
                     continue
 
                 if layer_name in layer_tuple_strides:
@@ -6361,7 +6382,22 @@ class NPUModelRunner(GPUModelRunner):
             elif isinstance(attn_module, Attention):
                 if spec := attn_module.get_kv_cache_spec(self.vllm_config):
                     if self._is_c8_mxfp_kv_cache(spec):
-                        spec = mxfp_cache_spec(spec)
+                        from vllm_ascend.utils import is_c4_hybrid_kv_quant
+
+                        import os as _os
+
+                        _has_c4_mxfp8_override = bool(_os.environ.get("VLLM_ASCEND_C4_MXFP8_LAYERS", "").strip())
+                        _use_c4_hybrid = is_c4_hybrid_kv_quant(self.vllm_config) and bool(
+                            getattr(getattr(attn_module, "impl", None), "is_c4_hybrid_kv", False)
+                        )
+                        if _use_c4_hybrid:
+                            from vllm_ascend.attention.attention_c4_hybrid_mxfp import mxfp4_hybrid_cache_spec
+
+                            spec = mxfp4_hybrid_cache_spec(
+                                spec, sink_tokens=get_ascend_config().c4_hybrid_sink_tokens
+                            )
+                        else:
+                            spec = mxfp_cache_spec(spec, force_mxfp8=_has_c4_mxfp8_override)
                     kv_cache_spec[layer_name] = spec
                     attn_layer_names.add(layer_name)
             elif isinstance(attn_module, MLAAttention):

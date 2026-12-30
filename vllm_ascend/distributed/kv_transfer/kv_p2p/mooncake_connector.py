@@ -90,6 +90,7 @@ if TYPE_CHECKING:
 
 GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
+C4_QUERY_SLOTS_MSG = b"c4_query_slots"
 
 
 # A busy peer can otherwise keep a global executor worker forever when the
@@ -116,6 +117,10 @@ class MooncakeAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
     block_strides: list[list[int]]
     local_ip: str = ""
     handshake_port: int = 0
+    c4_sink_base_addr: int = 0
+    c4_sink_slot_bytes: int = 0
+    c4_tail_base_addr: int = 0
+    c4_tail_slot_bytes: int = 0
 
 
 @dataclass
@@ -267,6 +272,7 @@ class KVCacheSendingThread(threading.Thread):
         ready_event: threading.Event,
         kv_caches: dict[str, Any],
         pcp_rank: int,
+        c4_alloc: Any = None,
     ):
         super().__init__(daemon=True, name="KVCacheSendingThread")
         self.tp_rank = tp_rank
@@ -282,6 +288,8 @@ class KVCacheSendingThread(threading.Thread):
         self.ready_event = ready_event
         self.kv_caches = kv_caches
         self.pcp_rank = pcp_rank
+        self.c4_alloc = c4_alloc
+        self._c4_pinned_by_req: dict[str, tuple[int, int]] = {}
         self.port_send_num: dict[str, int] = {}
 
         self.task_tracker = KVCacheTaskTracker()
@@ -303,6 +311,8 @@ class KVCacheSendingThread(threading.Thread):
     def run(self):
         """Run the thread to handle KV cache transfer requests."""
         try:
+            if self.c4_alloc is not None and str(self.c4_alloc.device).startswith("npu"):
+                torch.npu.set_device(self.c4_alloc.device)
             # Listen for new requests for metadata. NOTE(rob): we need each rank
             # to have a unique port. This hack to keeps us moving. We will
             # switch when moving to etcd or where we have a single ZMQ socket in
@@ -386,6 +396,10 @@ class KVCacheSendingThread(threading.Thread):
                             del self.port_send_num[request_id]
                     else:
                         self.task_tracker.update_done_task_count(request_id)
+                    if self.c4_alloc is not None:
+                        pinned = self._c4_pinned_by_req.pop(request_id, None)
+                        if pinned is not None:
+                            self.c4_alloc.unpin_after_send(*pinned)
                     # Acknowledge the request completion.
                     while True:
                         try:
@@ -396,6 +410,24 @@ class KVCacheSendingThread(threading.Thread):
                             # If the socket is not ready, retry sending.
                             logger.debug("Socket not ready, retrying to send ACK for request %s", msg[1])
                             time.sleep(0.01)
+                elif msg[0] == C4_QUERY_SLOTS_MSG:
+                    req_id_q, pblk0_q, pblk_last_q = msg[1], int(msg[2]), int(msg[3])
+                    if self.c4_alloc is not None:
+                        prev_pinned = self._c4_pinned_by_req.pop(req_id_q, None)
+                        if prev_pinned is not None:
+                            self.c4_alloc.unpin_after_send(*prev_pinned)
+                        ss_q, ts_q = self.c4_alloc.query_and_pin_for_send(pblk0_q, pblk_last_q)
+                        if ss_q > 0 or ts_q > 0:
+                            self._c4_pinned_by_req[req_id_q] = (ss_q, ts_q)
+                    else:
+                        ss_q, ts_q = -1, -1
+                    reply_bytes = encoder.encode((ss_q, ts_q))
+                    while True:
+                        try:
+                            sock.send_multipart((identity, b"", reply_bytes), flags=zmq.NOBLOCK)  # type: ignore
+                            break
+                        except zmq.Again:  # type: ignore
+                            time.sleep(0.005)
                 else:
                     logger.error(
                         "Connection listener received unexpected message type. "
@@ -439,9 +471,12 @@ class KVCacheRecvingThread(threading.Thread):
         kv_group2layeridx: dict[int, tuple[dict[str, Any], list[int]]] | None = None,
         block_size_scale: list[list[int]] | None = None,
         mixed_attention_pool: bool = False,
+        c4_side_arena: Any = None,
     ):
         super().__init__(daemon=True, name="KVCacheRecvingThread")
         self._mixed_attention_pool = mixed_attention_pool
+        self.c4_side_arena = c4_side_arena
+        self.remote_c4_side_meta: dict[str, dict[int, tuple[int, int, int, int]]] = SizedDict()
         self.tp_rank = tp_rank
         self.tp_size = tp_size
         self._prefill_pp_size = _prefill_pp_size
@@ -585,6 +620,7 @@ class KVCacheRecvingThread(threading.Thread):
         shard_idx: int = 0,
         local_block_ids_replicate_k: BlockIds | None = None,
         remote_block_ids_replicate_k: BlockIds | None = None,
+        c4_side_transfer: tuple[int, int, int, int] | None = None,
     ):
         """Add a new request to the queue for processing."""
         if remote_port_send_num is None:
@@ -605,6 +641,7 @@ class KVCacheRecvingThread(threading.Thread):
             "all_task_done": all_task_done,
             "shard_idx": shard_idx,
             "remote_block_size": remote_block_size,
+            "c4_side_transfer": c4_side_transfer,
         }
         logger.debug("Adding request %s to the queue.Trans info:%s", request_id, trans_info)
         self.request_queue.put(trans_info)
@@ -803,8 +840,9 @@ class KVCacheRecvingThread(threading.Thread):
         remote_handshake_port = req_meta["remote_handshake_port"]
         # Full prefix cache hit: do not need to read remote blocks, just notify
         # P worker that we have the blocks we need.
+        c4_side_transfer = req_meta.get("c4_side_transfer")
         num_local_blocks = sum(len(group_block_ids) for group_block_ids in local_block_ids)
-        if num_local_blocks == 0 and not has_replicate_k_blocks:
+        if num_local_blocks == 0 and not has_replicate_k_blocks and c4_side_transfer is None:
             return
 
         # Check if we have the remote metadata cached.
@@ -985,63 +1023,129 @@ class KVCacheRecvingThread(threading.Thread):
                             )
                 continue
 
+            is_sfa_indexer_group = group_spec["kv_cache_spec_type"] == "AscendSFAIndexerCacheSpec"
+            use_k_blocks = is_sfa_indexer_group and has_replicate_k_blocks
+            if not use_k_blocks and not has_group_blocks:
+                continue
+            debug_enabled = logger.isEnabledFor(logging.DEBUG)
+            # Hoist block-id splitting and vectorize address generation across layers sharing the same layout.
+            layout_batches: dict[tuple[int, int, int, int, bool], tuple[np.ndarray, np.ndarray, np.ndarray, list[int], list[int]]] = {}
             for layer_idx in layer_indices:
                 remote_layer_idx = get_remote_layer_idx(
                     layer_idx,
                     group_spec,
                     raw_layer_indices,
                 )
-                for cache_idx in range(len(local_kv_caches_base_addrs[layer_idx])):
-                    src_layer_base_addr = local_kv_caches_base_addrs[layer_idx][cache_idx]
-                    dst_layer_base_addr = remote_kv_caches_base_addrs[remote_layer_idx][cache_idx]
-                    block_len = self.block_len_per_addr[layer_idx][cache_idx]
-                    block_stride = self.block_stride_per_addr[layer_idx][cache_idx]
-                    remote_block_stride = remote_block_stride_per_addr[remote_layer_idx][cache_idx]
-                    inner_block_len = block_len // tp_num_need_pulls
-                    is_sfa_indexer_group = group_spec["kv_cache_spec_type"] == "AscendSFAIndexerCacheSpec"
-                    if is_sfa_indexer_group and has_replicate_k_blocks:
-                        transfer_remote_block_ids = grouped_remote_k_block_ids
-                        transfer_local_block_ids = grouped_local_k_block_ids
-                    else:
-                        if not has_group_blocks:
-                            continue
-                        transfer_remote_block_ids, transfer_local_block_ids = split_if_not_byte_contiguous(
-                            grouped_remote_block_ids,
-                            grouped_local_block_ids,
-                            src_block_stride=remote_block_stride,
-                            dst_block_stride=block_stride,
-                            block_len=inner_block_len,
+                local_addrs = local_kv_caches_base_addrs[layer_idx]
+                remote_addrs = remote_kv_caches_base_addrs[remote_layer_idx]
+                block_lens = self.block_len_per_addr[layer_idx]
+                block_strides = self.block_stride_per_addr[layer_idx]
+                remote_block_strides = remote_block_stride_per_addr[remote_layer_idx]
+                for cache_idx in range(len(local_addrs)):
+                    src_layer_base_addr = local_addrs[cache_idx]
+                    dst_layer_base_addr = remote_addrs[cache_idx]
+                    block_stride = block_strides[cache_idx]
+                    remote_block_stride = remote_block_strides[cache_idx]
+                    inner_block_len = block_lens[cache_idx] // tp_num_need_pulls
+                    key = (remote_block_stride, block_stride, inner_block_len, inner_offset, use_k_blocks)
+                    entry = layout_batches.get(key)
+                    if entry is None:
+                        if use_k_blocks:
+                            tr_ids, tl_ids = grouped_remote_k_block_ids, grouped_local_k_block_ids
+                        else:
+                            tr_ids, tl_ids = split_if_not_byte_contiguous(
+                                grouped_remote_block_ids,
+                                grouped_local_block_ids,
+                                src_block_stride=remote_block_stride,
+                                dst_block_stride=block_stride,
+                                block_len=inner_block_len,
+                            )
+                        n_seg = len(tl_ids)
+                        inner_shift = inner_offset * inner_block_len
+                        lb_off = np.fromiter(
+                            (lb[0] * block_stride + inner_shift for lb in tl_ids),
+                            dtype=np.int64,
+                            count=n_seg,
                         )
-                    for remote_block_id, local_block_id in zip(transfer_remote_block_ids, transfer_local_block_ids):
-                        src = src_layer_base_addr + local_block_id[0] * block_stride + inner_offset * inner_block_len
-                        dst = dst_layer_base_addr + remote_block_id[0] * remote_block_stride
-                        length = inner_block_len * len(local_block_id)
-                        src_list.append(src)
-                        dst_list.append(dst)
-                        length_list.append(length)
-                    logger.debug(
-                        "Mooncake kv transfer meta: request_id=%s group_idx=%s layer_idx=%s local_block_ids=%s "
-                        "remote_block_ids=%s tp_num_need_pulls=%s remote_tp_offset=%s session_id=%s",
-                        remote_request_id,
-                        group_idx,
-                        layer_idx,
-                        grouped_local_block_ids,
-                        grouped_remote_block_ids,
-                        tp_num_need_pulls,
-                        inner_offset,
-                        session_id,
+                        rb_off = np.fromiter(
+                            (rb[0] * remote_block_stride for rb in tr_ids),
+                            dtype=np.int64,
+                            count=n_seg,
+                        )
+                        seg_lens = np.fromiter(
+                            (inner_block_len * len(lb) for lb in tl_ids),
+                            dtype=np.int64,
+                            count=n_seg,
+                        )
+                        entry = (lb_off, rb_off, seg_lens, [], [])
+                        layout_batches[key] = entry
+                    entry[3].append(src_layer_base_addr)
+                    entry[4].append(dst_layer_base_addr)
+                    if debug_enabled:
+                        logger.debug(
+                            "Mooncake kv transfer meta: request_id=%s group_idx=%s layer_idx=%s local_block_ids=%s "
+                            "remote_block_ids=%s tp_num_need_pulls=%s remote_tp_offset=%s session_id=%s",
+                            remote_request_id,
+                            group_idx,
+                            layer_idx,
+                            grouped_local_block_ids,
+                            grouped_remote_block_ids,
+                            tp_num_need_pulls,
+                            inner_offset,
+                            session_id,
+                        )
+            for lb_off, rb_off, seg_lens, src_bases, dst_bases in layout_batches.values():
+                if seg_lens.size == 0 or not src_bases:
+                    continue
+                sb = np.asarray(src_bases, dtype=np.int64)[:, None]
+                db = np.asarray(dst_bases, dtype=np.int64)[:, None]
+                src_list.extend((sb + lb_off[None, :]).ravel().tolist())
+                dst_list.extend((db + rb_off[None, :]).ravel().tolist())
+                length_list.extend(np.broadcast_to(seg_lens[None, :], (sb.shape[0], seg_lens.size)).ravel().tolist())
+        if c4_side_transfer is not None and getattr(self, "c4_side_arena", None) is not None:
+            with self.remote_metadata_lock:
+                r_c4 = self.remote_c4_side_meta.get(remote_engine_id, {}).get(remote_handshake_port)
+            if r_c4 is not None and r_c4[0] > 0:
+                r_sink_base, r_sink_bytes, r_tail_base, r_tail_bytes = r_c4
+                r_pblk0, r_pblk_last, d_ss, d_ts = c4_side_transfer
+                if (d_ss > 0 and r_pblk0 >= 0) or (d_ts > 0 and r_pblk_last >= 0):
+                    s_ss, s_ts = self._query_remote_c4_slots(
+                        remote_host, remote_handshake_port, remote_request_id, r_pblk0, r_pblk_last
                     )
+                    if d_ss > 0 and r_pblk0 >= 0:
+                        if s_ss > 0 and r_sink_bytes == self.c4_side_arena.sink_req_slot_bytes:
+                            # NOTE: batch_transfer_sync_read(session, local_dst_list, remote_src_list, length_list)
+                            # matches lines 1054-1058 where src_list holds local (D) addrs and dst_list holds remote (P) addrs.
+                            src_list.append(self.c4_side_arena.sink_base_ptr + d_ss * self.c4_side_arena.sink_req_slot_bytes)
+                            dst_list.append(r_sink_base + s_ss * r_sink_bytes)
+                            length_list.append(r_sink_bytes)
+                        else:
+                            logger.warning(
+                                "C4 PD sink slot missing for req=%s remote_pblk0=%d src_ss=%d dst_ss=%d r_bytes=%d l_bytes=%d",
+                                remote_request_id, r_pblk0, s_ss, d_ss, r_sink_bytes, self.c4_side_arena.sink_req_slot_bytes,
+                            )
+                    if d_ts > 0 and r_pblk_last >= 0:
+                        if s_ts > 0 and r_tail_bytes == self.c4_side_arena.tail_req_slot_bytes:
+                            src_list.append(self.c4_side_arena.tail_base_ptr + d_ts * self.c4_side_arena.tail_req_slot_bytes)
+                            dst_list.append(r_tail_base + s_ts * r_tail_bytes)
+                            length_list.append(r_tail_bytes)
+                        else:
+                            logger.warning(
+                                "C4 PD tail slot missing for req=%s remote_pblk_last=%d src_ts=%d dst_ts=%d r_bytes=%d l_bytes=%d",
+                                remote_request_id, r_pblk_last, s_ts, d_ts, r_tail_bytes, self.c4_side_arena.tail_req_slot_bytes,
+                            )
         if not src_list:
             return
 
-        logger.debug(
-            "Mooncake transfer request=%s session id=%s src=%s dst=%s length=%s",
-            remote_request_id,
-            session_id,
-            src_list,
-            dst_list,
-            length_list,
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "Mooncake transfer request=%s session id=%s src=%s dst=%s length=%s",
+                remote_request_id,
+                session_id,
+                src_list,
+                dst_list,
+                length_list,
+            )
         ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
         if ret < 0:
             logger.error(
@@ -1511,6 +1615,12 @@ class KVCacheRecvingThread(threading.Thread):
                 self.remote_te_port[engine_id][remote_handshake_port] = agent_meta.te_rpc_port
                 self.remote_block_size_scale[engine_id][remote_handshake_port] = agent_meta.block_size_scale
                 self.remote_block_stride_per_addr[engine_id][remote_handshake_port] = agent_meta.block_strides
+                self.remote_c4_side_meta.setdefault(engine_id, {})[remote_handshake_port] = (
+                    agent_meta.c4_sink_base_addr,
+                    agent_meta.c4_sink_slot_bytes,
+                    agent_meta.c4_tail_base_addr,
+                    agent_meta.c4_tail_slot_bytes,
+                )
         except Exception:
             if isinstance(sock, zmq.Socket):  # type: ignore
                 sock.close()
@@ -1520,6 +1630,31 @@ class KVCacheRecvingThread(threading.Thread):
             if sock is not None:
                 self._return_remote_socket(sock, remote_host, remote_handshake_port)
                 logger.debug("Returned socket to pool for %s:%d", remote_host, remote_handshake_port)
+
+    def _query_remote_c4_slots(
+        self,
+        remote_host: str,
+        remote_handshake_port: int,
+        remote_request_id: str,
+        pblk0: int,
+        pblk_last: int,
+    ) -> tuple[int, int]:
+        sock: zmq.Socket | None = None  # type: ignore
+        try:
+            sock = self._get_remote_socket(remote_host, remote_handshake_port)
+            payload = self.encoder.encode((C4_QUERY_SLOTS_MSG, remote_request_id, int(pblk0), int(pblk_last)))
+            ensure_zmq_send(sock, payload, f"{remote_host}:{remote_handshake_port}")
+            resp = ensure_zmq_recv(sock, f"{remote_host}:{remote_handshake_port}")
+            ss, ts = msgspec.msgpack.decode(resp)
+            return int(ss), int(ts)
+        except Exception:
+            if isinstance(sock, zmq.Socket):  # type: ignore
+                sock.close()
+                sock = None
+            raise
+        finally:
+            if sock is not None:
+                self._return_remote_socket(sock, remote_host, remote_handshake_port)
 
     def _send_done_recv_signal(
         self,
@@ -2279,6 +2414,9 @@ class MooncakeConnectorWorker:
         # Background thread for sending or receiving KV caches.
         self.kv_send_thread: KVCacheSendingThread | None = None
         self.kv_recv_thread: KVCacheRecvingThread | None = None
+        self._c4_alloc: Any = None
+        self._c4_side_arena: Any = None
+        self._c4_recv_pinned: dict[str, tuple[int, int]] = {}
 
         # Handshake metadata of this worker
         self.xfer_handshake_metadata: MooncakeAgentMetadata | None = None
@@ -2591,6 +2729,14 @@ class MooncakeConnectorWorker:
             [end - start for start, end in merged],
         )
 
+    @classmethod
+    def _as_transfer_kv_cache_tuple(cls, kv_cache_tuple: Any) -> list[torch.Tensor]:
+        return [
+            t
+            for t in cls._as_kv_cache_tuple(kv_cache_tuple)
+            if not getattr(t, "_is_immutable_constant_scale", False)
+        ]
+
     def _get_registered_kv_tensor_buffers(self, kv_caches: dict[str, torch.Tensor]) -> tuple[list[int], list[int]]:
         ptrs: list[int] = []
         lengths: list[int] = []
@@ -2599,7 +2745,7 @@ class MooncakeConnectorWorker:
         for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
             shared_tensors: list[torch.Tensor] = []
             for layer_name in get_kv_cache_tensor_layers(kv_cache_tensor):
-                for single_kv_cache in self._as_kv_cache_tuple(kv_caches[layer_name]):
+                for single_kv_cache in self._as_transfer_kv_cache_tuple(kv_caches[layer_name]):
                     shared_tensors.append(single_kv_cache)
 
             if not shared_tensors:
@@ -2734,7 +2880,7 @@ class MooncakeConnectorWorker:
         # aggregating layer views that share the same raw KVCacheTensor.
         for layer_name, kv_cache_tuple in kv_caches.items():
             layer_idx = layer_name_to_idx[layer_name]
-            for single_kv_cache in self._as_kv_cache_tuple(kv_cache_tuple):
+            for single_kv_cache in self._as_transfer_kv_cache_tuple(kv_cache_tuple):
                 tensor_num_blocks = single_kv_cache.shape[0]
                 block_size_scale = tensor_num_blocks // self.num_blocks
                 block_shape = single_kv_cache.shape[1:]
@@ -2757,6 +2903,42 @@ class MooncakeConnectorWorker:
             # logical tensor level but merge registration ranges by underlying
             # storage to avoid exceeding the HCCL per-process region limit.
             register_regions = collect_storage_merged_register_regions(kv_caches)
+
+        from vllm_ascend.utils import is_c4_hybrid_kv_quant
+
+        c4_sink_base_addr = 0
+        c4_sink_slot_bytes = 0
+        c4_tail_base_addr = 0
+        c4_tail_slot_bytes = 0
+        self._c4_alloc = None
+        self._c4_side_arena = None
+        if is_c4_hybrid_kv_quant(self.vllm_config):
+            from vllm_ascend.attention.attention_c4_hybrid_mxfp import ensure_c4_hybrid_side_state
+
+            side_state = ensure_c4_hybrid_side_state(self.vllm_config, kv_caches)
+            if side_state is not None:
+                self._c4_alloc, self._c4_side_arena = side_state
+                c4_sink_base_addr = self._c4_side_arena.sink_base_ptr
+                c4_sink_slot_bytes = self._c4_side_arena.sink_req_slot_bytes
+                c4_tail_base_addr = self._c4_side_arena.tail_base_ptr
+                c4_tail_slot_bytes = self._c4_side_arena.tail_req_slot_bytes
+                register_regions = RegisterRegions(
+                    ptrs=[*register_regions.ptrs, c4_sink_base_addr, c4_tail_base_addr],
+                    lengths=[
+                        *register_regions.lengths,
+                        self._c4_side_arena.sink_reg_bytes,
+                        self._c4_side_arena.tail_reg_bytes,
+                    ],
+                )
+                logger.info(
+                    "Registered C4 hybrid BF16 side arenas: sink=(0x%x, %d B, slot=%d B) tail=(0x%x, %d B, slot=%d B)",
+                    c4_sink_base_addr,
+                    self._c4_side_arena.sink_reg_bytes,
+                    c4_sink_slot_bytes,
+                    c4_tail_base_addr,
+                    self._c4_side_arena.tail_reg_bytes,
+                    c4_tail_slot_bytes,
+                )
 
         validate_register_region_count(register_regions)
         global_te.register_buffer(register_regions.ptrs, register_regions.lengths)
@@ -2787,6 +2969,10 @@ class MooncakeConnectorWorker:
             block_strides=self.block_stride_per_addr,
             local_ip=get_ip(),
             handshake_port=self.handshake_port,
+            c4_sink_base_addr=c4_sink_base_addr,
+            c4_sink_slot_bytes=c4_sink_slot_bytes,
+            c4_tail_base_addr=c4_tail_base_addr,
+            c4_tail_slot_bytes=c4_tail_slot_bytes,
         )
         self.xfer_handshake_metadata = metadata
 
@@ -2803,6 +2989,7 @@ class MooncakeConnectorWorker:
                 ready_event,
                 self.kv_caches,
                 self.pcp_rank,
+                self._c4_alloc,
             )
             self.kv_send_thread.start()
         else:
@@ -2825,6 +3012,7 @@ class MooncakeConnectorWorker:
                 self.kv_group2layeridx,
                 self.block_size_scale,
                 self._mixed_attention_pool,
+                self._c4_side_arena,
             )
             self.kv_recv_thread.start()
         start_wait_time = time.time()
@@ -2850,6 +3038,13 @@ class MooncakeConnectorWorker:
             if self.kv_role == "kv_consumer"
             else set()
         )
+        c4_alloc = getattr(self, "_c4_alloc", None)
+        c4_recv_pinned = getattr(self, "_c4_recv_pinned", None)
+        if c4_alloc is not None and c4_recv_pinned and done_recving:
+            for req_id in done_recving:
+                pinned = c4_recv_pinned.pop(req_id, None)
+                if pinned is not None:
+                    c4_alloc.unpin_after_recv(*pinned)
         if self.tp_rank == 0:
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
@@ -2979,14 +3174,24 @@ class MooncakeConnectorWorker:
 
         remote_block_size = meta.remote_block_size or self.block_size
 
-        # kernel_size is the shared (P==D) granularity; remote_scale is derived from it.
+        # Respect per-group block_size for heterogeneous HMA layouts (e.g. [512, 256, 256, 256]).
+        kv_cfg = getattr(self, "kv_cache_config", None)
+        if kv_cfg is not None and kv_cache_group_id < len(kv_cfg.kv_cache_groups):
+            group_block_size = kv_cfg.kv_cache_groups[kv_cache_group_id].kv_cache_spec.block_size
+        else:
+            group_block_size = self.block_size
         local_scale = self._get_kernel_block_scale(layer_indices)
-        kernel_size = self.block_size // local_scale
-        assert remote_block_size % kernel_size == 0, (
-            f"remote_block_size({remote_block_size}) not divisible by kernel_size({kernel_size})"
+        kernel_size = group_block_size // local_scale
+        remote_group_block_size = (
+            group_block_size
+            if remote_block_size == self.block_size
+            else (remote_block_size * group_block_size // self.block_size)
+        )
+        assert remote_group_block_size % kernel_size == 0, (
+            f"remote_group_block_size({remote_group_block_size}) not divisible by kernel_size({kernel_size})"
         )
 
-        remote_scale = remote_block_size // kernel_size
+        remote_scale = remote_group_block_size // kernel_size
         if getattr(self, "_mixed_attention_pool", False) and group_spec["kv_cache_spec_type"] == "SlidingWindowSpec":
             # P sends a clipped tail. SWA can need pages before the dense hit.
             # Prefix offsets are absolute prompt
@@ -3941,6 +4146,53 @@ class MooncakeConnectorWorker:
             if self.kv_recv_thread is not None:
                 self.kv_recv_thread.task_tracker.add_req_to_process(req_id)
 
+        c4_alloc_batch = getattr(self, "_c4_alloc", None)
+        c4_side_transfer_by_req: dict[str, tuple[int, int, int, int]] = {}
+        if c4_alloc_batch is not None and metadata.requests:
+            full_bs_c4 = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
+            c4_arena_c4 = getattr(self, "_c4_side_arena", None)
+            c4_sink_c4 = int(getattr(c4_arena_c4, "sink_tokens", 16))
+            c4_tail_c4 = int(getattr(c4_arena_c4, "tail_tokens", 128))
+            c4_req_keys: list[tuple[str, int, int]] = []
+            c4_batch_items: list[tuple[int, int, bool]] = []
+            for req_id, meta in metadata.requests.items():
+                if meta.do_virtual:
+                    continue
+                if (
+                    meta.local_full_block_ids
+                    and len(meta.local_full_block_ids[0]) > 0
+                    and meta.remote_block_ids
+                    and len(meta.remote_block_ids[0]) > 0
+                ):
+                    prompt_len = meta.num_computed_tokens + meta.num_external_tokens
+                    need_tail = (c4_tail_c4 > 0) and (prompt_len > c4_sink_c4)
+                    num_full_prompt_blks = math.ceil(prompt_len / full_bs_c4) if prompt_len > 0 else 0
+                    local_full_g0 = meta.local_full_block_ids[0]
+                    remote_g0 = meta.remote_block_ids[0]
+                    local_pblk0 = int(local_full_g0[0])
+                    remote_pblk0 = int(remote_g0[0])
+                    if (
+                        need_tail
+                        and 0 < num_full_prompt_blks <= len(local_full_g0)
+                        and num_full_prompt_blks <= len(remote_g0)
+                    ):
+                        local_pblk_last = int(local_full_g0[num_full_prompt_blks - 1])
+                        remote_pblk_last = int(remote_g0[num_full_prompt_blks - 1])
+                    else:
+                        local_pblk_last = -1
+                        remote_pblk_last = -1
+                    c4_req_keys.append((req_id, remote_pblk0, remote_pblk_last))
+                    c4_batch_items.append((local_pblk0, local_pblk_last, need_tail))
+            if c4_batch_items:
+                c4_slots = c4_alloc_batch.alloc_and_pin_for_recv_batch(c4_batch_items)
+                for (req_id, remote_pblk0, remote_pblk_last), (dst_ss, dst_ts) in zip(c4_req_keys, c4_slots):
+                    if dst_ss > 0 or dst_ts > 0:
+                        prev = self._c4_recv_pinned.pop(req_id, None)
+                        if prev is not None:
+                            c4_alloc_batch.unpin_after_recv(*prev)
+                        self._c4_recv_pinned[req_id] = (dst_ss, dst_ts)
+                        c4_side_transfer_by_req[req_id] = (remote_pblk0, remote_pblk_last, dst_ss, dst_ts)
+
         for req_id, meta in metadata.requests.items():
             if meta.do_virtual:
                 if self.kv_recv_thread is not None:
@@ -3981,6 +4233,8 @@ class MooncakeConnectorWorker:
                 meta.remote_pcp_size,
                 meta.remote_dcp_size,
             )
+
+            c4_side_transfer_primary: tuple[int, int, int, int] | None = c4_side_transfer_by_req.get(req_id)
 
             for shard_idx, remote_ports in enumerate(remote_handshake_port_list):
                 for remote_tp_offset, remote_handshake_port in enumerate(remote_ports):
@@ -4034,6 +4288,9 @@ class MooncakeConnectorWorker:
                         remote_block_size=meta.remote_block_size,
                         local_block_ids_replicate_k=local_block_ids_replicate_k_for_port,
                         remote_block_ids_replicate_k=remote_block_ids_replicate_k_for_port,
+                        c4_side_transfer=(
+                            c4_side_transfer_primary if (shard_idx == 0 and remote_tp_offset == 0) else None
+                        ),
                     )
 
         if self.kv_send_thread is not None and self.dcp_size == 1:

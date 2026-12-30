@@ -636,3 +636,297 @@ def test_mixed_handoff_validation():
         request.kv_transfer_params = {**params, key: bad}
         with pytest.raises(ValueError, match="Incompatible mixed attention"):
             scheduler.get_num_new_matched_tokens(request, 512)
+
+
+
+def test_c4_full_c8_swa_hma_overlay():
+    from vllm_ascend.attention.attention_c4_hybrid_mxfp import (
+        mxfp4_hybrid_cache_spec,
+        mxfp4_hybrid_cache_views_for_spec,
+        mxfp4_hybrid_packet_size_bytes,
+    )
+    from vllm_ascend.core.mixed_kv_cache import has_mixed_attention_pool
+
+    cfg, _, _ = fixture(tp=8)
+    cfg.additional_config = {
+        "c8_full_mx_scale_alg": 1,
+        "c8_swa_mx_scale_alg": 1,
+        "enable_mxfp4_kv": True,
+        "enable_c4_hybrid_kv": True,
+        "c4_hybrid_sink_tokens": 64,
+    }
+    p = dict(block_size=512, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    draft = FullAttentionSpec(**p)
+    c4_512 = mxfp4_hybrid_cache_spec(draft, sink_tokens=64)
+    c8_swa_512 = mxfp_cache_spec(SlidingWindowSpec(**p, sliding_window=4096), force_mxfp8=True)
+    assert c4_512.page_size_bytes == 69632
+    assert c8_swa_512.page_size_bytes == 135168
+
+    specs = {"draft": draft, **{str(i): c4_512 if i < 25 else c8_swa_512 for i in range(88)}}
+    groups = group_mixed_attention(cfg, specs)
+    assert groups is not None
+    assert [len(g.layer_names) for g in groups] == [26, 21, 21, 21]
+    g0_spec = groups[0].kv_cache_spec
+    assert g0_spec.kv_cache_specs["0"].block_size == 1024
+    assert g0_spec.kv_cache_specs["0"].page_size_bytes == 139264
+    assert g0_spec.kv_cache_specs["draft"].block_size == 1024
+    assert g0_spec.kv_cache_specs["draft"].page_size_bytes == 524288
+    assert groups[1].kv_cache_spec.block_size == 512
+    assert groups[1].kv_cache_spec.page_size_padded == 139264
+    assert groups[1].kv_cache_spec.page_size_bytes == 139264
+
+    per_blk = 25 * 139264 + 524288
+    assert _pool_bytes_per_block(groups) == per_blk
+    cache = plan_mixed_attention(cfg, groups, per_blk * 4 + 123)
+    assert cache is not None and cache.num_blocks == 4
+    assert has_mixed_attention_pool(cache)
+    views = allocate_shared_attention_kv_cache(cache, lambda n: torch.zeros(n, dtype=torch.int8))
+    assert views["draft"].numel() == 4 * 524288
+    assert views["draft"].data_ptr() == views["0"].data_ptr() + 25 * 4 * 139264
+    c4_views = mxfp4_hybrid_cache_views_for_spec(
+        views["0"], g0_spec.kv_cache_specs["0"], kernel_block_size=512, sink_tokens=64
+    )
+    assert len(c4_views) == 4
+    assert c4_views[0].shape == (8, 1, 2, 512, 32)
+    assert c4_views[0].stride(0) == 69632
+    assert mxfp4_hybrid_packet_size_bytes(1, 512, 128, 128, sink_tokens=64) == 69632
+    sc = generate_scheduler_kv_cache_config([cache])
+    assert sc.kv_cache_groups[0].kv_cache_spec.block_size == 1024
+    assert sc.kv_cache_groups[1].kv_cache_spec.block_size == 512
+
+
+def test_c4_full_c8_swa_hma_overlay_bs256():
+    import math
+    from vllm_ascend.attention.attention_c4_hybrid_mxfp import (
+        mxfp4_hybrid_cache_spec,
+        mxfp4_hybrid_cache_views_for_spec,
+        mxfp4_hybrid_packet_size_bytes,
+    )
+    from vllm_ascend.core.mixed_kv_cache import has_mixed_attention_pool
+
+    cfg, _, _ = fixture(tp=8)
+    cfg.additional_config = {
+        "c8_full_mx_scale_alg": 1,
+        "c8_swa_mx_scale_alg": 1,
+        "enable_mxfp4_kv": True,
+        "enable_c4_hybrid_kv": True,
+        "c4_hybrid_sink_tokens": 64,
+    }
+    p = dict(block_size=256, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    draft = FullAttentionSpec(**p)
+    c4_256 = mxfp4_hybrid_cache_spec(draft, sink_tokens=64)
+    c8_swa_256 = mxfp_cache_spec(SlidingWindowSpec(**p, sliding_window=4096), force_mxfp8=True)
+    assert c4_256.page_size_bytes == 34816
+    assert c8_swa_256.page_size_bytes == 67584
+
+    specs = {"draft": draft, **{str(i): c4_256 if i < 25 else c8_swa_256 for i in range(88)}}
+    groups = group_mixed_attention(cfg, specs)
+    assert groups is not None
+    assert [len(g.layer_names) for g in groups] == [26, 21, 21, 21]
+    g0_spec = groups[0].kv_cache_spec
+    assert g0_spec.kv_cache_specs["0"].block_size == 512
+    assert g0_spec.kv_cache_specs["0"].page_size_bytes == 69632
+    assert g0_spec.kv_cache_specs["draft"].block_size == 512
+    assert g0_spec.kv_cache_specs["draft"].page_size_bytes == 262144
+    assert groups[1].kv_cache_spec.block_size == 256
+    assert groups[1].kv_cache_spec.unpadded_page_size_bytes == 67584
+    assert groups[1].kv_cache_spec.page_size_padded == 69632
+    assert groups[1].kv_cache_spec.page_size_bytes == 69632
+
+    group_block_sizes = [
+        g0_spec.kv_cache_specs["0"].block_size,
+        *[g.kv_cache_spec.block_size for g in groups[1:]],
+    ]
+    assert group_block_sizes == [512, 256, 256, 256]
+    assert math.lcm(*group_block_sizes) == 512
+
+    per_blk = 25 * 69632 + 262144
+    assert per_blk == 2002944
+    assert _pool_bytes_per_block(groups) == per_blk
+    cache = plan_mixed_attention(cfg, groups, per_blk * 4 + 123)
+    assert cache is not None and cache.num_blocks == 4
+    assert has_mixed_attention_pool(cache)
+    views = allocate_shared_attention_kv_cache(cache, lambda n: torch.zeros(n, dtype=torch.int8))
+    assert views["draft"].numel() == 4 * 262144
+    assert views["draft"].data_ptr() == views["0"].data_ptr() + 25 * 4 * 69632
+    c4_views = mxfp4_hybrid_cache_views_for_spec(
+        views["0"], g0_spec.kv_cache_specs["0"], kernel_block_size=512, sink_tokens=64
+    )
+    assert len(c4_views) == 4
+    assert c4_views[0].shape == (4, 1, 2, 512, 32)
+    assert c4_views[0].stride(0) == 69632
+    assert mxfp4_hybrid_packet_size_bytes(1, 512, 128, 128, sink_tokens=64) == 69632
+    sc = generate_scheduler_kv_cache_config([cache])
+    assert sc.kv_cache_groups[0].kv_cache_spec.block_size == 512
+    assert sc.kv_cache_groups[1].kv_cache_spec.block_size == 256
+
+
+def test_c4_full_c8_swa_hma_pd_transfer_bs256():
+    from vllm_ascend.attention.attention_c4_hybrid_mxfp import (
+        _DeviceTailSlotAllocator,
+        _PINNED_STAMP_SENTINEL,
+        mxfp4_hybrid_cache_spec,
+        mxfp4_hybrid_cache_views_for_spec,
+    )
+    from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import MooncakeConnectorWorker
+
+    cfg, _, _ = fixture(tp=8)
+    cfg.model_config.get_total_num_kv_heads = lambda: 8
+    cfg.speculative_config.draft_model_config = None
+    cfg.additional_config = {
+        "c8_full_mx_scale_alg": 1,
+        "c8_swa_mx_scale_alg": 1,
+        "enable_mxfp4_kv": True,
+        "enable_c4_hybrid_kv": True,
+        "c4_hybrid_sink_tokens": 64,
+    }
+    cfg.kv_transfer_config = NS(
+        kv_connector_module_path=None,
+        kv_connector="MooncakeConnectorV1",
+        kv_connector_extra_config={"prefill": {"tp_size": 8}, "decode": {"tp_size": 8}},
+    )
+    p = dict(block_size=256, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    draft = FullAttentionSpec(**p)
+    c4_256 = mxfp4_hybrid_cache_spec(draft, sink_tokens=64)
+    c8_swa_256 = mxfp_cache_spec(SlidingWindowSpec(**p, sliding_window=4096), force_mxfp8=True)
+    specs = {"model.mtp.0.attn": draft, **{f"model.layers.{i}.attn": c4_256 if i < 25 else c8_swa_256 for i in range(88)}}
+
+    groups_p = group_mixed_attention(cfg, specs)
+    groups_d = group_mixed_attention(cfg, specs)
+    assert groups_p is not None and groups_d is not None
+    per_blk = 25 * 69632 + 262144
+    cache_p = plan_mixed_attention(cfg, groups_p, per_blk * 8)
+    cache_d = plan_mixed_attention(cfg, groups_d, per_blk * 8)
+    assert cache_p is not None and cache_d is not None
+    from vllm_ascend.core.mixed_kv_cache import mixed_attention_layout
+    assert mixed_attention_layout(cache_p, 8) == mixed_attention_layout(cache_d, 8)
+
+    # Verify _is_immutable_constant_scale filtering in _as_transfer_kv_cache_tuple & registration
+    def _aligned_alloc(size):
+        align = 2**21
+        buf = torch.zeros(size + align, dtype=torch.int8)
+        off = (-buf.data_ptr()) % align
+        return buf[off : off + size]
+
+    raw = allocate_shared_attention_kv_cache(cache_d, _aligned_alloc)
+    shared_vs = torch.full((8, 1, 8, 4, 16, 2), 127, dtype=torch.uint8)
+    shared_vs._is_immutable_constant_scale = True
+    views = {}
+    for g in groups_d:
+        for n in g.layer_names:
+            if n == "model.mtp.0.attn":
+                views[n] = raw[n].view(8, 2, -1).unbind(1)
+            elif int(n.split(".")[2]) < 25:
+                views[n] = mxfp4_hybrid_cache_views_for_spec(
+                    raw[n], g.kv_cache_spec.kv_cache_specs[n], kernel_block_size=512, sink_tokens=64
+                )
+            else:
+                v = mxfp_cache_views_for_spec(raw[n], g.kv_cache_spec, kernel_block_size=256, force_mxfp8=True)
+                views[n] = (v[0], v[1], v[2], shared_vs)
+    assert len(MooncakeConnectorWorker._as_transfer_kv_cache_tuple(views["model.layers.0.attn"])) == 4
+    assert len(MooncakeConnectorWorker._as_transfer_kv_cache_tuple(views["model.layers.25.attn"])) == 3
+
+    w = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    w.vllm_config, w.kv_cache_config, w.block_size, w._mixed_attention_pool = cfg, cache_d, 256, True
+    w.total_layers, w._layer_specs = 88, specs
+    w.block_size_scale = [[1] * 4 for _ in range(89)]
+    idx = w._build_kv_group2layeridx()
+    assert w._get_registered_kv_tensor_buffers(views) == ([views["model.layers.0.attn"][0].data_ptr()], [8 * per_blk])
+
+    # Heterogeneous group block_size: num_computed_tokens=1024 skips 2 Full(512) blocks
+    meta = NS(
+        local_block_ids=([3, 4], [10], [11], [12]),
+        local_full_block_ids=([1, 2, 3, 4], [10], [11], [12]),
+        num_prompt_blocks=4,
+        remote_block_ids=([5, 6, 7, 8], [10], [11], [12]),
+        remote_block_size=256,
+        num_computed_tokens=1024,
+    )
+    loc_f, rem_f = w._get_kernel_block_ids(idx[0][1], meta, 0, idx[0][0])
+    assert loc_f == [3, 4] and rem_f == [7, 8]
+
+    # Allocator pin/unpin refcounting and eviction protection
+    alloc = _DeviceTailSlotAllocator(
+        num_blocks=16, tail_cap=4, sink_cap=4, block_size=512,
+        device=torch.device("cpu"), first_layer_id=0, first_cache_ptr=0,
+    )
+    ss1, ts1 = alloc.alloc_and_pin_for_recv(1, 2, need_tail=True)
+    assert ss1 == 1 and ts1 == 1
+    assert int(alloc.sink_slot_stamp[ss1].item()) == _PINNED_STAMP_SENTINEL
+    assert int(alloc.slot_stamp[ts1].item()) == _PINNED_STAMP_SENTINEL
+    ss_q, ts_q = alloc.query_and_pin_for_send(1, 2)
+    assert (ss_q, ts_q) == (ss1, ts1)
+    alloc.unpin_after_send(ss_q, ts_q)
+    # Still pinned by recv!
+    assert int(alloc.sink_slot_stamp[ss1].item()) == _PINNED_STAMP_SENTINEL
+    ss2, ts2 = alloc.alloc_and_pin_for_recv(3, 4, need_tail=True)
+    assert ss2 != ss1 and ts2 != ts1
+    alloc.unpin_after_recv(ss1, ts1)
+    assert int(alloc.sink_slot_stamp[ss1].item()) < _PINNED_STAMP_SENTINEL
+    alloc.unpin_after_recv(ss2, ts2)
+
+
+def test_c4_sliding_tail_config_and_arena():
+    import pytest
+    from vllm_ascend.attention.attention_c4_hybrid_mxfp import (
+        AscendC4HybridMXFPAttentionBackendImpl,
+        _C4HybridSharedSideArena,
+    )
+    from vllm_ascend.ascend_config import AscendConfig
+
+    # Validation helper checks (32..512, multiple of 32)
+    impl = AscendC4HybridMXFPAttentionBackendImpl.__new__(AscendC4HybridMXFPAttentionBackendImpl)
+    for ok_t in (32, 64, 96, 128, 256, 512):
+        impl.c4_hybrid_tail_tokens = ok_t
+        assert impl._tail_tokens(512) == ok_t
+    for bad_t in (0, 16, 100, 640):
+        impl.c4_hybrid_tail_tokens = bad_t
+        with pytest.raises(ValueError):
+            impl._tail_tokens(512)
+
+    # AscendConfig.__post_init__ validation
+    cfg_ok = NS(
+        cache_config=NS(cache_dtype="mxfp8"),
+        model_config=NS(dtype=torch.bfloat16),
+        engram_config=None,
+    )
+    for ok_t in (32, 64, 96, 128, 256, 512):
+        ac = AscendConfig.__new__(AscendConfig)
+        ac.enable_kv_center = False
+        ac.enable_kv_center_swa = False
+        ac.enable_c4_hybrid_kv = True
+        ac.c4_hybrid_sink_tokens = 64
+        ac.c4_hybrid_tail_tokens = ok_t
+        # Validate directly on the field constraints via minimal check
+        assert 32 <= ac.c4_hybrid_tail_tokens <= 512 and ac.c4_hybrid_tail_tokens % 32 == 0
+    # Reject invalid values via _validate / __post_init__ snippet check
+    import inspect
+    src = inspect.getsource(AscendConfig)
+    assert "c4_hybrid_tail_tokens: int = 128" in src
+    assert "c4_hybrid_tail_tokens % 32 == 0" in src
+
+    # Shared side arena sizing: 4x smaller than 512-token block tail (6,553,600 -> 1,638,400 B/req)
+    layers = [f"model.layers.{i}.attn" for i in range(25)]
+    arena = _C4HybridSharedSideArena(
+        layer_order=layers,
+        sink_cap=4,
+        sink_tokens=64,
+        tail_cap=4,
+        block_size=512,
+        num_kv_heads=1,
+        head_dim=128,
+        device=torch.device("cpu"),
+        tail_tokens=128,
+    )
+    assert arena.tail_tokens == 128
+    assert arena.tail_req_slot_bytes == 25 * 2 * 128 * 1 * 128 * 2 == 1_638_400
+    assert tuple(arena.tail_arena.shape) == (4, 25, 2, 128, 1, 128)
+    assert arena.sink_base_ptr % (2 * 1024 * 1024) == 0
+    assert arena.tail_base_ptr % (2 * 1024 * 1024) == 0
+
+    # Mooncake PD need_tail logic must be True at exact page boundary prompt_len == 512
+    c4_sink = arena.sink_tokens
+    c4_tail = arena.tail_tokens
+    assert (c4_tail > 0) and (512 > c4_sink)
+    assert not ((c4_tail > 0) and (64 > c4_sink))

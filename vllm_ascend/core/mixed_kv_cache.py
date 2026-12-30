@@ -3,6 +3,7 @@
 
 import hashlib
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -22,6 +23,57 @@ from vllm_ascend.utils import enable_sfa, model_uses_kpool_indexer
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+
+def _is_c4_full_c8_swa(
+    cfg: "VllmConfig",
+    mx: FullAttentionSpec,
+    window: SlidingWindowSpec,
+    bf: FullAttentionSpec,
+) -> bool:
+    extra = getattr(cfg, "additional_config", None) or {}
+    if not extra.get("enable_c4_hybrid_kv"):
+        return False
+    sink_tokens = int(extra.get("c4_hybrid_sink_tokens", 16))
+    if window.block_size <= 0 or mx.block_size not in (window.block_size, window.block_size * 2):
+        return False
+    if bf.block_size != mx.block_size or bf.state_content_bytes is not None:
+        return False
+    if mx.page_size_padded is not None or bf.page_size_padded is not None:
+        return False
+    from vllm_ascend.attention.attention_c4_hybrid_mxfp import mxfp4_hybrid_cache_spec
+    from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_spec
+
+    try:
+        expected_mx = mxfp4_hybrid_cache_spec(bf, sink_tokens=sink_tokens)
+        expected_c4_2x = mxfp4_hybrid_cache_spec(
+            replace(bf, block_size=window.block_size * 2),
+            sink_tokens=sink_tokens,
+        )
+        base_swa = SlidingWindowSpec(
+            block_size=window.block_size,
+            num_kv_heads=window.num_kv_heads,
+            head_size=window.head_size,
+            head_size_v=window.head_size_v,
+            dtype=torch.bfloat16,
+            sliding_window=window.sliding_window,
+        )
+        expected_swa = mxfp_cache_spec(base_swa, force_mxfp8=True)
+    except ValueError:
+        return False
+    if mx.page_size_bytes != expected_mx.page_size_bytes:
+        return False
+    if expected_c4_2x.page_size_bytes < expected_swa.page_size_bytes:
+        return False
+    if mx.block_size == window.block_size:
+        return (
+            window.page_size_padded is None
+            and window.page_size_bytes == expected_swa.page_size_bytes
+        )
+    return (
+        window.page_size_padded == expected_c4_2x.page_size_bytes
+        and window.unpadded_page_size_bytes == expected_swa.page_size_bytes
+    )
 
 
 def can_share_mixed_attention(cfg: "VllmConfig", specs: Sequence[KVCacheSpec]) -> bool:
@@ -65,17 +117,23 @@ def can_share_mixed_attention(cfg: "VllmConfig", specs: Sequence[KVCacheSpec]) -
     ):
         return False
     if any(
-        s.block_size != mx.block_size
-        or s.num_kv_heads != mx.num_kv_heads
+        s.num_kv_heads != mx.num_kv_heads
         or s.head_size != mx.head_size
         or s.head_size_v != mx.head_size
-        or s.page_size_padded is not None
         or s.tokens_per_state != 1
         or s.num_head_slots is not None
         for s in (mx, window, bf)
     ):
         return False
-    if bf.state_content_bytes is not None or mx.block_size <= 0 or mx.head_size <= 0:
+    if mx.block_size <= 0 or mx.head_size <= 0:
+        return False
+
+    if extra.get("enable_c4_hybrid_kv"):
+        return _is_c4_full_c8_swa(cfg, mx, window, bf)
+
+    if any(s.block_size != mx.block_size or s.page_size_padded is not None for s in (mx, window, bf)):
+        return False
+    if bf.state_content_bytes is not None:
         return False
 
     # Lazy import: the MXFP backend loads torch_npu and attention plugins.
@@ -89,20 +147,30 @@ def can_share_mixed_attention(cfg: "VllmConfig", specs: Sequence[KVCacheSpec]) -
 
 
 def group_mixed_attention(cfg: "VllmConfig", specs: Mapping[str, KVCacheSpec]) -> list[KVCacheGroupSpec] | None:
-    """Share full block IDs across formats and balance SWA over the MXFP8 slots."""
+    """Share full block IDs across formats and balance SWA over the MX/C4 slots."""
     if not can_share_mixed_attention(cfg, list(specs.values())):
         return None
+    extra = getattr(cfg, "additional_config", None) or {}
     full = {n: s for n, s in specs.items() if type(s) is FullAttentionSpec and s.dtype == torch.float8_e4m3fn}
     slots = len(full)
+    dense = {n: s for n, s in specs.items() if s.dtype == torch.bfloat16}
+    swa = [n for n, s in specs.items() if type(s) is SlidingWindowSpec]
+    swa_spec = specs[swa[0]]
+    mx_spec = next(iter(full.values()))
+    if extra.get("enable_c4_hybrid_kv") and mx_spec.block_size == swa_spec.block_size:
+        new_bs = mx_spec.block_size * 2
+        full = {n: replace(s, block_size=new_bs) for n, s in full.items()}
+        dense = {n: replace(s, block_size=new_bs) for n, s in dense.items()}
+        c4_2x_page = next(iter(full.values())).page_size_bytes
+        swa_spec = replace(swa_spec, page_size_padded=c4_2x_page)
     # The scheduler uses the first full spec as its representative.
-    full.update((n, s) for n, s in specs.items() if s.dtype == torch.bfloat16)
+    full.update(dense)
     mixed = UniformTypeKVCacheSpecs.from_specs(full)
     if mixed is None:
         return None
-    swa = [n for n, s in specs.items() if type(s) is SlidingWindowSpec]
     count = cdiv(len(swa), slots)
     return [KVCacheGroupSpec(list(full), mixed)] + [
-        KVCacheGroupSpec(swa[i::count], specs[swa[0]]) for i in range(count)
+        KVCacheGroupSpec(swa[i::count], swa_spec) for i in range(count)
     ]
 
 

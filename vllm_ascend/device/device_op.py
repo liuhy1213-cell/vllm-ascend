@@ -942,6 +942,10 @@ class BaseDeviceAdaptor:
         return fused_gdn_gating_patch(A_log, a, b, dt_bias)
 
     @staticmethod
+    def precompute_rope_cos_sin(cos_sin_cache, positions):
+        return None
+
+    @staticmethod
     def split_qkv_rmsnorm_rope(
         input,
         q_weight,
@@ -954,6 +958,7 @@ class BaseDeviceAdaptor:
         k_bias,
         cos_sin_cache,
         positions,
+        cos_sin_precomputed=None,
     ):
         results = torch.ops.vllm.qkv_rmsnorm_rope(
             input=input,
@@ -1229,13 +1234,11 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             k_group=k_group,
             group_count=group_count,
             group_select_mode=group_select_mode,
-            renorm=0,
+            renorm=renorm,
             norm_type=norm_type,
             routed_scaling_factor=routed_scaling_factor,
             eps=eps,
         )
-        if norm_type == 0 and renorm == 1:
-            topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
 
         return topk_weights, topk_ids.to(torch.int32), out
 
@@ -1947,6 +1950,13 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return fused_gdn_gating_patch(A_log, a, b, dt_bias)
 
     @staticmethod
+    def precompute_rope_cos_sin(cos_sin_cache, positions):
+        return torch.ops.vllm.precompute_rope_cos_sin(
+            cos_sin_cache=cos_sin_cache,
+            positions=positions,
+        )
+
+    @staticmethod
     def split_qkv_rmsnorm_rope(
         input,
         q_weight,
@@ -1959,7 +1969,21 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         k_bias,
         cos_sin_cache,
         positions,
+        cos_sin_precomputed=None,
     ):
+        if cos_sin_precomputed is not None:
+            return torch.ops.vllm.qkv_rmsnorm_rope_simt_precomputed(
+                input=input,
+                cos_sin_precomputed=cos_sin_precomputed,
+                q_weight=q_weight,
+                k_weight=k_weight,
+                q_hidden_size=q_hidden_size,
+                kv_hidden_size=kv_hidden_size,
+                head_dim=head_dim,
+                eps=eps,
+                q_bias=q_bias,
+                k_bias=k_bias,
+            )
         results = torch.ops.vllm.qkv_rmsnorm_rope_simt(
             input=input,
             q_weight=q_weight,
