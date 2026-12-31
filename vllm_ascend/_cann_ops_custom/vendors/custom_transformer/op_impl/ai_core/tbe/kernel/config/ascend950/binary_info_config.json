@@ -1,0 +1,358 @@
+{
+  "Mxfp4FlashAttn": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "q",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "k",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "v",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "q_descale",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "k_descale",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "v_descale",
+          "index": 5,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "p_scale",
+          "index": 7,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens_q",
+          "index": 8,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens_kv",
+          "index": 9,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "seqused_q",
+          "index": 10,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "seqused_kv",
+          "index": 11,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "sinks",
+          "index": 12,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "attn_mask",
+          "index": 13,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "metadata",
+          "index": 14,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "q_residual",
+          "index": 15,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "q_residual_descale",
+          "index": 16,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "attn_out",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "softmax_lse",
+          "index": 1,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "quant_mode"
+        },
+        {
+          "name": "softmax_scale"
+        },
+        {
+          "name": "mask_mode"
+        },
+        {
+          "name": "win_left"
+        },
+        {
+          "name": "win_right"
+        },
+        {
+          "name": "max_seqlen_q"
+        },
+        {
+          "name": "max_seqlen_kv"
+        },
+        {
+          "name": "layout_q"
+        },
+        {
+          "name": "layout_q_descale"
+        },
+        {
+          "name": "layout_kv"
+        },
+        {
+          "name": "layout_out"
+        },
+        {
+          "name": "return_softmax_lse"
+        },
+        {
+          "name": "p_scale_mode"
+        },
+        {
+          "name": "kv_skip_prefix"
+        },
+        {
+          "name": "kv_tail_align"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "Mxfp4FlashAttn/d=0,p=1/40,2/40,2/40,2/37,2/37,2/37,2/27,2",
+          "Mxfp4FlashAttn/d=0,p=0/40,2/40,2/40,2/37,2/37,2/37,2/27,2",
+          "Mxfp4FlashAttn/d=1,p=1/40,2/40,2/40,2/37,2/37,2/37,2/27,2",
+          "Mxfp4FlashAttn/d=1,p=0/40,2/40,2/40,2/37,2/37,2/37,2/27,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/mxfp4_flash_attn/Mxfp4FlashAttn_a43ac45ddd4d7915995deff341bdf1a8.o",
+        "jsonPath": "ascend950/mxfp4_flash_attn/Mxfp4FlashAttn_a43ac45ddd4d7915995deff341bdf1a8.json"
+      }
+    ]
+  },
+  "QkvRotateQuantCache": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "q",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "k",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "v",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "qk_rotation_t",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "reciprocal",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "v_scales",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "slots",
+          "index": 6,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "v_rotation_t",
+          "index": 7,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "k_smooth",
+          "index": 8,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "q_packed",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "q_scales",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "k_cache",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "v_cache",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "k_scale_cache",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "v_scale_cache",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "q_res_packed",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "q_res_scales",
+          "index": 7,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "n2tgd"
+        },
+        {
+          "name": "cache_layout"
+        },
+        {
+          "name": "page_tokens"
+        },
+        {
+          "name": "num_pages"
+        },
+        {
+          "name": "page_stride_bytes"
+        },
+        {
+          "name": "write_v_scale"
+        },
+        {
+          "name": "kv_mode"
+        },
+        {
+          "name": "k_scale_search"
+        },
+        {
+          "name": "dual_residual_q"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "QkvRotateQuantCache/d=0,p=1/27,2/27,2/27,2/27,2/27,2/9,2/4,2/4,2/4,2/4,2/4,2",
+          "QkvRotateQuantCache/d=0,p=0/27,2/27,2/27,2/27,2/27,2/9,2/4,2/4,2/4,2/4,2/4,2",
+          "QkvRotateQuantCache/d=1,p=1/27,2/27,2/27,2/27,2/27,2/9,2/4,2/4,2/4,2/4,2/4,2",
+          "QkvRotateQuantCache/d=1,p=0/27,2/27,2/27,2/27,2/27,2/9,2/4,2/4,2/4,2/4,2/4,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/qkv_rotate_quant_cache/QkvRotateQuantCache_4ead9211bdf709ae90503118b2d17c0f.o",
+        "jsonPath": "ascend950/qkv_rotate_quant_cache/QkvRotateQuantCache_4ead9211bdf709ae90503118b2d17c0f.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "QkvRotateQuantCache/d=0,p=1/27,2/27,2/27,2/27,2/27,2/3,2/4,2/4,2/4,2/4,2/4,2",
+          "QkvRotateQuantCache/d=0,p=0/27,2/27,2/27,2/27,2/27,2/3,2/4,2/4,2/4,2/4,2/4,2",
+          "QkvRotateQuantCache/d=1,p=1/27,2/27,2/27,2/27,2/27,2/3,2/4,2/4,2/4,2/4,2/4,2",
+          "QkvRotateQuantCache/d=1,p=0/27,2/27,2/27,2/27,2/27,2/3,2/4,2/4,2/4,2/4,2/4,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/qkv_rotate_quant_cache/QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd.o",
+        "jsonPath": "ascend950/qkv_rotate_quant_cache/QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd.json"
+      }
+    ]
+  }
+}

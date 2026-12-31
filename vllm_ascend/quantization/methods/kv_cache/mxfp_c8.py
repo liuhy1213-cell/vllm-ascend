@@ -1,7 +1,11 @@
+import os
+
 import torch
+from vllm.logger import logger
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 
 from ..base import AscendAttentionScheme
@@ -50,6 +54,50 @@ def _quant_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor):
         param.data.copy_(loaded_weight.view_as(param))
 
 
+
+_C8_V_SCALE_CACHE: dict[str, dict[str, torch.Tensor]] = {}
+
+
+def _is_c4_mxfp8_override_layer(prefix: str, is_swa: bool) -> bool:
+    raw = os.environ.get("VLLM_ASCEND_C4_MXFP8_LAYERS", "").strip().lower()
+    if not raw:
+        return False
+    if raw == "swa":
+        return bool(is_swa)
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    try:
+        layer_ids = {int(x.strip()) for x in raw.split(",") if x.strip()}
+        return extract_layer_index(prefix) in layer_ids
+    except ValueError:
+        return False
+
+
+def _load_c8_v_scale_override(prefix: str, path: str) -> torch.Tensor | None:
+    if path not in _C8_V_SCALE_CACHE:
+        from safetensors import safe_open
+
+        data: dict[str, torch.Tensor] = {}
+        with safe_open(path, framework="pt", device="cpu") as f:
+            for k in f.keys():
+                data[k] = f.get_tensor(k)
+        _C8_V_SCALE_CACHE[path] = data
+    table = _C8_V_SCALE_CACHE[path]
+    for cand in (f"{prefix}.fa_v.scale", f"{prefix.removesuffix('.attn')}.fa_v.scale"):
+        if cand in table:
+            return table[cand]
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    try:
+        lid = extract_layer_index(prefix)
+        cand = f"model.layers.{lid}.self_attn.fa_v.scale"
+        if cand in table:
+            return table[cand]
+    except ValueError:
+        pass
+    raise RuntimeError(f"[c8_v_scale_override] No fa_v.scale key found for prefix={prefix!r} in {path}")
+
+
 class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
     """MXFP8 KV cache storage for dense-attention models.
 
@@ -75,14 +123,51 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
             rotation = getattr(config, "c8_qk_rotation", "none")
             if rotation == "hadamard" and layer.head_size != 128:
                 raise ValueError("c8_qk_rotation=hadamard requires Q/K head dimension 128.")
-            layer.attn_backend = AscendC8MXFPAttentionBackend
-            layer.impl.__class__ = AscendC8MXFPAttentionBackendImpl
+            is_swa = getattr(layer, "sliding_window", None) is not None
+            c4_mxfp8_override = bool(getattr(config, "enable_c4_hybrid_kv", False)) and _is_c4_mxfp8_override_layer(
+                self.prefix, is_swa
+            )
+            if getattr(config, "enable_c4_hybrid_kv", False) and not c4_mxfp8_override:
+                from vllm_ascend.attention.attention_c4_hybrid_mxfp import (
+                    AscendC4HybridMXFPAttentionBackend,
+                    AscendC4HybridMXFPAttentionBackendImpl,
+                )
+
+                layer.attn_backend = AscendC4HybridMXFPAttentionBackend
+                layer.impl.__class__ = AscendC4HybridMXFPAttentionBackendImpl
+                layer.impl.is_c4_hybrid_kv = True
+                layer.impl.c4_hybrid_tail_tokens = int(getattr(config, "c4_hybrid_tail_tokens", 128))
+            else:
+                layer.attn_backend = AscendC8MXFPAttentionBackend
+                layer.impl.__class__ = AscendC8MXFPAttentionBackendImpl
+                layer.impl.is_c4_hybrid_kv = False
+                if c4_mxfp8_override:
+                    logger.info_once(
+                        "[c4-hybrid] Per-layer MXFP8 override active (VLLM_ASCEND_C4_MXFP8_LAYERS=%s).",
+                        os.environ.get("VLLM_ASCEND_C4_MXFP8_LAYERS", ""),
+                    )
             # Changing __class__ does not invoke the new class's __init__, so
             # initialize the state the impl relies on here.
             layer.impl.enable_hamming_sparse = False
             layer.impl.c8_qk_rotation = rotation
-            layer.impl.enable_kv_center = (
-                bool(getattr(config, "enable_kv_center", False)) and getattr(layer, "sliding_window", None) is None
+            layer_qtype = self.quant_description.get(f"{self.prefix}.quant_type", "")
+            kv_qtype = self.quant_description.get("kv_cache_type", "")
+            is_native_mxfp4 = ("V_MXFP4" in layer_qtype) or ("MXFP4" in kv_qtype)
+            layer.impl.is_native_mxfp4_vscale = False if c4_mxfp8_override else is_native_mxfp4
+            layer.impl.enable_mxfp4_kv = (
+                False
+                if c4_mxfp8_override
+                else bool(
+                    layer.impl.is_c4_hybrid_kv
+                    or is_native_mxfp4
+                    or getattr(config, "enable_mxfp4_kv", False)
+                    or envs.VLLM_ASCEND_MXFP4_KV
+                )
+            )
+            layer.impl.enable_kv_center = bool(
+                getattr(config, "enable_kv_center_swa", False)
+                if is_swa
+                else getattr(config, "enable_kv_center", False)
             )
             full_mx_scale_alg = getattr(config, "c8_full_mx_scale_alg", None)
             layer.impl.full_mx_recipe = full_mx_scale_alg is not None and getattr(layer, "sliding_window", None) is None
@@ -112,6 +197,9 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
             if getattr(layer, "_c8_qk_hadamard", None) is None:
                 layer.register_buffer("_c8_qk_hadamard", hadamard, persistent=False)
             layer.impl.qk_hadamard = layer._c8_qk_hadamard
+            if getattr(layer, "_c8_qk_hadamard_bf16", None) is None:
+                layer.register_buffer("_c8_qk_hadamard_bf16", hadamard.to(torch.bfloat16), persistent=False)
+            layer.impl.qk_hadamard_bf16 = layer._c8_qk_hadamard_bf16
             if sink_key is not None:
                 # Keep the loaded parameter intact; derive its rotated basis
                 # once, after weight loading, before any graph capture.
@@ -128,7 +216,10 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
 
             center_prefix = getattr(impl, "kv_sharing_target_layer_name", None) or self.prefix
             layer_idx = extract_layer_index(center_prefix)
-            path = Path(vllm_config.model_config.model) / "kv_center" / f"{layer_idx}.pt"
+            config = get_ascend_config()
+            center_dir = getattr(config, "kv_center_dir", None) or envs.VLLM_ASCEND_C8_KV_CENTER_DIR
+            center_root = Path(center_dir) if center_dir else Path(vllm_config.model_config.model) / "kv_center"
+            path = center_root / f"{layer_idx}.pt"
             if not path.exists():
                 raise RuntimeError(
                     f"[kv_center] layer {layer_idx}: {path} is missing. K centering requires "
@@ -161,6 +252,16 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
                         (centered_sink @ layer._c8_qk_hadamard) * 0.08838834764831845,
                         persistent=False,
                     )
+        if impl is not None and not getattr(impl, "enable_mxfp4_kv", False):
+            v_scale_override_path = os.environ.get("VLLM_ASCEND_C8_V_SCALE_PATH", "").strip()
+            if v_scale_override_path and os.path.exists(v_scale_override_path):
+                loaded_v = _load_c8_v_scale_override(self.prefix, v_scale_override_path)
+                if loaded_v is not None:
+                    _quant_weight_loader(layer.v_cache_scale, loaded_v.to(device=layer.v_cache_scale.device, dtype=layer.v_cache_scale.dtype))
+                    logger.info_once(
+                        "[c4-hybrid] Overriding C8 MXFP8 fa_v.scale from %s.",
+                        v_scale_override_path,
+                    )
         raw = layer.v_cache_scale.data
         # A minmax calibrator emits 0 for a channel whose absmax was 0;
         # sanitize to the neutral 127 so both consumers (the reciprocal below
@@ -187,6 +288,41 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
             )
             # Neutral scale bytes keep recycled packets compatible with
             # shared Full/SWA/BF16-draft pages; retain the checkpoint parameter.
+            layer.register_buffer("_c8_v_cache_scale", torch.full_like(raw, 127), persistent=False)
+        if impl is not None and getattr(impl, "enable_mxfp4_kv", False):
+            if getattr(layer, "_c8_qk_hadamard", None) is not None:
+                rot_bf16 = (
+                    (layer._c8_qk_hadamard * 0.08838834764831845)
+                    .to(device=raw.device, dtype=target_dtype)
+                    .contiguous()
+                )
+            else:
+                import scipy.linalg  # type: ignore
+                h128 = torch.tensor(scipy.linalg.hadamard(128), dtype=torch.float32, device=raw.device) * 0.08838834764831845
+                rot_bf16 = h128.to(dtype=target_dtype).contiguous()
+            layer.register_buffer("_mxfp4_rot_bf16", rot_bf16, persistent=False)
+            if getattr(layer, "_c8_k_center", None) is not None:
+                layer.register_buffer(
+                    "_mxfp4_k_smooth",
+                    layer._c8_k_center.to(device=raw.device, dtype=target_dtype).reshape(-1).contiguous(),
+                    persistent=False,
+                )
+            e8 = raw.to(torch.int32)
+            e8 = torch.where(e8 == 0, torch.full_like(e8, 127), e8)
+            if getattr(impl, "is_native_mxfp4_vscale", False):
+                e4 = torch.clamp(e8, 0, 254)
+            else:
+                e4 = torch.clamp(e8 + 6, 0, 254)
+            descale_fp4 = torch.exp2(e4.to(torch.float32) - 127.0)
+            v_inv_fp4 = (1.0 / descale_fp4).reshape(layer.num_kv_heads, layer.head_size_v).to(target_dtype).contiguous()
+            layer.register_buffer("_mxfp4_v_inv_scale", v_inv_fp4, persistent=False)
+            if getattr(impl, "is_c4_hybrid_kv", False):
+                # Dynamic 32-token V quantization along seq dim: never restore static per-channel V scale.
+                impl.qfa_v_output_scale = None
+                if hasattr(impl, "preallocate_tail_buffer"):
+                    impl.preallocate_tail_buffer(device=raw.device)
+            else:
+                impl.qfa_v_output_scale = descale_fp4.reshape(layer.num_kv_heads, layer.head_size_v).contiguous()
             layer.register_buffer("_c8_v_cache_scale", torch.full_like(raw, 127), persistent=False)
 
     def apply(

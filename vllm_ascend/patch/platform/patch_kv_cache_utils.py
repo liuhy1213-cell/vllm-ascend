@@ -24,7 +24,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
-from vllm_ascend.core.mixed_kv_cache import group_mixed_attention, plan_mixed_attention
+from vllm_ascend.core.mixed_kv_cache import group_mixed_attention, plan_mixed_attention, requires_iquest_c4_hma
 from vllm_ascend.models.deepseek_v41.cache_config import (
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
@@ -618,6 +618,11 @@ def _ascend_get_kv_cache_config_from_groups(
     kv_cache_config = plan_mixed_attention(vllm_config, kv_cache_groups, available_memory)
     if kv_cache_config is not None:
         logger.info("Mixed attention HMA pool: %d blocks", kv_cache_config.num_blocks)
+    elif kv_cache_groups and requires_iquest_c4_hma(vllm_config):
+        raise ValueError(
+            f"iQuest C4 HMA cannot build the shared pool for {len(kv_cache_groups)} groups. "
+            "Refusing per-layer fallback."
+        )
     elif is_deepseek_v41_cache(kv_cache_groups):
         kv_cache_config = get_deepseek_v41_kv_cache_config(vllm_config, kv_cache_groups, available_memory)
     elif _get_glm5_next_cache_layout(kv_cache_groups) is not None:

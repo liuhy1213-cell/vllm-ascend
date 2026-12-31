@@ -1,0 +1,810 @@
+{
+ "binFileName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "MIX",
+ "intercoreSync": 1,
+ "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF",
+ "memoryStamping": [],
+ "opParaSize": 48,
+ "parameters": [
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "e5cb526df8ec8d4bf6857fae2a55d50707d814f89722787180f3ed17344b3dc2",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "tilingKey": 0,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_0"
+  },
+  {
+   "tilingKey": 128,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_128"
+  },
+  {
+   "tilingKey": 32,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_32"
+  },
+  {
+   "tilingKey": 160,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_160"
+  },
+  {
+   "tilingKey": 16,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_16"
+  },
+  {
+   "tilingKey": 144,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_144"
+  },
+  {
+   "tilingKey": 48,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_48"
+  },
+  {
+   "tilingKey": 176,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_176"
+  },
+  {
+   "tilingKey": 4,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_4"
+  },
+  {
+   "tilingKey": 132,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_132"
+  },
+  {
+   "tilingKey": 36,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_36"
+  },
+  {
+   "tilingKey": 164,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_164"
+  },
+  {
+   "tilingKey": 20,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_20"
+  },
+  {
+   "tilingKey": 148,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_148"
+  },
+  {
+   "tilingKey": 52,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_52"
+  },
+  {
+   "tilingKey": 180,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_180"
+  },
+  {
+   "tilingKey": 8,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_8"
+  },
+  {
+   "tilingKey": 136,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_136"
+  },
+  {
+   "tilingKey": 40,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_40"
+  },
+  {
+   "tilingKey": 168,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_168"
+  },
+  {
+   "tilingKey": 24,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_24"
+  },
+  {
+   "tilingKey": 152,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_152"
+  },
+  {
+   "tilingKey": 56,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_56"
+  },
+  {
+   "tilingKey": 184,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_184"
+  },
+  {
+   "tilingKey": 1,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_1"
+  },
+  {
+   "tilingKey": 129,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_129"
+  },
+  {
+   "tilingKey": 33,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_33"
+  },
+  {
+   "tilingKey": 161,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_161"
+  },
+  {
+   "tilingKey": 17,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_17"
+  },
+  {
+   "tilingKey": 145,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_145"
+  },
+  {
+   "tilingKey": 49,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_49"
+  },
+  {
+   "tilingKey": 177,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_177"
+  },
+  {
+   "tilingKey": 5,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_5"
+  },
+  {
+   "tilingKey": 133,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_133"
+  },
+  {
+   "tilingKey": 37,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_37"
+  },
+  {
+   "tilingKey": 165,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_165"
+  },
+  {
+   "tilingKey": 21,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_21"
+  },
+  {
+   "tilingKey": 149,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_149"
+  },
+  {
+   "tilingKey": 53,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_53"
+  },
+  {
+   "tilingKey": 181,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_181"
+  },
+  {
+   "tilingKey": 9,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_9"
+  },
+  {
+   "tilingKey": 137,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_137"
+  },
+  {
+   "tilingKey": 41,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_41"
+  },
+  {
+   "tilingKey": 169,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_169"
+  },
+  {
+   "tilingKey": 25,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_25"
+  },
+  {
+   "tilingKey": 153,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_153"
+  },
+  {
+   "tilingKey": 57,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_57"
+  },
+  {
+   "tilingKey": 185,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_185"
+  },
+  {
+   "tilingKey": 2,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_2"
+  },
+  {
+   "tilingKey": 130,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_130"
+  },
+  {
+   "tilingKey": 34,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_34"
+  },
+  {
+   "tilingKey": 162,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_162"
+  },
+  {
+   "tilingKey": 18,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_18"
+  },
+  {
+   "tilingKey": 146,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_146"
+  },
+  {
+   "tilingKey": 50,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_50"
+  },
+  {
+   "tilingKey": 178,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_178"
+  },
+  {
+   "tilingKey": 6,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_6"
+  },
+  {
+   "tilingKey": 134,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_134"
+  },
+  {
+   "tilingKey": 38,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_38"
+  },
+  {
+   "tilingKey": 166,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_166"
+  },
+  {
+   "tilingKey": 22,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_22"
+  },
+  {
+   "tilingKey": 150,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_150"
+  },
+  {
+   "tilingKey": 54,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_54"
+  },
+  {
+   "tilingKey": 182,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_182"
+  },
+  {
+   "tilingKey": 10,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_10"
+  },
+  {
+   "tilingKey": 138,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_138"
+  },
+  {
+   "tilingKey": 42,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_42"
+  },
+  {
+   "tilingKey": 170,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_170"
+  },
+  {
+   "tilingKey": 26,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_26"
+  },
+  {
+   "tilingKey": 154,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_154"
+  },
+  {
+   "tilingKey": 58,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_58"
+  },
+  {
+   "tilingKey": 186,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd_186"
+  }
+ ],
+ "taskRation": "tilingKey",
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "platformInfo": {
+  "deterministicLevel": 0
+ },
+ "compileInfo": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "QkvRotateQuantCache/d=0,p=1/27,2/27,2/27,2/27,2/27,2/3,2/4,2/4,2/4,2/4,2/4,2",
+   "QkvRotateQuantCache/d=0,p=0/27,2/27,2/27,2/27,2/27,2/3,2/4,2/4,2/4,2/4,2/4,2",
+   "QkvRotateQuantCache/d=1,p=1/27,2/27,2/27,2/27,2/27,2/3,2/4,2/4,2/4,2/4,2/4,2",
+   "QkvRotateQuantCache/d=1,p=0/27,2/27,2/27,2/27,2/27,2/3,2/4,2/4,2/4,2/4,2/4,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "6a79d3dfc74bf52957aeacd53d67416e46f8cc1e30aaa33b65052060f21e2caa,d2cc8fd9d549cd8d65509f0515bbae500d40a871ae05a18e55c463a736cb478f",
+  "inputs": [
+   {
+    "name": "q",
+    "index": 0,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "k",
+    "index": 1,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "v",
+    "index": 2,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "qk_rotation_t",
+    "index": 3,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "reciprocal",
+    "index": 4,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "v_scales",
+    "index": 5,
+    "dtype": "uint8",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "slots",
+    "index": 6,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "v_rotation_t",
+    "index": 7,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "k_smooth",
+    "index": 8,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "q_packed",
+    "index": 0,
+    "dtype": "uint8",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "q_scales",
+    "index": 1,
+    "dtype": "uint8",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "k_cache",
+    "index": 2,
+    "dtype": "uint8",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "v_cache",
+    "index": 3,
+    "dtype": "uint8",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "k_scale_cache",
+    "index": 4,
+    "dtype": "uint8",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "v_scale_cache",
+    "index": 5,
+    "dtype": "uint8",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "q_res_packed",
+    "index": 6,
+    "dtype": "uint8",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "q_res_scales",
+    "index": 7,
+    "dtype": "uint8",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "n2tgd",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "cache_layout",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "page_tokens",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "num_pages",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "page_stride_bytes",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "write_v_scale",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "kv_mode",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "k_scale_search",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "dual_residual_q",
+    "dtype": "bool",
+    "value": false
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/qkv_rotate_quant_cache/QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd.json"
+}

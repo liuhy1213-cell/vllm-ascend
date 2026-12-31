@@ -341,7 +341,20 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
         # the packet-packed FP8 layout made the BF16 kernels write into an FP8
         # cache (Invalid_Argument_Tensor_Dtype in ScatterPaKvCache).
         if is_c8_mxfp_kv_quant(vllm_config) and is_mxfp_cache_spec(spec):
-            spec = mxfp_cache_spec(spec)
+            from vllm_ascend.utils import is_c4_hybrid_kv_quant
+
+            import os as _os
+
+            _has_c4_mxfp8_override = bool(_os.environ.get("VLLM_ASCEND_C4_MXFP8_LAYERS", "").strip())
+            _use_c4_hybrid = is_c4_hybrid_kv_quant(vllm_config) and bool(
+                getattr(getattr(attn_module, "impl", None), "is_c4_hybrid_kv", False)
+            )
+            if _use_c4_hybrid:
+                from vllm_ascend.attention.attention_c4_hybrid_mxfp import mxfp4_hybrid_cache_spec
+
+                spec = mxfp4_hybrid_cache_spec(spec)
+            else:
+                spec = mxfp_cache_spec(spec, force_mxfp8=_has_c4_mxfp8_override)
         kv_cache_spec[layer_name] = spec
         if isinstance(spec, AttentionSpec) and getattr(attn_module, "align_kv_cache_with_mamba", True):
             attention_layer_names.append(layer_name)
@@ -624,6 +637,12 @@ def build_attn_metadata(
                     # Preserve sharing even if a builder replaces one of the
                     # dictionaries while constructing its metadata.
                     common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
+                # The mixed planner puts Full attention in group 0. All C4 layers in
+                # one request share its tail slot, even when SWA executes first.
+                if i == 0 and len(kv_cache_groups) > 1:
+                    shared = getattr(metadata, "qfa_shared_metadata_cache", None)
+                    if shared is not None and getattr(metadata, "block_tables", None) is not None:
+                        shared["c4_full_block_table"] = metadata.block_tables
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
     return attn_metadata
@@ -1000,6 +1019,7 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     c8_packets = getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) == "mxfp8" and (
         additional.get("c8_full_mx_scale_alg") in (0, 1)
     )
+    # Validate the C4/C4 and C4/C8 layouts using the actual per-layer specs.
     if not c8_packets and getattr(text_config, "model_type", None) != "gemma4_text":
         return False
     if not c8_packets and vllm_config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
@@ -1035,8 +1055,11 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
             if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl)
         ]
         # Startup only, after checkpoint loading; never queried in a graph.
+        # Only C8 carries static V scales. C4 rewrites scales with the V32 group.
         return bool(mx_layers) and all(
-            torch.all(getattr(layer, "_c8_v_cache_scale", layer.v_cache_scale) == 127).item() for layer in mx_layers
+            (mixed_attention_pool and getattr(layer.impl, "is_c4_hybrid_kv", False))
+            or torch.all(getattr(layer, "_c8_v_cache_scale", layer.v_cache_scale) == 127).item()
+            for layer in mx_layers
         )
     return len({spec.page_size_bytes for spec in specs}) == 1 and all(
         spec.dtype in (torch.float16, torch.bfloat16)
@@ -1584,8 +1607,13 @@ def _reshape_kv_cache_v2(
 
     vllm_config = get_current_vllm_config()
     is_dsv4_model = _is_dsv4_model(vllm_config)
+    from vllm_ascend.core.mixed_kv_cache import has_mixed_attention_pool
+    from vllm_ascend.utils import is_c4_hybrid_kv_quant
+
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
     kv_caches: dict[str, Any] = {}
+    _c4_hma_pool = is_c4_hybrid_kv_quant(vllm_config) and has_mixed_attention_pool(kv_cache_config)
+    _shared_swa_v_scale_by_shape: dict[tuple[int, ...], torch.Tensor] = {}
     layer_tuple_strides: dict[str, int] = {}
     if is_deepseek_v41_cache(layer_kv_cache_spec):
         layer_tuple_strides = {
@@ -1633,11 +1661,47 @@ def _reshape_kv_cache_v2(
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("C8_MXFP requires one combined raw allocation per layer.")
-                kv_caches[layer_name] = mxfp_cache_views_for_spec(
-                    raw_cache,
-                    kv_cache_spec,
-                    kernel_block_size,
+                from vllm_ascend.utils import is_c4_hybrid_kv_quant
+
+                _layer_mod = vllm_config.compilation_config.static_forward_context.get(layer_name)
+                _use_c4_hybrid = is_c4_hybrid_kv_quant(vllm_config) and bool(
+                    getattr(getattr(_layer_mod, "impl", None), "is_c4_hybrid_kv", False)
                 )
+                if _use_c4_hybrid:
+                    from vllm_ascend.attention.attention_c4_hybrid_mxfp import mxfp4_hybrid_cache_views_for_spec
+
+                    kv_caches[layer_name] = mxfp4_hybrid_cache_views_for_spec(
+                        raw_cache,
+                        kv_cache_spec,
+                        kernel_block_size,
+                    )
+                else:
+                    import os as _os
+
+                    views = mxfp_cache_views_for_spec(
+                        raw_cache,
+                        kv_cache_spec,
+                        kernel_block_size,
+                        force_mxfp8=bool(_os.environ.get("VLLM_ASCEND_C4_MXFP8_LAYERS", "").strip())
+                        and is_c4_hybrid_kv_quant(vllm_config),
+                    )
+                    if _c4_hma_pool:
+                        layer_obj = vllm_config.compilation_config.static_forward_context.get(layer_name)
+                        vs_const = getattr(layer_obj, "_c8_v_cache_scale", getattr(layer_obj, "v_cache_scale", None))
+                        if vs_const is not None and not torch.all(vs_const == 127).item():
+                            raise ValueError(
+                                f"C4+C8 HMA requires neutral MXFP8 v_cache_scale (127) on SWA layer {layer_name}."
+                            )
+                        vs_shape = tuple(views[3].shape)
+                        shared_vs = _shared_swa_v_scale_by_shape.get(vs_shape)
+                        if shared_vs is None:
+                            shared_vs = torch.full(
+                                vs_shape, 127, dtype=torch.uint8, device=raw_cache.device
+                            )
+                            shared_vs._is_immutable_constant_scale = True  # type: ignore[attr-defined]
+                            _shared_swa_v_scale_by_shape[vs_shape] = shared_vs
+                        views = (views[0], views[1], views[2], shared_vs)
+                    kv_caches[layer_name] = views
                 continue
 
             if layer_name in layer_tuple_strides:

@@ -158,6 +158,81 @@ IQUEST_QKV_AGMM_COMM_MODE = "aiv_urma"
 # so re-selecting mid-run per rank could split the group; after the choice is
 # fixed, failures surface instead of being converted into a fallback.
 _AGMM_ENTRY: str | None = None
+_AGMM_CANN_OP = None
+_AGMM_TORCH_NPU_HCOM = None
+
+
+def _iquest_qkv_agmm_impl(
+    quantized_x: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    api: str,
+) -> torch.Tensor:
+    global _AGMM_CANN_OP, _AGMM_TORCH_NPU_HCOM
+    group = get_tp_group()
+    if api == "cann":
+        if _AGMM_CANN_OP is None:
+            import cann_ops_transformer
+
+            _AGMM_CANN_OP = cann_ops_transformer.all_gather_quant_matmul
+        return _AGMM_CANN_OP(
+            quantized_x,
+            weight.t(),
+            group.device_group,
+            x1_scale=x_scale,
+            x2_scale=weight_scale,
+            group_sizes=list(IQUEST_MXFP8_GROUP_SIZES),
+            x1_scale_dtype=ACL_DTYPE_FP8_E8M0,
+            x2_scale_dtype=ACL_DTYPE_FP8_E8M0,
+            y_dtype=ACL_DTYPE_BF16,
+            comm_mode=IQUEST_QKV_AGMM_COMM_MODE,
+        )[0]
+    if _AGMM_TORCH_NPU_HCOM is None:
+        backend = group.device_group._get_backend(torch.device("npu"))
+        _AGMM_TORCH_NPU_HCOM = (
+            backend.get_hccl_comm_name(group.rank_in_group),
+            group.world_size,
+        )
+    hcom, world = _AGMM_TORCH_NPU_HCOM
+    return torch_npu.npu_all_gather_quant_mm(
+        quantized_x,
+        weight.t(),
+        hcom,
+        world,
+        x1_scale=x_scale,
+        x2_scale=weight_scale,
+        y_dtype=torch.bfloat16,
+        x1_scale_dtype=torch_npu.float8_e8m0fnu,
+        x2_scale_dtype=torch_npu.float8_e8m0fnu,
+        gather_output=False,
+        comm_mode="ai_cpu",
+    )[0]
+
+
+def _iquest_qkv_agmm_fake(
+    quantized_x: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    api: str,
+) -> torch.Tensor:
+    tp_size = get_tp_group().world_size
+    return torch.empty(
+        (quantized_x.shape[0] * tp_size, weight.shape[0]),
+        dtype=torch.bfloat16,
+        device=quantized_x.device,
+    )
+
+
+from vllm.utils.torch_utils import direct_register_custom_op as _direct_register_custom_op
+
+_direct_register_custom_op(
+    op_name="iquest_qkv_agmm",
+    op_func=_iquest_qkv_agmm_impl,
+    mutates_args=[],
+    fake_impl=_iquest_qkv_agmm_fake,
+)
 # One-shot per-process logging for an unavailable entry point: every attention
 # layer probes both entries at init, so warn once instead of 88 times.
 _AGMM_UNAVAILABLE_WARNED: set[str] = set()
@@ -191,6 +266,9 @@ def get_layer_sliding_window_size(
         return None
     else:
         return sliding_window_size
+
+
+import vllm_ascend.ops.triton.add_rmsnorm_mx_quant  # noqa: F401
 
 
 class IQuestQ1RMSNorm(nn.Module):
@@ -243,6 +321,7 @@ class IQuestQ1MoEBlock(nn.Module):
         router_dtype: torch.dtype = torch.float32,
         tp_size: int | None = None,
         is_sequence_parallel: bool = False,
+        routed_scaling_factor: float = 1.0,
         prefix: str = "",
     ):
         super().__init__()
@@ -270,6 +349,7 @@ class IQuestQ1MoEBlock(nn.Module):
             reduce_results=True,
             renormalize=True,
             router_logits_dtype=router_dtype,
+            routed_scaling_factor=routed_scaling_factor,
             quant_config=quant_config,
             tp_size=tp_size,
             is_sequence_parallel=is_sequence_parallel,
@@ -413,6 +493,16 @@ class IQuestQ1Attention(nn.Module):
         )
         self.use_fused_qkv_agmm = False
         self._qkv_agmm_op = None
+        _qkv_lm = self.qkv_proj.quant_method
+        _qkv_qm = getattr(_qkv_lm, "quant_method", _qkv_lm)
+        self._qkv_accepts_mx_tuple = (
+            _qkv_qm.__class__.__name__ == "AscendW8A8MXFP8DynamicLinearMethod"
+            and getattr(_qkv_qm, "group_size", None) == 32
+            and getattr(_qkv_qm, "dynamic_mx_quant_scale_alg", None) == 0
+            and not any(vars(self.qkv_proj).get("mxfp8_tp_padding", (0, 0)))
+            and getattr(self.qkv_proj, "custom_op", None) is None
+            and self.hidden_size == 3072
+        )
         self._qkv_agmm_api = None
         self._qkv_agmm_hcom = None
         if self.use_sequence_parallel and get_ascend_config().enable_iquest_qkv_agmm:
@@ -588,6 +678,23 @@ class IQuestQ1Attention(nn.Module):
             self.attn.kv_cache_dtype = "auto"
             self.attn.kv_cache_torch_dtype = vllm_config.model_config.dtype
 
+        _op_lm = self.o_proj.quant_method
+        _op_qm = getattr(_op_lm, "quant_method", _op_lm)
+        self._o_proj_accepts_mx_tuple = (
+            not is_mtp_layer
+            and not self.cross_kv_cache
+            and _op_qm.__class__.__name__ == "AscendW8A8MXFP8DynamicLinearMethod"
+            and getattr(_op_qm, "group_size", None) == 32
+            and getattr(_op_qm, "dynamic_mx_quant_scale_alg", None) == 0
+            and not any(vars(self.o_proj).get("mxfp8_tp_padding", (0, 0)))
+            and getattr(self.o_proj, "custom_op", None) is None
+            and self.head_dim == 128
+            and self.num_kv_heads == 1
+            and self.enable_sink_attention
+            and self.cache_config is not None
+            and self.cache_config.cache_dtype == "mxfp8"
+        )
+
     def sinks_k_weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         replicas = max(1, self.tp_size // self.total_num_kv_heads)
         weight_shard_start = (self.tp_rank // replicas) * self.num_kv_heads
@@ -614,15 +721,19 @@ class IQuestQ1Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         input_is_sharded: bool,
+        qkv_pre_quant: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if not input_is_sharded:
-            qkv, _ = self.qkv_proj(hidden_states)
+            qkv, _ = self.qkv_proj(qkv_pre_quant if qkv_pre_quant is not None else hidden_states)
             return qkv
         if not self._fused_qkv_agmm_ready():
             raise RuntimeError("Sharded iquest QKV input requires initialized MXFP8 AllGatherQuantMatmul ND buffers.")
-        linear_method = self.qkv_proj.quant_method
-        quant_method = getattr(linear_method, "quant_method", linear_method)
-        quantized_x, x_scale = quant_method._quantize_input(self.qkv_proj, hidden_states)
+        if qkv_pre_quant is not None:
+            quantized_x, x_scale = qkv_pre_quant
+        else:
+            linear_method = self.qkv_proj.quant_method
+            quant_method = getattr(linear_method, "quant_method", linear_method)
+            quantized_x, x_scale = quant_method._quantize_input(self.qkv_proj, hidden_states)
         qkv = self._qkv_agmm_dispatch(quantized_x, x_scale)
         if qkv is not None:
             return qkv[: positions.shape[0]]
@@ -639,17 +750,31 @@ class IQuestQ1Attention(nn.Module):
         hidden_states: torch.Tensor,
         sp_active: bool | None = None,
         qkv_input_is_sharded: bool = False,
+        rope_cos_sin_cache: dict[tuple[int, int], torch.Tensor] | None = None,
+        qkv_pre_quant: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         qkv = self._project_qkv(
             positions,
             hidden_states,
             input_is_sharded=qkv_input_is_sharded,
+            qkv_pre_quant=qkv_pre_quant,
         )
         if self.use_split_qkv_rmsnorm_rope:
             # One kernel: split [q|k|v], per-head RMSNorm on q/k, NeoX RoPE.
             # The reference path below materializes contiguous q/k views for
             # npu_rms_norm and then launches a separate rotary embedding.
             assert self.k_norm is not None
+            cos_sin_pre = None
+            if rope_cos_sin_cache is not None:
+                cs_key = (id(self.rotary_emb.cos_sin_cache), id(positions))
+                cos_sin_pre = rope_cos_sin_cache.get(cs_key)
+                if cos_sin_pre is None:
+                    cos_sin_pre = DeviceOperator.precompute_rope_cos_sin(
+                        self.rotary_emb.cos_sin_cache,
+                        positions,
+                    )
+                    if cos_sin_pre is not None:
+                        rope_cos_sin_cache[cs_key] = cos_sin_pre
             q, k, v = DeviceOperator.split_qkv_rmsnorm_rope(
                 input=qkv,
                 q_weight=self.q_norm.weight,
@@ -662,6 +787,7 @@ class IQuestQ1Attention(nn.Module):
                 k_bias=None,
                 cos_sin_cache=self.rotary_emb.cos_sin_cache,
                 positions=positions,
+                cos_sin_precomputed=cos_sin_pre,
             )
         elif self.use_triton_qk_norm:
             # Fused strided per-head QK-norm: one Triton launch covers the q
@@ -700,6 +826,14 @@ class IQuestQ1Attention(nn.Module):
             # The fused path above already applied RoPE to q and k.
             if self.rotary_emb and not self.use_split_qkv_rmsnorm_rope:
                 q, k = self.rotary_emb(positions, q, k)
+            # CRITICAL C4 GUARD: exact class name match so AscendC4HybridMXFPAttentionBackendImpl NEVER enters K2/K5 mx-tuple path.
+            if (
+                self._o_proj_accepts_mx_tuple
+                and self.attn.impl.__class__.__name__ == "AscendC8MXFPAttentionBackendImpl"
+            ):
+                attn_q, attn_s = torch.ops.vllm.c8_mxfp_attn_sink_mx_quant(q, k, v, self.attn.layer_name)
+                output, _ = self.o_proj((attn_q, attn_s))
+                return self._reduce_o_proj_output(output, sp_active)
             attn_output = self.attn(q, k, v)
         output, _ = self.o_proj(attn_output)
         return self._reduce_o_proj_output(output, sp_active)
@@ -804,6 +938,17 @@ class IQuestQ1Attention(nn.Module):
             if not compiling:
                 self.use_fused_qkv_agmm = False
             return None
+        if compiling:
+            api = _AGMM_ENTRY or self._qkv_agmm_api
+            if api is None:
+                return None
+            return torch.ops.vllm.iquest_qkv_agmm(
+                quantized_x,
+                x_scale,
+                self.qkv_proj._mxfp8_agmm_weight_nd_buf,
+                self.qkv_proj._mxfp8_agmm_scale_nd_buf,
+                api,
+            )
         if _AGMM_ENTRY is not None:
             return self._qkv_agmm_call(_AGMM_ENTRY, quantized_x, x_scale)
         order = ("cann", "torch_npu") if self._qkv_agmm_api == "cann" else ("torch_npu", "cann")
@@ -866,12 +1011,28 @@ class IQuestQ1DecoderLayer(nn.Module):
         )
         self.use_sandwich_norm = self.layer_idx == 0
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
-        self.use_moe_sequence_parallel = (
-            self.use_sequence_parallel and vllm_config.model_config.enforce_eager and use_cann_megamoe(vllm_config)
+        self.use_moe_sequence_parallel = self.use_sequence_parallel and (
+            use_cann_megamoe(vllm_config)
+            or (
+                not vllm_config.model_config.enforce_eager
+                and vllm_config.parallel_config.enable_expert_parallel
+                and vllm_config.parallel_config.world_size_across_dp > 1
+                and get_ascend_config().enable_fused_mc2 == 1
+            )
         )
+        self._static_decode_sp = False
+
+        if self.layer_idx == 0:
+            self.attn_out_scale = getattr(config, "first_layer_attn_out_scale", 1.0)
+            self.ffn_out_scale = getattr(config, "first_layer_ffn_out_scale", 1.0)
+        else:
+            self.attn_out_scale = getattr(config, "attn_out_scale", 1.0)
+            self.ffn_out_scale = getattr(config, "ffn_out_scale", 1.0)
 
         mlp_only_layers = getattr(config, "mlp_only_layers", []) or []
+        self._ffn_scale_fused = False
         if self.layer_idx not in mlp_only_layers:
+            fuse_scale = (not self.use_sandwich_norm) and (self.ffn_out_scale != 1.0)
             self.mlp = IQuestQ1MoEBlock(
                 num_experts=config.num_experts,
                 top_k=config.num_experts_per_tok,
@@ -884,8 +1045,10 @@ class IQuestQ1DecoderLayer(nn.Module):
                 # this DP=1 TP/EP topology, so the layer gathers before the
                 # MoE and shards its output instead.
                 is_sequence_parallel=False,
+                routed_scaling_factor=float(self.ffn_out_scale) if fuse_scale else 1.0,
                 prefix=f"{prefix}.mlp",
             )
+            self._ffn_scale_fused = fuse_scale
         else:
             self.mlp = IQuestQ1DenseMLP(
                 hidden_size=config.hidden_size,
@@ -900,16 +1063,26 @@ class IQuestQ1DecoderLayer(nn.Module):
         self.feed_forward_norm = IQuestQ1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         if self.use_sandwich_norm:
             self.ffn_out_norm = IQuestQ1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
-        if self.layer_idx == 0:
-            self.attn_out_scale = getattr(config, "first_layer_attn_out_scale", 1.0)
-            self.ffn_out_scale = getattr(config, "first_layer_ffn_out_scale", 1.0)
-        else:
-            self.attn_out_scale = getattr(config, "attn_out_scale", 1.0)
-            self.ffn_out_scale = getattr(config, "ffn_out_scale", 1.0)
+        self._static_decode_sp = (
+            self.use_moe_sequence_parallel
+            and (not vllm_config.model_config.enforce_eager)
+            and (not self.use_sandwich_norm)
+            and isinstance(self.mlp, IQuestQ1MoEBlock)
+        )
+        if self._static_decode_sp:
+            marked = 0
+            for _mod in self.mlp.modules():
+                if hasattr(_mod, "moe_config") and hasattr(_mod, "_select_experts"):
+                    _mod._iquest_static_sp = True
+                    marked += 1
+            if marked == 0:
+                self._static_decode_sp = False
+                logger.warning("iquest R9: no AscendRoutedExperts found in layer %d; disabling static decode SP.", self.layer_idx)
 
     def _forward_ffn(self, hidden_states: torch.Tensor, full_num_tokens: int, sp_active: bool) -> torch.Tensor:
         if not sp_active:
+            return self.mlp(hidden_states)
+        if self._static_decode_sp:
             return self.mlp(hidden_states)
         if (
             self.use_moe_sequence_parallel
@@ -931,7 +1104,10 @@ class IQuestQ1DecoderLayer(nn.Module):
         pre_normed: bool = False,
         next_norm_weight: torch.Tensor | None = None,
         sp_active: bool | None = None,
-    ) -> torch.Tensor:
+        rope_cos_sin_cache: dict[tuple[int, int], torch.Tensor] | None = None,
+        qkv_pre_quant: tuple[torch.Tensor, torch.Tensor] | None = None,
+        emit_next_mx_quant: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         sp = self.use_sequence_parallel if sp_active is None else sp_active
         # Self Attention
         if self.use_sandwich_norm:
@@ -947,6 +1123,7 @@ class IQuestQ1DecoderLayer(nn.Module):
                 hidden_states=attn_input,
                 sp_active=sp,
                 qkv_input_is_sharded=fused_qkv_agmm,
+                rope_cos_sin_cache=rope_cos_sin_cache,
             )
             h = hidden_states + self.attn_out_norm(attn_output) * self.attn_out_scale
 
@@ -972,23 +1149,52 @@ class IQuestQ1DecoderLayer(nn.Module):
             hidden_states=attn_input,
             sp_active=sp,
             qkv_input_is_sharded=fused_qkv_agmm,
+            rope_cos_sin_cache=rope_cos_sin_cache,
+            qkv_pre_quant=qkv_pre_quant if (not sp or fused_qkv_agmm) else None,
         )
-        branch = self.attn_out_norm(attn_output)
-        if self.attn_out_scale != 1.0:
-            branch = branch * self.attn_out_scale
-        # h = x + branch and ffn_in = RMSNorm(h), one kernel.
-        ffn_in, _, h = torch_npu.npu_add_rms_norm(
-            x,
-            branch,
-            self.feed_forward_norm.weight,
-            self.feed_forward_norm.variance_epsilon,
-        )
+        if (
+            sp
+            and x.dim() == 2
+            and x.dtype == torch.bfloat16
+            and hasattr(torch.ops.vllm, "iquest_rms_add_rmsnorm")
+        ):
+            ffn_in, h = torch.ops.vllm.iquest_rms_add_rmsnorm(
+                x,
+                attn_output,
+                self.attn_out_norm.weight,
+                self.feed_forward_norm.weight,
+                float(self.attn_out_scale),
+                self.feed_forward_norm.variance_epsilon,
+            )
+        else:
+            branch = self.attn_out_norm(attn_output)
+            if self.attn_out_scale != 1.0:
+                branch = branch * self.attn_out_scale
+            # h = x + branch and ffn_in = RMSNorm(h), one kernel.
+            ffn_in, _, h = torch_npu.npu_add_rms_norm(
+                x,
+                branch,
+                self.feed_forward_norm.weight,
+                self.feed_forward_norm.variance_epsilon,
+            )
 
         # fully connected
         ffn_out = self._forward_ffn(ffn_in, positions.shape[0], sp)
-        if self.ffn_out_scale != 1.0:
+        if self.ffn_out_scale != 1.0 and not self._ffn_scale_fused:
             ffn_out = ffn_out * self.ffn_out_scale
         if next_norm_weight is not None:
+            if (
+                emit_next_mx_quant
+                and h.dim() == 2
+                and h.dtype == torch.bfloat16
+            ):
+                y, q, s = torch.ops.vllm.add_rmsnorm_mx_quant_dual(
+                    h,
+                    ffn_out,
+                    next_norm_weight,
+                    self.feed_forward_norm.variance_epsilon,
+                )
+                return y, (q, s)
             # Only the normalized residual leaves this layer; the driver marks
             # the next layer pre_normed.
             return torch_npu.npu_add_rms_norm(
@@ -1041,6 +1247,11 @@ class IQuestQ1Model(nn.Module):
             raise NotImplementedError("IQuestQ1 over-encoding embeddings are not supported")
         self.enable_sink_attention = getattr(config, "enable_sink_attention", False)
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
+        self._static_decode_sp = (
+            self.use_sequence_parallel
+            and (not vllm_config.model_config.enforce_eager)
+            and any(getattr(l, "_static_decode_sp", False) for l in self.layers[self.start_layer : self.end_layer])
+        )
 
     def embed_input_ids(self, input_ids: torch.Tensor, oe_input_ids: torch.Tensor | None = None) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -1064,10 +1275,12 @@ class IQuestQ1Model(nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
 
         full_num_tokens = positions.shape[0]
-        # Per-forward layout: pure prefill uses the token-sharded SP path,
-        # decode/MTP and mixed batches keep the full-token all-reduce path.
-        sp_active = self.use_sequence_parallel and _is_prefill_forward()
+        # Per-forward layout: pure prefill (eager) and compiled decode with static
+        # _iquest_static_sp on AscendRoutedExperts use token-sharded SP.
+        sp_active = self.use_sequence_parallel and (self._static_decode_sp or _is_prefill_forward())
         layers = list(islice(self.layers, self.start_layer, self.end_layer))
+        rope_cos_sin_cache: dict[tuple[int, int], torch.Tensor] = {}
+        qkv_pre_quant: tuple[torch.Tensor, torch.Tensor] | None = None
         for index, layer in enumerate(layers):
             if index == 0 and layer.layer_idx != 0 and sp_active:
                 # A pipeline stage that starts after layer 0 receives the
@@ -1079,7 +1292,9 @@ class IQuestQ1Model(nn.Module):
                     positions,
                     hidden_states,
                     sp_active=layer_sp_active,
+                    rope_cos_sin_cache=rope_cos_sin_cache,
                 )
+                qkv_pre_quant = None
             else:
                 # The previous non-sandwich layer already piped its final
                 # residual through this layer's attention_norm weight; only
@@ -1090,13 +1305,29 @@ class IQuestQ1Model(nn.Module):
                     if index + 1 < len(layers) and not layers[index + 1].use_sandwich_norm
                     else None
                 )
-                hidden_states = layer(
+                emit_next_mx_quant = (
+                    next_norm_weight is not None
+                    and getattr(layers[index + 1].self_attn, "_qkv_accepts_mx_tuple", False)
+                    and (
+                        (not layer_sp_active and not layers[index + 1].self_attn._fused_qkv_agmm_ready())
+                        or (layer_sp_active and layers[index + 1].self_attn._fused_qkv_agmm_ready())
+                    )
+                )
+                out = layer(
                     positions,
                     hidden_states,
                     pre_normed=pre_normed,
                     next_norm_weight=next_norm_weight,
                     sp_active=layer_sp_active,
+                    rope_cos_sin_cache=rope_cos_sin_cache,
+                    qkv_pre_quant=qkv_pre_quant,
+                    emit_next_mx_quant=emit_next_mx_quant,
                 )
+                if isinstance(out, tuple):
+                    hidden_states, qkv_pre_quant = out
+                else:
+                    hidden_states = out
+                    qkv_pre_quant = None
             if sp_active and layer.layer_idx == 0:
                 hidden_states = sp_shard(hidden_states)
 
@@ -1345,6 +1576,30 @@ class IQuestQ1ForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
         self.logits_processor.head_dtype = (
             torch.float32 if config.enable_lm_head_fp32 else vllm_config.model_config.dtype
         )
+        # On Ascend950DT, torch.mm(..., out_dtype=torch.float32) avoids casting
+        # lm_head weight to FP32 every step (15.6x faster, max_abs=2.1e-4, 100% argmax).
+        if self.logits_processor.head_dtype == torch.float32:
+            _orig_apply_head = self.logits_processor._apply_head
+
+            def _ascend_fp32_mm_apply_head(
+                lm_head: torch.nn.Module,
+                hidden_states: torch.Tensor,
+                embedding_bias: torch.Tensor | None,
+            ) -> torch.Tensor:
+                if (
+                    hidden_states.dtype in (torch.bfloat16, torch.float16)
+                    and hasattr(lm_head, "weight")
+                    and lm_head.weight.dtype == hidden_states.dtype
+                    and lm_head.weight.dim() == 2
+                ):
+                    flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+                    logits = torch.mm(flat, lm_head.weight.t(), out_dtype=torch.float32)
+                    if embedding_bias is not None:
+                        logits = logits + embedding_bias.to(torch.float32)
+                    return logits.reshape(*hidden_states.shape[:-1], -1)
+                return _orig_apply_head(lm_head, hidden_states, embedding_bias)
+
+            self.logits_processor._apply_head = _ascend_fp32_mm_apply_head
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -1367,8 +1622,32 @@ class IQuestQ1ForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        logits = self.logits_processor(self.lm_head, hidden_states)
-        return logits
+        lp = self.logits_processor
+        if (
+            lp.head_dtype == torch.float32
+            and not lp.logits_as_input
+            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and hasattr(self.lm_head, "weight")
+            and self.lm_head.weight.dtype == hidden_states.dtype
+            and self.lm_head.weight.dim() == 2
+        ):
+            def _ascend_fp32_mm(lm_head, hs, embedding_bias):
+                flat = hs.reshape(-1, hs.shape[-1])
+                out = torch.mm(flat, lm_head.weight.t(), out_dtype=torch.float32)
+                if embedding_bias is not None:
+                    out = out + embedding_bias.to(torch.float32)
+                return out.reshape(*hs.shape[:-1], -1)
+
+            orig_apply = lp._apply_head
+            lp._apply_head = _ascend_fp32_mm
+            try:
+                return lp(self.lm_head, hidden_states)
+            finally:
+                lp._apply_head = orig_apply
+        return lp(self.lm_head, hidden_states)
+
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)

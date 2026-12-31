@@ -596,6 +596,15 @@ class AscendConfig:
     c8_qk_rotation: Literal["none", "hadamard"] = "none"
     # Subtract calibrated <model>/kv_center/<layer>.pt offsets on Full C8 layers.
     enable_kv_center: bool = False
+    # Subtract calibrated <kv_center_dir>/<layer>.pt offsets on SWA layers as well.
+    enable_kv_center_swa: bool = False
+    # Optional directory override for per-layer <layer>.pt K-center tensors.
+    kv_center_dir: str | None = None
+    # Use native MXFP4 QKV preprocessing & FlashAttention (vllm_ascend.ops.mxfp4_ops) on C8-MXFP layers.
+    enable_mxfp4_kv: bool = False
+    # PA_NZ MXFP4 (dynamic 32-token V) with a sliding BF16 tail.
+    enable_c4_hybrid_kv: bool = False
+    c4_hybrid_tail_tokens: int = 128
     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
     enable_dsa_cp: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
@@ -740,6 +749,17 @@ class AscendConfig:
             raise ValueError("c8_swa_mx_scale_alg=1 requires C8 mxfp8.")
         if self.enable_kv_center and vc.cache_config.cache_dtype != "mxfp8":
             raise ValueError("enable_kv_center requires C8 mxfp8.")
+        if self.enable_kv_center_swa and vc.cache_config.cache_dtype != "mxfp8":
+            raise ValueError("enable_kv_center_swa requires C8 mxfp8.")
+        if self.enable_c4_hybrid_kv:
+            import torch
+
+            if vc.cache_config.cache_dtype != "mxfp8" or vc.model_config.dtype != torch.bfloat16:
+                raise ValueError("enable_c4_hybrid_kv requires cache_dtype='mxfp8' and model dtype=bfloat16.")
+            if not (32 <= self.c4_hybrid_tail_tokens <= 512 and self.c4_hybrid_tail_tokens % 32 == 0):
+                raise ValueError(
+                    f"c4_hybrid_tail_tokens must be a multiple of 32 in [32, 512], got {self.c4_hybrid_tail_tokens}."
+                )
         engram_config = getattr(vc, "engram_config", None)
         if (
             engram_config is not None

@@ -58,6 +58,8 @@
 #include "attention/k2q_csr/k2q_csr_torch_adpt.h"
 #include "attention/msa_index_score/msa_index_score_torch_adpt.h"
 #include "attention/sparse_attention_score/sparse_attention_score_torch_adpt.h"
+#include "attention/qkv_rotate_quant_cache/qkv_rotate_quant_cache_torch_adpt.h"
+#include "attention/mxfp4_flash_attn/mxfp4_flash_attn_torch_adpt.h"
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
 #include "moe/situ_mx_quant/situ_mx_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant/grouped_matmul_situ_quant_torch_adpt.h"
@@ -3509,5 +3511,28 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_fused_sparse_attention_overlap", torch::kPrivateUse1,
              &vllm_ascend::npu_fused_sparse_attention_overlap);
+
+    ops.def(
+        "qkv_rotate_quant_cache(Tensor q, Tensor k, Tensor v, Tensor qk_rotation_t, Tensor reciprocal, "
+        "Tensor? v_scales, Tensor slots, Tensor? v_rotation_t, Tensor? k_smooth, "
+        "Tensor(a!) k_cache, Tensor(b!) v_cache, Tensor(c!) k_scale_cache, Tensor(d!)? v_scale_cache, "
+        "bool n2tgd, int cache_layout, int page_tokens, int num_pages, int page_stride_bytes, "
+        "bool write_v_scale, int kv_mode, bool k_scale_search, bool dual_residual_q) "
+        "-> (Tensor, Tensor, Tensor, Tensor)"
+    );
+    ops.impl("qkv_rotate_quant_cache", torch::kPrivateUse1,
+             &vllm_ascend::mxkv::qkv_rotate_quant_cache);
+
+    ops.def(
+        "mxfp4_flash_attn(Tensor q, Tensor k, Tensor v, Tensor q_descale, Tensor k_descale, Tensor v_descale, "
+        "Tensor? block_table, Tensor? p_scale, Tensor? cu_seqlens_q, Tensor? cu_seqlens_kv, "
+        "Tensor? seqused_q, Tensor? seqused_kv, Tensor? sinks, Tensor? attn_mask, Tensor? metadata, "
+        "Tensor? q_residual, Tensor? q_residual_descale, int quant_mode, float softmax_scale, "
+        "int mask_mode, int win_left, int win_right, int max_seqlen_q, int max_seqlen_kv, "
+        "str layout_q, str layout_q_descale, str layout_kv, str layout_out, bool return_softmax_lse, "
+        "int p_scale_mode, int kv_skip_prefix, int kv_tail_align) -> (Tensor, Tensor)"
+    );
+    ops.impl("mxfp4_flash_attn", torch::kPrivateUse1,
+             &vllm_ascend::mxfp4_attn::mxfp4_flash_attn);
 }
 #endif

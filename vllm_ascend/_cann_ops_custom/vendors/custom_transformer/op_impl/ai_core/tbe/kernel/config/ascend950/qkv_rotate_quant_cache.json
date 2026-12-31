@@ -1,0 +1,518 @@
+{
+  "binList": [
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "QkvRotateQuantCache/d=0,p=1/27,2/27,2/27,2/27,2/27,2/9,2/4,2/4,2/4,2/4,2/4,2",
+        "QkvRotateQuantCache/d=0,p=0/27,2/27,2/27,2/27,2/27,2/9,2/4,2/4,2/4,2/4,2/4,2",
+        "QkvRotateQuantCache/d=1,p=1/27,2/27,2/27,2/27,2/27,2/9,2/4,2/4,2/4,2/4,2/4,2",
+        "QkvRotateQuantCache/d=1,p=0/27,2/27,2/27,2/27,2/27,2/9,2/4,2/4,2/4,2/4,2/4,2"
+      ],
+      "staticKey": "bfc10bf378113173d00db8c67c617944f6c8f9eb5eedb39a38301769d8514324,565fae539c38bfd849e258a74e2c789f7a30c3a69f6dba225abb3cde07fabda2",
+      "inputs": [
+        {
+          "name": "q",
+          "index": 0,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "v",
+          "index": 2,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "qk_rotation_t",
+          "index": 3,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "reciprocal",
+          "index": 4,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "v_scales",
+          "index": 5,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "slots",
+          "index": 6,
+          "dtype": "int64",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "v_rotation_t",
+          "index": 7,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k_smooth",
+          "index": 8,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "q_packed",
+          "index": 0,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "q_scales",
+          "index": 1,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k_cache",
+          "index": 2,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "v_cache",
+          "index": 3,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k_scale_cache",
+          "index": 4,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "v_scale_cache",
+          "index": 5,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "q_res_packed",
+          "index": 6,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "q_res_scales",
+          "index": 7,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "n2tgd",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "cache_layout",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "page_tokens",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "num_pages",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "page_stride_bytes",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "write_v_scale",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "kv_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "k_scale_search",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "dual_residual_q",
+          "dtype": "bool",
+          "value": false
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/qkv_rotate_quant_cache/QkvRotateQuantCache_4ead9211bdf709ae90503118b2d17c0f.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "QkvRotateQuantCache/d=0,p=1/27,2/27,2/27,2/27,2/27,2/3,2/4,2/4,2/4,2/4,2/4,2",
+        "QkvRotateQuantCache/d=0,p=0/27,2/27,2/27,2/27,2/27,2/3,2/4,2/4,2/4,2/4,2/4,2",
+        "QkvRotateQuantCache/d=1,p=1/27,2/27,2/27,2/27,2/27,2/3,2/4,2/4,2/4,2/4,2/4,2",
+        "QkvRotateQuantCache/d=1,p=0/27,2/27,2/27,2/27,2/27,2/3,2/4,2/4,2/4,2/4,2/4,2"
+      ],
+      "staticKey": "6a79d3dfc74bf52957aeacd53d67416e46f8cc1e30aaa33b65052060f21e2caa,d2cc8fd9d549cd8d65509f0515bbae500d40a871ae05a18e55c463a736cb478f",
+      "inputs": [
+        {
+          "name": "q",
+          "index": 0,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "v",
+          "index": 2,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "qk_rotation_t",
+          "index": 3,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "reciprocal",
+          "index": 4,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "v_scales",
+          "index": 5,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "slots",
+          "index": 6,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "v_rotation_t",
+          "index": 7,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k_smooth",
+          "index": 8,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "q_packed",
+          "index": 0,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "q_scales",
+          "index": 1,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k_cache",
+          "index": 2,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "v_cache",
+          "index": 3,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k_scale_cache",
+          "index": 4,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "v_scale_cache",
+          "index": 5,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "q_res_packed",
+          "index": 6,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "q_res_scales",
+          "index": 7,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "n2tgd",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "cache_layout",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "page_tokens",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "num_pages",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "page_stride_bytes",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "write_v_scale",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "kv_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "k_scale_search",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "dual_residual_q",
+          "dtype": "bool",
+          "value": false
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/qkv_rotate_quant_cache/QkvRotateQuantCache_80f9f50d43c9dcb2a9fdd597bfa9ccbd.json"
+      }
+    }
+  ]
+}

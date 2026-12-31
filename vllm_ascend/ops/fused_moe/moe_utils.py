@@ -419,14 +419,24 @@ def enable_fusion_gmmswigluquant():
 _PAD_ZERO_BLOCKS: dict[tuple, torch.Tensor] = {}
 
 
-def _pad_tokens_with_cat(x: torch.Tensor, padded_len: int) -> torch.Tensor:
+def _pad_tokens_with_cat(x: torch.Tensor, padded_len: int, tp_size: int | None = None) -> torch.Tensor:
     """Token-dim padding of `x` ([n, ...] -> [padded_len, ...]) by concatenating
     a slice of a cached zero block: value-equivalent to
     `F.pad(x, (0, 0, 0, padded_len - n))` at one kernel instead of two."""
     pad_rows = padded_len - x.shape[0]
     assert pad_rows >= 0, f"padded_len ({padded_len}) is smaller than the input's token dim ({x.shape[0]})"
-    vllm_config = get_current_vllm_config_or_none()
-    tp_size = vllm_config.parallel_config.tensor_parallel_size if vllm_config is not None else 0
+    if pad_rows == 0:
+        return x
+    if tp_size is None:
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is not None:
+            tp_size = vllm_config.parallel_config.tensor_parallel_size
+        else:
+            try:
+                from vllm.distributed import get_tensor_model_parallel_world_size
+                tp_size = get_tensor_model_parallel_world_size()
+            except Exception:
+                tp_size = 0
     if pad_rows > tp_size:
         return nn.functional.pad(x, (0, 0, 0, pad_rows))
     key = (*x.shape[1:], x.dtype, str(x.device))
