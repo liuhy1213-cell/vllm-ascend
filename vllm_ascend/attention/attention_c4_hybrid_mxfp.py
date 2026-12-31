@@ -221,6 +221,7 @@ def _update_tail_alloc_kernel(
     TAIL_CAP: tl.constexpr,
     BLOCK_CAP: tl.constexpr,
     PINNED_SENTINEL: tl.constexpr,
+    PRODUCER: tl.constexpr = False,
 ):
     step = tl.load(step_counter_ptr) + 1
     tl.store(step_counter_ptr, step)
@@ -252,6 +253,12 @@ def _update_tail_alloc_kernel(
             other=-1,
         )
         p_ok = want_prev & (pblk_prev_v >= 0) & (pblk_prev_v < num_blocks)
+        # The producer may reuse a full APC page whose physical ID still
+        # refers to a previous request's BF16 ring. At a page boundary,
+        # rebuild the overlap from the hashed page instead. The consumer
+        # must keep the BF16 ring explicitly transferred by Mooncake.
+        if PRODUCER:
+            p_ok = p_ok & ((q_start_v % BLOCK_SIZE) != 0)
         p_safe = tl.where(p_ok, pblk_prev_v, 0)
         pts_v = tl.load(blk_to_slot_ptr + p_safe, mask=p_ok, other=-1)
         pts_ok = p_ok & (pts_v > 0) & (pts_v < TAIL_CAP)
@@ -2508,6 +2515,7 @@ class AscendC4HybridMXFPAttentionBackendImpl(AscendC8MXFPAttentionBackendImpl):
         # A single Mooncake transfer contains all C4 layers. Index it by
         # the Full group's last kernel page, independent of SWA page IDs.
         tail_bt = step_cache.get("c4_full_block_table", bt_i32)
+        transfer = getattr(self.vllm_config, "kv_transfer_config", None)
         _update_tail_alloc_kernel[(1,)](
             cu_q,
             seq_i32,
@@ -2527,6 +2535,7 @@ class AscendC4HybridMXFPAttentionBackendImpl(AscendC8MXFPAttentionBackendImpl):
             TAIL_CAP=alloc.tail_cap,
             BLOCK_CAP=alloc.block_cap,
             PINNED_SENTINEL=_PINNED_STAMP_SENTINEL,
+            PRODUCER=getattr(transfer, "kv_role", None) == "kv_producer",
             num_warps=4,
         )
         if use_pin_sync:

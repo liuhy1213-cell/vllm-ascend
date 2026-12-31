@@ -476,6 +476,34 @@ def main():
     ref_a3 = _cpu_ref(qc3, [torch.cat([ka[:512], kc3], 0) - layer._c8_k_center], [torch.cat([va[:512], vc3], 0)], [140], impl.scale, None, layer._c8_centered_sink_key)
     _check("10c_prefix_q140_ge_T128", oa3, ref_a3, 0.995)
 
+    # 10d. A left a ring on physical page 1. B reuses page 1 as a
+    # non-final page, so only B's page 2 gets a fresh ring. C then hits
+    # the first 512 tokens of B and must never consume A's ring.
+    impl, layer, cfg = _make_impl_and_layer(sliding_window=None, tail_tokens=128, device=device)
+    cfg.kv_transfer_config = SimpleNamespace(kv_role="kv_producer")
+    kv = _alloc_cache(16, bs, 1, 128, device)
+
+    def run_pages(q, k, v, pages, start=0):
+        n = len(q)
+        slots = [pages[i // bs] * bs + i % bs for i in range(start, start + n)]
+        meta = _make_meta([0, n], [start + n], [pages], n, slots, device)
+        out = torch.empty((n, 6, 128), dtype=torch.bfloat16, device=device)
+        impl.forward(layer, q, k, v, kv, meta, output=out)
+        return out
+
+    run_pages(*_gen_qkv(201, bs, 6, 1, 128, layer._c8_k_center, device), [1])
+    qb, kb, vb = _gen_qkv(202, bs + 64, 6, 1, 128, layer._c8_k_center, device)
+    run_pages(qb, kb, vb, [1, 2])
+    suffix = _gen_qkv(203, 64, 6, 1, 128, layer._c8_k_center, device)
+    actual = run_pages(*suffix, [1, 3], start=bs)
+    alloc = next(iter(cfg._c4_shared_tail_alloc.values()))
+    assert alloc._step_prev_tslots[0].item() <= 0
+    alloc.blk_to_slot[1] = -1
+    alloc.slot_to_blk.masked_fill_(alloc.slot_to_blk == 1, -1)
+    expected = run_pages(*suffix, [1, 4], start=bs)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    print("[PASS] 10d_producer_recycled_prefix_page")
+
     # 11. Exact BF16 tail isolation probe: corrupt k_fp4/v_fp4 in [L - T, L) at L=512 and L=601 -> ZERO diff!
     for L_iso in (512, 601):
         T_iso = 128
