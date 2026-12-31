@@ -1781,6 +1781,109 @@ void npu_fused_quant_lightning_indexer_manage_meta(
     return;
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> qkv_rotate_quant_cache_meta(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    const c10::optional<at::Tensor>&,
+    const at::Tensor&,
+    const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&,
+    at::Tensor,
+    at::Tensor,
+    at::Tensor,
+    c10::optional<at::Tensor>,
+    bool n2tgd,
+    int64_t,
+    int64_t,
+    int64_t,
+    int64_t,
+    bool,
+    int64_t kv_mode,
+    bool,
+    bool dual_residual_q)
+{
+    const auto tokens = q.sym_size(0);
+    const auto q_heads = q.sym_size(1);
+    const auto head_dim = q.sym_size(2);
+    const auto kv_heads = k.sym_size(1);
+    const c10::SymInt packed_d = (kv_mode == 0) ? head_dim / c10::SymInt(2) : head_dim;
+    const c10::SymInt scale_d = head_dim / c10::SymInt(32);
+    const auto byte_opts = q.options().dtype(at::kByte);
+    at::Tensor q_packed = at::empty_symint(c10::SymDimVector{tokens, q_heads, packed_d}, byte_opts);
+    c10::SymDimVector q_scales_shape;
+    if (n2tgd) {
+        q_scales_shape = c10::SymDimVector{kv_heads, tokens, q_heads / kv_heads, scale_d};
+    } else {
+        q_scales_shape = c10::SymDimVector{tokens, q_heads, scale_d};
+    }
+    at::Tensor q_scales = at::empty_symint(q_scales_shape, byte_opts);
+    const c10::SymDimVector empty_shape{c10::SymInt(0)};
+    at::Tensor q_res_packed =
+        dual_residual_q ? at::empty_like(q_packed) : at::empty_symint(empty_shape, byte_opts);
+    at::Tensor q_res_scales =
+        dual_residual_q ? at::empty_like(q_scales) : at::empty_symint(empty_shape, byte_opts);
+    return {q_packed, q_scales, q_res_packed, q_res_scales};
+}
+
+std::tuple<at::Tensor, at::Tensor> mxfp4_flash_attn_meta(
+    const at::Tensor& q,
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&,
+    int64_t,
+    double,
+    int64_t,
+    int64_t,
+    int64_t,
+    int64_t,
+    int64_t,
+    c10::string_view layout_q,
+    c10::string_view,
+    c10::string_view,
+    c10::string_view,
+    bool return_softmax_lse,
+    int64_t,
+    int64_t,
+    int64_t)
+{
+    c10::SymDimVector out_shape(q.sym_sizes().begin(), q.sym_sizes().end());
+    out_shape.back() *= 2;
+    at::Tensor attn_out = at::empty_symint(out_shape, q.options().dtype(at::kBFloat16));
+    const auto f32_opts = q.options().dtype(at::kFloat);
+    at::Tensor lse_out;
+    if (return_softmax_lse) {
+        const std::string layout_q_str(layout_q);
+        if (layout_q_str == "TND") {
+            lse_out = at::empty_symint(c10::SymDimVector{q.sym_size(1), q.sym_size(0)}, f32_opts);
+        } else if (layout_q_str == "BNSD") {
+            lse_out = at::empty_symint(
+                c10::SymDimVector{q.sym_size(0), q.sym_size(1), q.sym_size(2)}, f32_opts);
+        } else {
+            lse_out = at::empty_symint(
+                c10::SymDimVector{q.sym_size(0), q.sym_size(2), q.sym_size(1)}, f32_opts);
+        }
+    } else {
+        lse_out = at::empty_symint(c10::SymDimVector{c10::SymInt(0)}, f32_opts);
+    }
+    return {attn_out, lse_out};
+}
+
 } // namespace meta
 } // namespace vllm_ascend
 
@@ -1907,6 +2010,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("kda_gate_cumsum_vllm", &vllm_ascend::meta::kda_gate_cumsum_vllm_meta);
     // kda_layout_swap12
     ops.impl("kda_layout_swap12", &vllm_ascend::meta::kda_layout_swap12_meta);
+    ops.impl("qkv_rotate_quant_cache", &vllm_ascend::meta::qkv_rotate_quant_cache_meta);
+    ops.impl("mxfp4_flash_attn", &vllm_ascend::meta::mxfp4_flash_attn_meta);
 }
 }
 #endif

@@ -718,8 +718,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         if lora_context is not None:
             sync_lora_context(self.quant_method, lora_context)
 
-        input_is_sharded = moe_input_is_sharded.get()
-        if input_is_sharded and _EXTRA_CTX.moe_comm_type != MoECommType.FUSED_MC2:
+        input_is_sharded = bool(getattr(self, "_iquest_static_sp", False)) or moe_input_is_sharded.get()
+        if input_is_sharded and _EXTRA_CTX.moe_comm_type not in (MoECommType.FUSED_MC2, MoECommType.MC2):
             raise RuntimeError("IQuest MoE shard requires the fused MC2 dispatcher")
         prepare_output = moe_comm_method.prepare(
             hidden_states=hidden_states,

@@ -330,3 +330,155 @@ def qfa_sink_apply_triton(
         V_SCALE_HEAD_STRIDE=v_output_scale.stride(0) if v_output_scale is not None else 0,
         V_SCALE_DIM_STRIDE=v_output_scale.stride(1) if v_output_scale is not None else 0,
     )
+
+
+@triton.jit
+def _triton_qfa_sink_apply_mx_quant(
+    q_ptr,
+    attn_ptr,
+    lse_ptr,
+    sink_ptr,
+    v_scale_ptr,
+    out_q_ptr,
+    out_s_ptr,
+    scale,
+    num_tokens,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    Q_TOKEN_STRIDE: tl.constexpr,
+    Q_HEAD_STRIDE: tl.constexpr,
+    LSE_HEAD_STRIDE: tl.constexpr,
+    LSE_TOKEN_STRIDE: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    HAS_SINK: tl.constexpr,
+    HAS_V_SCALE: tl.constexpr,
+    V_SCALE_DIM_STRIDE: tl.constexpr,
+    SCALE_ALG: tl.constexpr = 0,
+):
+    rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    dim = tl.arange(0, HEAD_DIM)
+    num_rows = num_tokens * NUM_HEADS
+    valid = rows < num_rows
+    token = rows // NUM_HEADS
+    head = rows % NUM_HEADS
+    if HAS_SINK:
+        q_off = token[:, None] * Q_TOKEN_STRIDE + head[:, None] * Q_HEAD_STRIDE + dim[None, :]
+        q = tl.load(q_ptr + q_off, mask=valid[:, None], other=0.0).to(tl.float32)
+        s_row = tl.load(sink_ptr + dim).to(tl.float32)
+        logit = tl.sum(q * s_row[None, :], axis=1) * scale
+        lse = tl.load(lse_ptr + head * LSE_HEAD_STRIDE + token * LSE_TOKEN_STRIDE, mask=valid, other=0.0).to(tl.float32)
+        factor = tl.sigmoid(lse - logit)
+    offsets = rows[:, None] * HEAD_DIM + dim[None, :]
+    attn = tl.load(attn_ptr + offsets, mask=valid[:, None], other=0.0).to(tl.float32)
+    if HAS_V_SCALE:
+        vs_row = tl.load(v_scale_ptr + dim * V_SCALE_DIM_STRIDE).to(tl.float32)
+        attn = attn * vs_row[None, :]
+    if HAS_SINK:
+        attn = attn * factor[:, None]
+    # Round to BF16 to match unfused pipeline bit-for-bit (0 byte diffs verified on A5).
+    attn = attn.to(tl.bfloat16).to(tl.float32)
+    reshaped = tl.reshape(attn, (BLOCK_ROWS, HEAD_DIM // 32, 32))
+    amax = tl.max(tl.abs(reshaped), axis=2)
+    abits = amax.to(tl.int32, bitcast=True)
+    e = ((abits >> 23) & 0xFF) - 135
+    e = tl.where(amax == 0.0, 0, e)
+    e = tl.minimum(tl.maximum(e, -127), 127)
+    if SCALE_ALG == 1:
+        inv0 = ((127 - e) << 23).to(tl.float32, bitcast=True)
+        e = tl.where(amax * inv0 > 448.0, e + 1, e)
+    inv = ((127 - e) << 23).to(tl.float32, bitcast=True)
+    qf = tl.minimum(tl.maximum(reshaped * inv[:, :, None], -448.0), 448.0)
+    q_fp8 = tl.reshape(qf.to(tl.float8e4nv), (BLOCK_ROWS, HEAD_DIM))
+    tl.store(out_q_ptr + offsets, q_fp8, mask=valid[:, None])
+    g = tl.arange(0, HEAD_DIM // 32)
+    s_off = rows[:, None] * (HEAD_DIM // 32) + g[None, :]
+    tl.store(out_s_ptr + s_off, (e + 127).to(tl.uint8), mask=valid[:, None])
+
+
+def qfa_sink_apply_mx_quant_triton(
+    query: torch.Tensor | None,
+    attn_output: torch.Tensor,
+    lse: torch.Tensor | None,
+    sink_key: torch.Tensor | None,
+    scale: float,
+    num_tokens: int,
+    num_heads: int,
+    head_dim: int,
+    v_output_scale: torch.Tensor | None = None,
+    block_rows_small: int = 8,
+    block_rows_large: int = 64,
+    scale_alg: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused QFA sink apply + V scale restore + MXFP8 quant (scale_alg=0)."""
+    out_q = torch.empty((num_tokens, num_heads * head_dim), dtype=torch.float8_e4m3fn, device=attn_output.device)
+    out_s = torch.empty((num_tokens, (num_heads * head_dim) // 64, 2), dtype=torch.uint8, device=attn_output.device)
+    num_rows = num_tokens * num_heads
+    if num_rows == 0:
+        return out_q, out_s
+    has_sink = sink_key is not None
+    if has_sink:
+        assert query is not None and lse is not None
+        query = query.reshape(num_tokens, num_heads, head_dim)
+        if query.stride(-1) != 1:
+            query = query.contiguous()
+        lse = lse.reshape(num_heads, num_tokens)
+    init_device_properties_triton()
+    br = block_rows_small if num_tokens <= 16 else block_rows_large
+    grid = (triton.cdiv(num_rows, br),)
+    q_arg = query if has_sink else attn_output
+    _triton_qfa_sink_apply_mx_quant[grid](
+        q_arg,
+        attn_output,
+        lse if has_sink else attn_output,
+        sink_key if has_sink else q_arg,
+        v_output_scale if v_output_scale is not None else attn_output,
+        out_q,
+        out_s,
+        scale,
+        num_tokens,
+        NUM_HEADS=num_heads,
+        HEAD_DIM=head_dim,
+        Q_TOKEN_STRIDE=query.stride(0) if has_sink else 0,
+        Q_HEAD_STRIDE=query.stride(1) if has_sink else 0,
+        LSE_HEAD_STRIDE=lse.stride(0) if has_sink else 0,
+        LSE_TOKEN_STRIDE=lse.stride(1) if has_sink else 0,
+        BLOCK_ROWS=br,
+        HAS_SINK=has_sink,
+        HAS_V_SCALE=v_output_scale is not None,
+        V_SCALE_DIM_STRIDE=v_output_scale.stride(1) if v_output_scale is not None else 0,
+        SCALE_ALG=scale_alg,
+    )
+    return out_q, out_s
+
+
+@triton.jit
+def _max_combine_i32(a, b):
+    return tl.maximum(a, b)
+
+
+@triton.jit
+def _triton_cummax_clamp_1d_kernel(x_ptr, out_ptr, max_val, n_elems, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    mask = offs < n_elems
+    vals = tl.load(x_ptr + offs, mask=mask, other=0).to(tl.int32)
+    vals = tl.maximum(vals, 0)
+    vals = tl.minimum(vals, max_val)
+    res = tl.cummax(vals, axis=0) if hasattr(tl, "cummax") else tl.associative_scan(vals, 0, _max_combine_i32)
+    tl.store(out_ptr + offs, res, mask=mask)
+
+
+def cummax_clamp_1d_triton(x: torch.Tensor, max_val: int) -> torch.Tensor:
+    """Exact AICore clamp(0, max_val).cummax(dim=0) for 1D int32 tensors (N <= 1024).
+
+    Avoids dispatching ATen Cummax to AICPU, where it contends with HCCL/HIXL AICPU kernels.
+    """
+    n = x.shape[0]
+    if x.ndim != 1 or x.dtype != torch.int32 or n == 0 or n > 1024 or not x.is_contiguous():
+        return x.clamp(min=0, max=max_val).cummax(dim=0).values
+    from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+
+    init_device_properties_triton()
+    out = torch.empty_like(x)
+    block = triton.next_power_of_2(n)
+    _triton_cummax_clamp_1d_kernel[(1,)](x, out, int(max_val), n, BLOCK=block)
+    return out

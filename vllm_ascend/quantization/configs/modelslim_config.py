@@ -62,9 +62,9 @@ _MOE_WEIGHT_LOADER_NAME_MAP = {
 # layers have a KV cache at all. We still enable the scheme model-wide, since
 # the backend has no per-layer switch, and the linear-attention layers never
 # reach it.
-_MXFP_C8_KV_CACHE_TYPE = "K_DYNAMIC_V_STATIC_MXFP8_PER_CHANNEL"
+_MXFP_C8_KV_CACHE_TYPES = ("K_DYNAMIC_V_STATIC_MXFP8_PER_CHANNEL", "K_DYNAMIC_V_STATIC_MXFP4_PER_CHANNEL")
 _MXFP_C8_LAYER_QUANT_TYPE_SUFFIX = ".self_attn.quant_type"
-_MXFP_C8_LAYER_QUANT_TYPES = ("QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL",)
+_MXFP_C8_LAYER_QUANT_TYPES = ("QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL", "QK_MXFP4_DYNAMIC_V_MXFP4_PER_CHANNEL")
 # FAKQuant parameters that MXFP8 has no home for: K and Q are quantized
 # dynamically at runtime, so their checkpoint scales have no parameter to land
 # on. Without these AutoWeightsLoader rejects the checkpoint outright.
@@ -839,7 +839,7 @@ class AscendModelSlimConfig(QuantizationConfig):
         switch -- ``--kv-cache-dtype mxfp8`` is; the recipe only decides
         whether the fa_v.scale weights are expected."""
         kv_quant_type = self.quant_description.get("kv_cache_type", "")
-        return kv_quant_type == _MXFP_C8_KV_CACHE_TYPE or any(
+        return kv_quant_type in _MXFP_C8_KV_CACHE_TYPES or any(
             key.endswith(_MXFP_C8_LAYER_QUANT_TYPE_SUFFIX) and value in _MXFP_C8_LAYER_QUANT_TYPES
             for key, value in self.quant_description.items()
         )

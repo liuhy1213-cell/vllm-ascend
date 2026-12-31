@@ -1461,6 +1461,13 @@ def is_c8_mxfp_kv_quant(vllm_config: VllmConfig) -> bool:
     return cache_config is not None and cache_config.cache_dtype == C8_MXFP_KV_CACHE_DTYPE
 
 
+def is_c4_hybrid_kv_quant(vllm_config: VllmConfig | None) -> bool:
+    if vllm_config is None or not is_c8_mxfp_kv_quant(vllm_config):
+        return False
+    extra = getattr(vllm_config, "additional_config", None) or {}
+    return bool(extra.get("enable_c4_hybrid_kv", False))
+
+
 def is_minimax_m3_fp8_kv_cache(vllm_config: VllmConfig | None) -> bool:
     if vllm_config is None:
         return False
@@ -1507,11 +1514,11 @@ def refresh_block_size(vllm_config):
     # Hybrid page padding is handled by the upstream cache planner. C8 only
     # constrains the scheduler block to contain whole 512-token kernel blocks.
     if is_c8_mxfp_kv_quant(vllm_config):
-        kernel_size = A5_C8_MXFP_KV_CACHE_BLOCK_SIZE
-        if cache_config.block_size % kernel_size:
+        min_block_size = 256 if is_c4_hybrid_kv_quant(vllm_config) else A5_C8_MXFP_KV_CACHE_BLOCK_SIZE
+        if cache_config.block_size % min_block_size:
             if getattr(cache_config, "user_specified_block_size", False):
-                raise ValueError(f"C8_MXFP requires --block-size to be a multiple of {kernel_size}.")
-            cache_config.block_size = kernel_size
+                raise ValueError(f"C8_MXFP requires --block-size to be a multiple of {min_block_size}.")
+            cache_config.block_size = A5_C8_MXFP_KV_CACHE_BLOCK_SIZE
         return
 
     if not scheduler_config or not model_config:

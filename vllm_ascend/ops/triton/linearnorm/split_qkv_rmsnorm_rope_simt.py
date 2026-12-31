@@ -384,3 +384,139 @@ direct_register_custom_op(
     mutates_args=[],
     dispatch_key="PrivateUse1",
 )
+
+
+def precompute_rope_cos_sin_impl(
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+) -> torch.Tensor:
+    num_vectorcore = get_vectorcore_num()
+    rope_dim = cos_sin_cache.shape[-1]
+    batch_size = positions.shape[0]
+    cos_sin_precomputed = torch.empty(batch_size, rope_dim, dtype=torch.float32, device=positions.device)
+    grid = (num_vectorcore, 1, 1)
+    precompute_rope_cos_sin_kernel[grid](
+        positions,
+        cos_sin_cache,
+        cos_sin_precomputed,
+        batch_size,
+        rope_dim,
+        num_vectorcore,
+        force_simt_only=True,
+    )
+    return cos_sin_precomputed
+
+
+def precompute_rope_cos_sin_impl_fake(
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+) -> torch.Tensor:
+    return torch.empty(positions.shape[0], cos_sin_cache.shape[-1], dtype=torch.float32, device=positions.device)
+
+
+direct_register_custom_op(
+    op_name="precompute_rope_cos_sin",
+    op_func=precompute_rope_cos_sin_impl,
+    fake_impl=precompute_rope_cos_sin_impl_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+
+def split_qkv_rmsnorm_rope_simt_precomputed_impl(
+    input: torch.Tensor,
+    cos_sin_precomputed: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    q_hidden_size: int,
+    kv_hidden_size: int,
+    head_dim: int,
+    eps: float,
+    q_bias: torch.Tensor | None = None,
+    k_bias: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    num_vectorcore = get_vectorcore_num()
+    rope_dim = cos_sin_precomputed.shape[-1]
+    batch_size = input.shape[0]
+    BIAS = q_bias is not None
+    IS_PARTIAL_ROPE = rope_dim != head_dim
+    total_hidden_size = q_hidden_size + kv_hidden_size * 2
+
+    q_output = torch.empty(batch_size, q_hidden_size, device=input.device, dtype=input.dtype)
+    k_output = torch.empty(batch_size, kv_hidden_size, device=input.device, dtype=input.dtype)
+    v_output = torch.empty(batch_size, kv_hidden_size, device=input.device, dtype=input.dtype)
+
+    q_head_num = q_hidden_size // head_dim
+    kv_head_num = kv_hidden_size // head_dim
+    UB_SIZE = 87040
+
+    if IS_PARTIAL_ROPE:
+        factor = 5 * q_hidden_size + 3 * kv_hidden_size + rope_dim * 4 + q_head_num * rope_dim
+        batch_size_per_iter_per_vec = int(UB_SIZE / input.element_size()) // factor
+    else:
+        factor = 5 * q_hidden_size + 3 * kv_hidden_size + rope_dim * 2 + q_head_num * rope_dim // 2
+        batch_size_per_iter_per_vec = int(UB_SIZE / input.element_size()) // factor
+    batch_size_per_iter_per_vec = max(1, batch_size_per_iter_per_vec)
+    qk_head_num_sum = int(q_head_num + kv_head_num)
+    qk_head_nums_per_iter_per_vec = batch_size_per_iter_per_vec * qk_head_num_sum
+    v_batch_size_per_iter_per_vec = int(UB_SIZE / torch.float32.itemsize // (kv_hidden_size + 1))
+
+    grid = (num_vectorcore, 1, 1)
+    split_qkv_rmsnorm_rope_simt_kernel[grid](
+        input,
+        q_output,
+        k_output,
+        v_output,
+        q_weight,
+        q_bias,
+        k_weight,
+        k_bias,
+        cos_sin_precomputed,
+        batch_size,
+        q_hidden_size,
+        kv_hidden_size,
+        total_hidden_size,
+        eps,
+        BIAS,
+        head_dim,
+        rope_dim,
+        rope_dim // 2,
+        IS_PARTIAL_ROPE,
+        num_vectorcore,
+        batch_size_per_iter_per_vec,
+        v_batch_size_per_iter_per_vec,
+        qk_head_nums_per_iter_per_vec,
+        q_head_num,
+        kv_head_num,
+        q_head_num + kv_head_num,
+    )
+    return q_output, k_output, v_output
+
+
+def split_qkv_rmsnorm_rope_simt_precomputed_impl_fake(
+    input: torch.Tensor,
+    cos_sin_precomputed: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    q_hidden_size: int,
+    kv_hidden_size: int,
+    head_dim: int,
+    eps: float,
+    q_bias: torch.Tensor | None = None,
+    k_bias: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    batch_size = input.shape[0]
+    return (
+        torch.empty(batch_size, int(q_hidden_size), device=input.device, dtype=input.dtype),
+        torch.empty(batch_size, int(kv_hidden_size), device=input.device, dtype=input.dtype),
+        torch.empty(batch_size, int(kv_hidden_size), device=input.device, dtype=input.dtype),
+    )
+
+
+direct_register_custom_op(
+    op_name="qkv_rmsnorm_rope_simt_precomputed",
+    op_func=split_qkv_rmsnorm_rope_simt_precomputed_impl,
+    fake_impl=split_qkv_rmsnorm_rope_simt_precomputed_impl_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
